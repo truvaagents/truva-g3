@@ -23,6 +23,7 @@ export function executionLineageSummary(execution) {
         'conversation_id', 'agent_name', 'created_at', 'record_revision', 'lifecycle',
         'original_request', 'step_count', 'failed_steps', 'skipped_steps', 'interrupted',
         'total_duration_ms', 'wall_clock_duration_ms', 'trace_id', 'relation_status', 'missing_owner_id',
+        'hitl_checkpoint_id',
     ]) {
         if (execution[key] !== undefined) summary[key] = execution[key];
     }
@@ -119,10 +120,50 @@ export function buildExecutionHierarchy(summaries, coverage = {}) {
         }
     }
     for (const list of [roots, legacy, unresolved, ...childrenByRequest.values()]) list.sort(compareExecutionSnapshots);
+    // A resume is a continuation at the suspended execution's delegation
+    // depth, not another agent invocation. Require the exact checkpoint pair;
+    // a shared family ID or a resume marker alone cannot establish its depth.
+    const suspensions = new Map();
+    for (const record of byRequest.values()) {
+        if (record.interrupted !== true || typeof record.hitl_checkpoint_id !== 'string' || !record.hitl_checkpoint_id) continue;
+        const checkpoint = record.hitl_checkpoint_id;
+        suspensions.set(checkpoint, suspensions.has(checkpoint) ? null : record);
+    }
+    const resumeSources = new Map();
+    const depthDependents = new Map();
+    const addDepthDependent = (source, target, increment) => {
+        if (!depthDependents.has(source)) depthDependents.set(source, []);
+        depthDependents.get(source).push({ target, increment });
+    };
+    for (const record of byRequest.values()) {
+        if (reasons.has(record.request_id)) continue;
+        if (record.parent_request_id && byRequest.has(record.parent_request_id)) {
+            addDepthDependent(record.parent_request_id, record.request_id, 1);
+        } else if (!record.parent_request_id) {
+            const source = suspensions.get(record.metadata?.resume_checkpoint_id);
+            if (source && source.request_id !== record.request_id && typeof source.agent_name === 'string' && source.agent_name &&
+                source.agent_name === record.agent_name && record.original_request_id &&
+                source.original_request_id === record.original_request_id) {
+                resumeSources.set(record.request_id, source.request_id);
+                addDepthDependent(source.request_id, record.request_id, 0);
+            }
+        }
+    }
+    const knownDepths = new Map(roots.filter(record => record.original_request_id === record.request_id)
+        .map(record => [record.request_id, 0]));
+    const depthQueue = [...knownDepths.keys()];
+    for (let index = 0; index < depthQueue.length; index++) {
+        const source = depthQueue[index];
+        for (const { target, increment } of depthDependents.get(source) || []) {
+            if (knownDepths.has(target)) continue;
+            knownDepths.set(target, knownDepths.get(source) + increment);
+            depthQueue.push(target);
+        }
+    }
     const legacyIDs = new Set(legacy.map(item => item.request_id));
     const ordered = [];
     const stack = [...roots, ...legacy, ...unresolved].reverse().map(execution => ({
-        execution, depth: 0,
+        execution, depth: 0, branchRoot: true,
         depthKnown: !reasons.has(execution.request_id) && !legacyIDs.has(execution.request_id) &&
             execution.original_request_id === execution.request_id,
     }));
@@ -132,11 +173,12 @@ export function buildExecutionHierarchy(summaries, coverage = {}) {
         const id = entry.execution.request_id;
         if (rendered.has(id)) continue;
         rendered.add(id);
-        ordered.push({ ...entry, reason: reasons.get(id) || '', legacy: legacyIDs.has(id),
+        ordered.push({ ...entry, depth: knownDepths.get(id) ?? entry.depth, depthKnown: knownDepths.has(id),
+            resumeSourceID: resumeSources.get(id) || '', reason: reasons.get(id) || '', legacy: legacyIDs.has(id),
             parentAgentName: byRequest.get(entry.execution.parent_request_id)?.agent_name || '' });
         const children = childrenByRequest.get(id) || [];
         for (let index = children.length - 1; index >= 0; index--) {
-            stack.push({ execution: children[index], depth: entry.depth + 1, depthKnown: entry.depthKnown });
+            stack.push({ execution: children[index], depth: entry.depth + 1, branchRoot: false });
         }
     }
     return { roots, legacy, unresolved, childrenByRequest, byRequest, ordered };
@@ -278,9 +320,10 @@ export function filterInteractionsWithRenderedParent(interactions, stepIDs) {
  * establish placement; prompt bodies, response values and array adjacency do
  * not. The optional phase map supplies the Viewer's already-observed ownership
  * for consumers such as synthesis whose older records omit phase_number.
+ * Optional step evidence prevents moving a selector after intervening execution.
  * Ambiguous calls remain visible as unplaced evidence rather than a false edge.
  */
-export function assignSkillCallsToConsumers(interactions, consumers, consumerPhases = new Map()) {
+export function assignSkillCallsToConsumers(interactions, consumers, consumerPhases = new Map(), steps = []) {
     const isSkill = call => call?.type === 'skill_activation_selection' || call?.type === 'skill_resource_selection';
     const phase = value => value === undefined || value === 0 ? 1
         : Number.isInteger(value) && value > 0 ? value : null;
@@ -292,6 +335,7 @@ export function assignSkillCallsToConsumers(interactions, consumers, consumerPha
     };
     const skillCalls = (interactions || []).filter(isSkill).map((call, index) => ({ call, index, phase: phase(call.phase_number), time: timed(call) }));
     const candidateCalls = (consumers || []).filter(call => !isSkill(call));
+    const stepEvidence = Array.isArray(steps) ? steps : [];
     const multiPhase = [...skillCalls.map(item => item.phase), ...candidateCalls.map(call => phase(call.phase_number)), ...consumerPhases.values()]
         .some(value => Number.isInteger(value) && value > 1);
     const consumerEvidence = candidateCalls.map(call => {
@@ -321,7 +365,12 @@ export function assignSkillCallsToConsumers(interactions, consumers, consumerPha
         const following = consumerEvidence.filter(consumer => consumer.time && consumer.time.start > skill.time.start && consumer.time.start >= skill.time.end)
             .sort((left, right) => left.time.start - right.time.start);
         const consumer = following[0];
-        if (overlapping || !consumer || consumer.phase !== skill.phase || following[1]?.time.start === consumer.time.start) {
+        const interveningStep = consumer && stepEvidence.some(step => {
+            const start = Date.parse(step?.start_time), end = Date.parse(step?.end_time);
+            return (Number.isFinite(start) && start !== goZeroTimestamp && start >= skill.time.start && start < consumer.time.start)
+                || (Number.isFinite(end) && end !== goZeroTimestamp && end > skill.time.start && end <= consumer.time.start);
+        });
+        if (overlapping || interveningStep || !consumer || consumer.phase !== skill.phase || following[1]?.time.start === consumer.time.start) {
             unplaced.add(skill);
             continue;
         }

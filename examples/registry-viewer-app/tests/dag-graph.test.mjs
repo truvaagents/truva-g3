@@ -148,6 +148,17 @@ test('synthesis phase mapping fills omission without overriding explicit recorde
     assertDeepEqual(assignSkillCallsToConsumers([selection], [explicit], new Map([[explicit, 8]])).beforeCall.get(explicit)[0] === selection, true);
 });
 
+test('selectors do not move past intervening capability execution', () => {
+    const selection = skillCall('skill_resource_selection', 1, 1);
+    const synthesis = skillCall('synthesis', 1, 10);
+    const steps = [{ start_time: new Date(Date.UTC(2026, 10, 7, 12, 0, 3)).toISOString(), end_time: new Date(Date.UTC(2026, 10, 7, 12, 0, 8)).toISOString() }];
+    const p = assignSkillCallsToConsumers([selection], [synthesis], new Map(), steps);
+    assertDeepEqual(p.beforeCall.size, 0);
+    assertDeepEqual(p.unplacedCalls[0] === selection, true);
+    const afterSteps = skillCall('skill_resource_selection', 1, 9);
+    assertDeepEqual(assignSkillCallsToConsumers([afterSteps], [synthesis], new Map(), steps).beforeCall.get(synthesis)[0] === afterSteps, true);
+});
+
 test('explicit parents preserve three levels and concurrent reviewers without requiring root results', () => {
     const records = [
         { request_id: 'root', lifecycle: { state: 'failed' }, step_count: 0 },
@@ -161,6 +172,42 @@ test('explicit parents preserve three levels and concurrent reviewers without re
     ]);
     assertDeepEqual(records[0].lifecycle.state, 'failed', 'children do not relabel a failed parent');
     assertDeepEqual(hierarchy.byRequest.size, 4);
+});
+
+test('verified HITL continuation inherits depth without adding a delegation edge', () => {
+    const root = { request_id: 'root', original_request_id: 'root', agent_name: 'chat', interrupted: true, hitl_checkpoint_id: 'approval' };
+    const resumed = { request_id: 'resumed', original_request_id: 'root', agent_name: 'chat', metadata: { resume_checkpoint_id: 'approval' } };
+    const child = { request_id: 'reviewer', original_request_id: 'root', parent_request_id: 'resumed' };
+    const hierarchy = buildExecutionHierarchy([resumed, child, root]);
+    assertDeepEqual(hierarchy.ordered.map(e => [e.execution.request_id, e.depth, e.depthKnown]), [
+        ['root', 0, true], ['resumed', 0, true], ['reviewer', 1, true],
+    ]);
+    assertDeepEqual(hierarchy.childrenByRequest.has('root'), false, 'resume is not another invocation');
+    assertDeepEqual(hierarchy.byRequest.get('resumed').parent_request_id, undefined, 'stored history is unchanged');
+    assertDeepEqual(executionLineageSummary(root).hitl_checkpoint_id, 'approval');
+
+    for (const records of [
+        [resumed, child],
+        [{ ...root, hitl_checkpoint_id: 'other' }, resumed, child],
+        [{ ...root, agent_name: 'other' }, resumed, child],
+        [{ ...root, interrupted: false }, resumed, child],
+        [root, { ...resumed, original_request_id: 'other' }, { ...child, original_request_id: 'other' }],
+        [root, { ...root, request_id: 'ambiguous' }, resumed, child],
+    ]) {
+        const entries = buildExecutionHierarchy(records).ordered;
+        assertDeepEqual(entries.find(e => e.execution.request_id === 'resumed').depthKnown, false);
+        assertDeepEqual(entries.find(e => e.execution.request_id === 'reviewer').depthKnown, false);
+    }
+
+    const nested = buildExecutionHierarchy([
+        { request_id: 'top', original_request_id: 'top' },
+        { ...root, original_request_id: 'top', parent_request_id: 'top' },
+        { ...resumed, original_request_id: 'top' },
+        { ...child, original_request_id: 'top' },
+    ]);
+    assertDeepEqual(nested.ordered.map(e => [e.depth, e.depthKnown, e.branchRoot]), [
+        [0, true, true], [1, true, false], [1, true, true], [2, true, false],
+    ]);
 });
 
 test('six-execution failed-root fixture and resumed child preserve recorded links without fabricated steps', () => {

@@ -81,7 +81,7 @@ const moduleURL = new URL('../static/js/views/dag.js', import.meta.url);
 let source = await readFile(moduleURL, 'utf8');
 source = source.replace(/from '(\.\.[^']+)'/g, (_, path) => `from '${new URL(path, moduleURL).href}'`);
 source += `
-export { openLLMCallDetails, buildLLMBackedNodeData, setDagDetailTab, selectExecution };
+export { openLLMCallDetails, buildLLMBackedNodeData, renderLLMPopupSummary, setDagDetailTab, selectExecution };
 export function testSeed(execution) {
     destroy();
     selected = execution;
@@ -244,6 +244,27 @@ try {
         observer.emit();
         assert.equal(detailHTML, before, `${interruption}: a queued old callback cannot append cards`);
     }
+    // First-look summaries retain actual call outcomes and distinguish logic preparation.
+    const failedCall = interaction(0, { type: 'synthesis_streaming', success: false, error: '<img onerror=alert(1)>' + 'x'.repeat(400), duration_ms: 2100, prompt_tokens: 1200, completion_tokens: 30 });
+    const failedNode = view.buildLLMBackedNodeData(failedCall, { nodeType: 'llm_call' });
+    const failedSummary = view.renderLLMPopupSummary(failedNode);
+    for (const phrase of ['Streaming Synthesis', 'Failed', '2.10s', '1,230 tokens', 'Recorded error', '&lt;img']) assert.ok(failedSummary.includes(phrase));
+    assert.doesNotMatch(failedSummary, /<img|x{241}|<pre|<details|Unique prompt|Unique response/);
+    assert.equal((failedSummary.match(/dag-step-status /g) || []).length, 1);
+    const unknown = view.renderLLMPopupSummary(view.buildLLMBackedNodeData({ type: 'plan_generation' }, {success:true}));
+    assert.match(unknown, /<dt>Model<\/dt><dd>Unrecorded<\/dd>/);
+    assert.doesNotMatch(unknown, /Succeeded/);
+    const prepare = view.renderLLMPopupSummary(view.buildLLMBackedNodeData({ type: 'conversation_history_prepare', category: 'logic', success: true, duration_ms: 5 }));
+    assert.match(prepare,/Preparation step/); assert.doesNotMatch(prepare,/Model|tokens/);
+    const logic = view.renderLLMPopupSummary(view.buildLLMBackedNodeData({type:'custom_logic',category:'logic',success:true}));
+    assert.match(logic, /Logic operation/); assert.doesNotMatch(logic, /Preparation step|<dt>Model<\/dt>/);
+    const child = view.renderLLMPopupSummary(view.buildLLMBackedNodeData(interaction(1, { type:'agent_llm_call', step_id:'step-2', source_component:'reviewer', call_description:'Inspect changed code' }), {nodeType:'agent_llm'}), 'review agent');
+    assert.match(child, /<dt>Step<\/dt><dd>step-2 · review agent<\/dd>/);
+    assert.match(child, /<dt>Source<\/dt><dd>reviewer<\/dd>/);
+    assert.match(child, /Inspect changed code/);
+    const bad = view.renderLLMPopupSummary(view.buildLLMBackedNodeData(interaction(1, {type:'<img src=x>',model:'<script>x</script>',source_component:'<b>source</b>'})));
+    assert.doesNotMatch(bad,/<img|<script|<b>/);
+    const ambiguous = view.renderLLMPopupSummary({...failedNode,placementUnknown:true});assert.match(ambiguous,/Exact prompt consumer unconfirmed/);
     console.log('LLM popup navigation, lazy reveal and ownership checks passed.');
 } finally {
     view.destroy();

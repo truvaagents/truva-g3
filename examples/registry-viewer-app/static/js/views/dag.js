@@ -18,6 +18,7 @@ import {
     syntaxHighlightJson,
     prettyPrintJsonText,
     formatResponseJson,
+    renderReadableMarkdown,
     copyToClipboard,
     formatConversationRequest,
 } from '../utils/format.js';
@@ -56,6 +57,7 @@ import {
     projectPipelineHookWrappers,
     unplacedPipelineHooks,
 } from '../utils/dag-graph.js';
+import { projectSkillInjections, renderSkillInjectionSummary, skillResumeSourceRequestID, skillRecordIdentity } from '../utils/skill-injections.js';
 
 // ---------------------------------------------------------------------------
 // Module-level state
@@ -67,6 +69,7 @@ let activeTab = 'dag-viz';
 let filter = 'all';
 let cyInstance = null;
 let legendCleanup = null;
+let synthesisDialogCleanup = null;
 let viewMode = 'full';
 let sortColumn = 'created_at';
 let sortDirection = 'desc';
@@ -115,6 +118,7 @@ let invocationServicesPending = null;
 let invocationServicesVersion = 0;
 let invokingStepTarget = null;
 let parentExecutionLookup = null;
+const skillPlacementContexts = new WeakMap();
 const lineageLoader = createExecutionLineageLoader(async (requestID, signal) => {
     // The generic API cache retains every ETag response. Family discovery has
     // its own one-family lifetime and must not accumulate there.
@@ -164,7 +168,7 @@ function renderLineageBadge(entry) {
     const level = known ? String(entry.depth) : '?';
     const tone = known ? (entry.depth ? `level-${((entry.depth - 1) % 4) + 1}` : 'root') : 'unknown';
     const parent = execution.parent_request_id;
-    const title = known ? `Delegation depth ${entry.depth}${parent ? `; parent ${parent}` : '; root execution'}`
+    const title = known ? `Delegation depth ${entry.depth}${parent ? `; parent ${parent}` : entry.resumeSourceID ? `; HITL continuation of ${entry.resumeSourceID}` : '; root execution'}`
         : `${lineageRelationLabel(entry) || 'Full ancestry not recorded'}${parent ? `; parent ${parent}` : ''}`;
     const arrow = parent ? (entry.depth > 0 && !entry.reason ? '↳' : '↗') : known ? '◆' : '⋯';
     return `<span class="dag-lineage-badge dag-lineage-${tone}" title="${escapeHtmlAttribute(title)}" aria-label="${escapeHtmlAttribute(title)}"><span aria-hidden="true">${arrow}</span> ${known && !entry.depth ? 'Root' : `L${level}`}</span>`;
@@ -615,6 +619,29 @@ async function openHookDetails(target, requestID, version) {
     return true;
 }
 
+async function openSkillDetails(target, requestID, version) {
+    const ownsView = () => selected?.request_id === requestID && selectionVersion === version;
+    if (!ownsView() || !target?.identity || !['projection', 'activation'].includes(target.type)) return false;
+    if (!await setDagDetailTab('dag-skills') || !ownsView() || activeTab !== 'dag-skills') return false;
+    const records = selected.skills?.[target.type === 'projection' ? 'projections' : 'activations'] || [];
+    const matches = records.map((record, index) => ({ record, index }))
+        .filter(({ record }) => skillRecordIdentity(record) === target.identity);
+    if (matches.length !== 1) {
+        const notice = document.createElement('div');
+        notice.className = 'dag-data-warning';
+        notice.setAttribute('role', 'status');
+        notice.textContent = matches.length ? 'This skill record cannot be distinguished from another retained record.'
+            : 'This skill record is unavailable in the latest retained evidence.';
+        document.getElementById('dagDetailContent').prepend(notice);
+        return false;
+    }
+    const card = document.getElementById(`dag-skill-${target.type}-${matches[0].index}`);
+    if (!card) return false;
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: 'start' });
+    return true;
+}
+
 function pipelineHookNodeData(hook, id) {
     const phase = pipelineHookPhaseLabel(hook.phase);
     const hookName = hook.hook_name || 'Unknown hook';
@@ -819,6 +846,12 @@ function buildLLMBackedNodeData(call, extras) {
     return Object.assign({
         callLabel: call._callLabel || callLabel(call),
         llmType: call.type || '',
+        callSuccess: typeof call.success === 'boolean' ? call.success : null,
+        callError: call.error || '',
+        callCategory: call.category || '',
+        callDescription: call.call_description || '',
+        parentStepId: call.step_id || '',
+        sourceComponent: call.source_component || '',
         model: call.model || '',
         duration: call.duration_ms || 0,
         tokens: (call.prompt_tokens || 0) + (call.completion_tokens || 0),
@@ -938,6 +971,7 @@ function isDagAccessDenied(error) {
 }
 
 function clearDagAccessState(error) {
+    closeSynthesisOutputDialog();
     cleanupDAGLegend();
     llmCardBatch?.dispose();
     llmCardBatch = null;
@@ -1003,6 +1037,7 @@ function clearDagAccessState(error) {
 }
 
 export function destroy() {
+    closeSynthesisOutputDialog();
     cleanupDAGLegend();
     llmCardBatch?.dispose();
     llmCardBatch = null;
@@ -1238,6 +1273,12 @@ function handleDagDetailContentClick(e) {
     const sectionHeader = e.target.closest('[data-toggle-section]');
     if (sectionHeader) {
         toggleStepSection(sectionHeader.dataset.toggleSection);
+        return;
+    }
+    const formattedOutput = e.target.closest('[data-open-synthesis-output]');
+    if (formattedOutput) {
+        e.stopPropagation();
+        openSynthesisOutput(Number(formattedOutput.dataset.openSynthesisOutput), formattedOutput);
         return;
     }
     // Copy LLM prompt or response — must be checked BEFORE the toggle-llm
@@ -1946,7 +1987,7 @@ function renderLegacyExecutionList() {
     const ranks = new Map(filtered.map((item, index) => [item.request_id, index]));
     const sections = [];
     for (const entry of hierarchy.ordered) {
-        if (entry.depth === 0) sections.push([]);
+        if (entry.branchRoot) sections.push([]);
         sections[sections.length - 1].push(entry);
     }
     sections.sort((a, b) => ranks.get(a[0].execution.request_id) - ranks.get(b[0].execution.request_id));
@@ -2342,7 +2383,36 @@ async function loadSelectedSection(section = activeDetailSection(), { force = fa
         if (!sectionLoad.current(ticket) || version !== selectionVersion || selected?.request_id !== requestID || section !== activeDetailSection()) return false;
         if (data.request_id !== requestID) throw new Error('Execution identity changed while loading.');
         if (section === 'raw' && typeof data.raw_execution_json !== 'string') throw new Error('Raw execution JSON is unavailable.');
+        let source = null;
+        const sourceID = section === 'flow' && Array.isArray(data.skills?.projections) && data.skills.projections.length
+            ? skillResumeSourceRequestID(data) : '';
+        if (sourceID) {
+            try {
+                // Exact original only: body-free skills plus its lightweight
+                // checkpoint snapshot. No family traversal or LLM-store read.
+                const reads = await Promise.allSettled(['skills', 'overview'].map(sourceSection =>
+                    fetchAPI(`/api/executions/${encodeURIComponent(sourceID)}/unified?section=${sourceSection}`, { signal: ticket.signal, cache: false })));
+                // A denial invalidates concurrent API reads. Retain the denial
+                // itself instead of mistaking its sibling's invalidation for
+                // merely unavailable source evidence.
+                const failure = reads.find(read => read.status === 'rejected' && isDagAccessDenied(read.reason))
+                    || reads.find(read => read.status === 'rejected');
+                if (failure) throw failure.reason;
+                const [skills, overview] = reads.map(read => read.value);
+                if (skills.data?.request_id === sourceID && overview.data?.request_id === sourceID) {
+                    source = { ...skills.data };
+                    if (overview.data.agent_name === source.agent_name && overview.data.interrupted === true &&
+                        overview.data.original_request_id === source.original_request_id) source.checkpoint = overview.data.checkpoint;
+                }
+            } catch (error) {
+                if (isDagAccessDenied(error) || error.name === 'AbortError') throw error;
+                // Missing original evidence does not hide this execution. Its
+                // inherited placement stays unconfirmed rather than guessed.
+            }
+        }
+        if (!sectionLoad.current(ticket) || version !== selectionVersion || selected?.request_id !== requestID || section !== activeDetailSection()) return false;
         selected = normalizeExecutionView({ ...selectedOverview, ...retainObservedResumeNumbering(data) });
+        if (section === 'flow') skillPlacementContexts.set(selected, { execution: selected, source });
         selectedSection = section;
         sectionPending = false;
         annotateCallLabels(selected.llm_interactions);
@@ -2360,6 +2430,7 @@ async function loadSelectedSection(section = activeDetailSection(), { force = fa
 }
 
 async function selectExecution(requestId, { restoreTimelineActionFocus = false, restoreTab = '', restoreViewMode = 'full' } = {}) {
+    closeSynthesisOutputDialog();
     const version = ++selectionVersion;
     const ticket = detailLoad.begin();
     sectionLoad.cancel();
@@ -2457,6 +2528,7 @@ function updateDetailTabs() {
 }
 
 function setDagDetailTab(tab) {
+    closeSynthesisOutputDialog();
     activeTab = tab === 'dag-parent' && !selected?.parent_request_id ? 'dag-viz' : tab;
     document.querySelectorAll('.node-popup').forEach(p => p.remove());
     document.querySelectorAll('#dagDetailPanel .detail-tab').forEach(button => button.classList.toggle('active', button.dataset.tab === activeTab));
@@ -2470,6 +2542,7 @@ function rawExecutionText(execution = selected) {
 }
 
 function renderExecutionDetail(viewport = null) {
+    closeSynthesisOutputDialog();
     cleanupDAGLegend();
     if (!selected) return;
 
@@ -2591,8 +2664,10 @@ function renderSkillTechnicalRecord(item, label = 'Technical record') {
     </details>`;
 }
 
-function renderSkillEventCard({ type, status, title, badge, identity, body, technical }) {
-    return `<article class="skill-event-card skill-event-${type} skill-status-${status}">
+function renderSkillEventCard({ type, status, title, badge, identity, body, technical, detailIndex }) {
+    const focusTarget = Number.isSafeInteger(detailIndex) && detailIndex >= 0 && ['projection', 'activation'].includes(type)
+        ? ` id="dag-skill-${type}-${detailIndex}" tabindex="-1"` : '';
+    return `<article${focusTarget} class="skill-event-card skill-event-${type} skill-status-${status}">
         <div class="skill-event-header">
             <div><span class="skill-event-kind">${escapeHtml(type.replace(/-/g, ' '))}</span><h4>${escapeHtml(title)}</h4></div>
             <span class="skill-lifecycle-badge ${status}">${escapeHtml(badge)}</span>
@@ -2721,10 +2796,10 @@ function renderSkillExecution(container) {
         });
     });
 
-    const activationCards = rows(activations, item => {
+    const activationCards = rows(activations, (item, detailIndex) => {
         const status = skillEventStatus(item.decision, item.admission);
         return renderSkillEventCard({
-            type: 'activation', status,
+            type: 'activation', status, detailIndex,
             title: `${item.boundary || 'unknown boundary'} · phase ${item.phase_number || 0}`,
             badge: item.decision || item.admission || 'recorded',
             identity: renderSkillIdentity(item.skill, metadata),
@@ -2781,7 +2856,7 @@ function renderSkillExecution(container) {
         });
     });
 
-    const projectionCards = rows(projections, item => {
+    const projectionCards = rows(projections, (item, detailIndex) => {
         const status = skillEventStatus(item.outcome);
         const projectedSkills = (item.skill_refs || []).map(ref => renderSkillIdentity(ref, metadata, { compact: true })).join('');
         const projectedResources = (item.resource_refs || []).map(ref => `<div class="skill-resource-ref">
@@ -2789,7 +2864,7 @@ function renderSkillExecution(container) {
             <code>${escapeHtml(skillVersionIdentity(ref.skill))}</code>
         </div>`).join('');
         return renderSkillEventCard({
-            type: 'projection', status,
+            type: 'projection', status, detailIndex,
             title: `${item.boundary || 'unknown boundary'} · ${item.prompt_kind || 'prompt'}`,
             badge: item.outcome || 'recorded',
             body: `<div class="skill-event-meta">
@@ -2891,13 +2966,18 @@ function renderClarificationDetails(value, label, description, compact = false) 
     if (!clarification) return '';
     const missingFields = Array.isArray(clarification.missing_fields)
         ? clarification.missing_fields.filter(field => typeof field === 'string') : [];
-    return `<details class="dag-clarification-details" style="${compact ? 'display: inline-block;' : 'margin-top: 10px;'} font-size: 12px;">
-        <summary style="cursor: pointer; color: var(--accent-orange); font-weight: 600;">${escapeHtml(label)}</summary>
-        <div style="margin-top: 8px; color: var(--text-primary); overflow-wrap: anywhere; max-width: 560px;">
-            <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;">${escapeHtml(description)}</div>
-            <pre style="white-space: pre-wrap; font: inherit; margin: 0 0 10px;">${escapeHtml(clarification.question)}</pre>
-            ${missingFields.length ? `<strong>Missing fields</strong><ul style="white-space: pre-wrap; padding-left: 20px; margin: 4px 0 10px;">${missingFields.map(field => `<li>${escapeHtml(field)}</li>`).join('')}</ul>` : ''}
-            ${typeof clarification.partial_progress === 'string' && clarification.partial_progress ? `<strong>Partial progress</strong><pre style="white-space: pre-wrap; font: inherit; margin: 4px 0 0;">${escapeHtml(clarification.partial_progress)}</pre>` : ''}
+    return `<details class="dag-clarification-details${compact ? ' dag-clarification-compact' : ''}">
+        <summary aria-label="${escapeHtmlAttribute(`${label}: view recorded question`)}" title="${escapeHtmlAttribute(label)}">
+            <svg class="dag-clarification-icon" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="8"></circle><path d="M7.8 7.4a2.3 2.3 0 0 1 4.4.9c0 1.6-2.2 1.8-2.2 3.2M10 14h.01"></path></svg>
+            <span>${escapeHtml(compact ? 'Clarification' : label)}</span>
+            <svg class="dag-clarification-chevron" width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4.5 3 3 3-3"></path></svg>
+        </summary>
+        <div class="dag-clarification-content">
+            ${compact ? `<strong class="dag-clarification-title">${escapeHtml(label)}</strong>` : ''}
+            <pre class="dag-clarification-question">${escapeHtml(clarification.question)}</pre>
+            ${missingFields.length ? `<strong class="dag-clarification-section-title">Missing fields</strong><ul class="dag-clarification-fields">${missingFields.map(field => `<li>${escapeHtml(field)}</li>`).join('')}</ul>` : ''}
+            ${typeof clarification.partial_progress === 'string' && clarification.partial_progress ? `<strong class="dag-clarification-section-title">Partial progress</strong><pre class="dag-clarification-progress">${escapeHtml(clarification.partial_progress)}</pre>` : ''}
+            <p class="dag-clarification-description">${escapeHtml(description)}</p>
         </div>
     </details>`;
 }
@@ -3160,7 +3240,7 @@ function computeExecutionStepLevels(execution) {
     return levels;
 }
 
-// Legend overlays are request/view-owned. Only an open panel installs document
+// Canvas overlays are request/view-owned. Only an open panel installs document
 // listeners, and every render, access denial and view teardown releases them.
 function cleanupDAGLegend() {
     legendCleanup?.();
@@ -3168,6 +3248,34 @@ function cleanupDAGLegend() {
 }
 
 function bindDAGCanvasControls(container) {
+    const clarification = container.querySelector('.dag-clarification-compact');
+    let clarificationDismissal = null;
+    const closeClarification = (restoreFocus = false) => {
+        if (clarification) clarification.open = false;
+        clarificationDismissal?.abort();
+        clarificationDismissal = null;
+        if (restoreFocus && clarification?.isConnected) clarification.querySelector('summary')?.focus({ preventScroll: true });
+    };
+    clarification?.addEventListener('toggle', () => {
+        clarificationDismissal?.abort();
+        clarificationDismissal = null;
+        if (!clarification.open) return;
+        clarificationDismissal = new AbortController();
+        const options = { signal: clarificationDismissal.signal, capture: true };
+        document.addEventListener('pointerdown', event => {
+            if (!clarification.contains(event.target)) closeClarification();
+        }, options);
+        document.addEventListener('focusin', event => {
+            if (!clarification.contains(event.target)) closeClarification();
+        }, options);
+        document.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeClarification(true);
+        }, options);
+    });
+    legendCleanup = () => closeClarification();
     const controls = container.querySelector('.dag-legend-controls');
     const toggle = controls?.querySelector('#dagLegendToggle');
     const panel = controls?.querySelector('#dagLegendPanel');
@@ -3210,7 +3318,7 @@ function bindDAGCanvasControls(container) {
         closeButton.focus({ preventScroll: true });
     });
     closeButton.addEventListener('click', () => close(true));
-    legendCleanup = () => close();
+    legendCleanup = () => { close(); closeClarification(); };
 }
 
 // Read computed Cytoscape styles instead of maintaining another color/shape
@@ -3262,7 +3370,11 @@ function collectDAGLegendEntries(graph) {
     graph?.nodes().forEach(node => {
         const data = node.data();
         const type = data.nodeType || 'step';
-        if (data.isAgentInvocation) add('nodes', 'delegated_agent', 'Delegated agent', 'Invokes another agent', node);
+        if (type === 'skill_injection' || type === 'skill_activation') {
+            add('nodes', `skill:${type}:${data.activationKind}:${data.injectionState}${data.record?.outcome === 'reused' ? ':reused' : ''}${data.placementKind ? `:${data.placementKind}` : ''}`,
+                `${data.title} · ${data.modeLabel}`, data.placementKind === 'inherited' ? 'Retained from the original interrupted execution'
+                    : data.placementKind === 'resume' ? 'Prepared at checkpoint resume; no model call implied' : type === 'skill_activation' ? 'Recorded activation; injection unconfirmed' : 'Recorded prompt composition; open for skill versions and content loading', node);
+        } else if (data.isAgentInvocation) add('nodes', 'delegated_agent', 'Delegated agent', 'Invokes another agent', node);
         else if (['llm_call', 'llm_step', 'skill_llm', 'agent_llm', 'memory_llm'].includes(type)) {
             add('nodes', `llm:${type}:${data.llmType}`, getLLMType(data.llmType).label, data.llmType === 'conversation_history_prepare' ? 'Context preparation' : 'LLM call', node);
         } else if (type === 'checkpoint') {
@@ -3289,10 +3401,14 @@ function collectDAGLegendEntries(graph) {
         agent_llm: ['Agent LLM call', 'Links agent-side model activity'],
         memory_llm: ['Memory activity', 'Links memory processing'],
         failed: ['Failed-step connection', 'Links activity from a failed step'],
+        step_dependency: ['Step dependency', 'The target waits for its prerequisite step'],
         implicit_dependency: ['Earlier-step data', 'Data provenance; not execution ordering'],
         pipeline_hook: ['Hook sequence', 'Places a hook in the execution flow'],
         phase_transition: ['Phase transition', 'Connects planning phases'],
         skill_selection: ['Skill selection', 'Links a selector to its consumer'],
+        skill_injection: ['Prompt injection', 'Connects a recorded skill projection to its exact prompt consumer'],
+        skill_inherited: ['Inherited skill context', 'From the original execution; association, not execution order'],
+        skill_resume: ['Resume preparation', 'Applied at resume entry; association, not a model call'],
         hook_evidence: ['Unplaced evidence', 'Association only; placement not recorded'],
         skill_evidence: ['Unplaced evidence', 'Association only; placement not recorded'],
     };
@@ -3302,13 +3418,6 @@ function collectDAGLegendEntries(graph) {
         let [label, description] = edgeLabels[type] || ['Execution flow', 'Connects execution activity'];
         if (type === 'llm_step' && data.llmType) {
             label = `${getLLMType(data.llmType).label} link`;
-        } else if (type === 'flow') {
-            const source = edge.source?.()?.data?.();
-            const target = edge.target?.()?.data?.();
-            if (source && target && (!source.nodeType || source.nodeType === 'step') && (!target.nodeType || target.nodeType === 'step')) {
-                label = 'Step dependency';
-                description = 'The target waits for its prerequisite step';
-            }
         }
         const key = JSON.stringify([label, edge.style('line-color'), edge.style('line-style'), edge.style('line-dash-pattern'), edge.style('target-arrow-color'), edge.style('target-arrow-shape')]);
         add('connections', key, label, description, edge, true);
@@ -3443,6 +3552,11 @@ function initCytoscape() {
         }
         const skillPlacement = assignSkillCallsToConsumers(
             llmInteractions, [...Object.values(llmByPhase).flat(), ...synthesisCalls], consumerPhases,
+            selected.result?.steps || [],
+        );
+        const skillInjections = projectSkillInjections(
+            selected.skills, [...Object.values(llmByPhase).flat(), ...synthesisCalls], consumerPhases,
+            skillPlacementContexts.get(selected) || { execution: selected },
         );
         let skillNodeIndex = 0;
         const skillNode = (call, placementUnknown = false) => {
@@ -3466,12 +3580,28 @@ function initCytoscape() {
                 if (previous) edges.push({ data: { source: previous, target: id, edgeType: 'skill_selection' } });
                 previous = id;
             }
-            if (previous) edges.push({ data: { source: previous, target: consumerID, edgeType: 'skill_selection' } });
+            for (const injection of skillInjections.beforeCall.get(consumer) || []) {
+                nodes.push({ data: injection });
+                if (!first) first = injection.id;
+                if (previous) edges.push({ data: { source: previous, target: injection.id, edgeType: 'skill_injection' } });
+                previous = injection.id;
+            }
+            if (previous) edges.push({ data: { source: previous, target: consumerID,
+                edgeType: skillInjections.beforeCall.has(consumer) ? 'skill_injection' : 'skill_selection' } });
             return first || consumerID;
         };
         for (const call of skillPlacement.unplacedCalls) {
             const id = skillNode(call, true);
             edges.push({ data: { source: 'orchestrator', target: id, edgeType: 'skill_evidence' } });
+        }
+        for (const injection of skillInjections.contextual) {
+            nodes.push({ data: injection });
+            edges.push({ data: { source: 'orchestrator', target: injection.id,
+                edgeType: injection.placementKind === 'inherited' ? 'skill_inherited' : 'skill_resume' } });
+        }
+        for (const injection of skillInjections.unplaced) {
+            nodes.push({ data: injection });
+            edges.push({ data: { source: 'orchestrator', target: injection.id, edgeType: 'skill_evidence' } });
         }
         const afterPlanningByPhase = assignAfterPlanningHooksToPhases(
             storedPipelineHooks.filter(hook => hook.phase === 'after_planning'),
@@ -3722,7 +3852,7 @@ function initCytoscape() {
                                 data: {
                                     source: dep,
                                     target: step.step_id,
-                                    edgeType: depFailed ? 'failed' : undefined
+                                    edgeType: depFailed ? 'failed' : 'step_dependency'
                                 }
                             });
                         }
@@ -4178,7 +4308,7 @@ function initCytoscape() {
                     data: {
                         source: dep,
                         target: step.step_id,
-                        edgeType: depFailed ? 'failed' : undefined
+                        edgeType: depFailed ? 'failed' : 'step_dependency'
                     }
                 });
             });
@@ -4441,12 +4571,12 @@ function initCytoscape() {
                 }
             },
             {
-                // Edges - subtle teal lines
+                // Execution flow is the default connection style.
                 selector: 'edge',
                 style: {
                     'width': 2,
-                    'line-color': '#3d5a6e',
-                    'target-arrow-color': '#64d2ff',
+                    'line-color': '#909090',
+                    'target-arrow-color': '#909090',
                     'target-arrow-shape': 'triangle',
                     'curve-style': 'bezier',
                     'arrow-scale': 1.2,
@@ -4456,12 +4586,35 @@ function initCytoscape() {
             {
                 selector: 'edge:selected',
                 style: {
-                    'line-color': '#0a84ff',
-                    'target-arrow-color': '#0a84ff',
                     'width': 3
                 }
             },
+            {
+                selector: 'edge[edgeType="step_dependency"]',
+                style: {
+                    'line-color': '#f5ed47',
+                    'target-arrow-color': '#f5ed47',
+                    'line-style': 'dashed',
+                    'line-dash-pattern': [11, 5]
+                }
+            },
             // === Full Flow Node Types ===
+            {
+                selector: 'node[nodeType="skill_injection"], node[nodeType="skill_activation"]',
+                style: {
+                    'background-color': '#182d32', 'border-color': 'data(accent)',
+                    'border-width': 2, 'color': '#edf7fb', 'shape': 'round-rectangle',
+                    'width': 235, 'height': 90, 'font-size': 10.5, 'text-wrap': 'wrap', 'text-max-width': 215,
+                }
+            },
+            {
+                selector: 'node[injectionState="failed"]',
+                style: { 'background-color': '#3d2026', 'border-style': 'dashed' }
+            },
+            {
+                selector: 'node[injectionState="empty"], node[injectionState="activation_only"]',
+                style: { 'background-color': '#252d35', 'border-style': 'dashed' }
+            },
             {
                 selector: 'node[nodeType="skill_llm"]',
                 style: {
@@ -4896,6 +5049,27 @@ function initCytoscape() {
                 }
             },
             {
+                selector: 'edge[edgeType="skill_selection"]',
+                style: {
+                    'line-color': '#f478e8',
+                    'target-arrow-color': '#f478e8',
+                    'line-style': 'dashed',
+                    'line-dash-pattern': [6, 3, 1, 3]
+                }
+            },
+            {
+                selector: 'edge[edgeType="skill_injection"]',
+                style: { 'line-color': '#3ed6ba', 'target-arrow-color': '#3ed6ba', 'target-arrow-shape': 'triangle', 'line-style': 'solid' }
+            },
+            {
+                selector: 'edge[edgeType="skill_inherited"]',
+                style: { 'line-color': '#f3bb63', 'line-style': 'dotted', 'target-arrow-shape': 'none', 'width': 1.5 }
+            },
+            {
+                selector: 'edge[edgeType="skill_resume"]',
+                style: { 'line-color': '#64d2ff', 'line-style': 'dashed', 'target-arrow-shape': 'none', 'width': 1.5 }
+            },
+            {
                 selector: 'edge[edgeType="hook_evidence"], edge[edgeType="skill_evidence"]',
                 style: {
                     'line-style': 'dotted',
@@ -4960,7 +5134,7 @@ function initCytoscape() {
             return;
         }
         // Handle different node types in full flow mode
-        if (nodeType === 'orchestrator' || nodeType === 'llm_call' || nodeType === 'skill_llm' || nodeType === 'llm_step' || nodeType === 'agent_llm' || nodeType === 'memory_llm' || nodeType === 'pipeline_hook' || nodeType === 'checkpoint' || nodeType === 'response' || nodeType === 'phase_boundary') {
+        if (nodeType === 'orchestrator' || nodeType === 'llm_call' || nodeType === 'skill_llm' || nodeType === 'skill_injection' || nodeType === 'skill_activation' || nodeType === 'llm_step' || nodeType === 'agent_llm' || nodeType === 'memory_llm' || nodeType === 'pipeline_hook' || nodeType === 'checkpoint' || nodeType === 'response' || nodeType === 'phase_boundary') {
             showFullFlowNodePopup(node, nodeData);
         } else {
             // Step node - use existing logic
@@ -4997,6 +5171,49 @@ function initCytoscape() {
 // DAG Popups
 // ---------------------------------------------------------------------------
 
+// Skill selector calls retain their compact summary.
+function renderLLMPopupSummary(data, parentLabel = '') {
+    const e = value => escapeHtml(String(value ?? ''));
+    const config = getLLMType(data.llmType);
+    const title = config.listLabel || config.label;
+    const preparation = data.llmType === 'conversation_history_prepare';
+    const logic = preparation || data.callCategory === 'logic';
+    const hasMetadata = !logic || data.model || data.callLabel || data.parentStepId || data.sourceComponent;
+    const outcome = data.callSuccess === true ? ['Succeeded', 'completed']
+        : data.callSuccess === false ? ['Failed', 'failed'] : ['Unrecorded', 'pending'];
+    const purposes = {
+        conversation_history_prepare: 'Prepares conversation history within the prompt budget.',
+        conversation_history_compaction: 'Summarizes older conversation turns for planning.',
+        activity_compaction_incremental: 'Summarizes recent activity for planning.',
+        event_summarization: 'Summarizes step outcomes for memory.',
+    };
+    const purpose = purposes[data.llmType] || (data.nodeType === 'agent_llm' ? data.callDescription : '');
+    const metrics = [];
+    if (Number.isFinite(data.duration) && data.duration > 0) metrics.push(`<span class="dag-popup-metric dag-popup-duration" title="Call duration">${formatDuration(data.duration)}</span>`);
+    if (Number.isSafeInteger(data.tokens) && data.tokens > 0) metrics.push(`<span class="dag-popup-metric dag-popup-tokens">${data.tokens.toLocaleString('en-US')} tokens</span>`);
+    return `<div class="dag-call-popup-summary">
+        <div class="dag-call-popup-heading">
+            <span class="dag-call-popup-title" style="color: ${config.accent}">${config.icon} ${e(title)}</span>
+            <span class="dag-step-status ${outcome[1]}">${outcome[0]}</span>
+        </div>
+        ${purpose ? `<p class="dag-call-popup-purpose">${e(truncateText(purpose, 180))}</p>` : ''}
+        <div class="dag-call-popup-meta">
+            ${logic ? `<p>${preparation ? 'Preparation step' : 'Logic operation'}</p>` : ''}
+            ${hasMetadata ? `<dl class="dag-popup-fields">
+                ${data.model ? `<div><dt>Model</dt><dd><span class="dag-call-popup-model">${e(data.model)}</span></dd></div>`
+                    : logic ? '' : '<div><dt>Model</dt><dd>Unrecorded</dd></div>'}
+                ${data.callLabel ? `<div><dt>Call</dt><dd>${e(data.callLabel)}</dd></div>` : ''}
+                ${data.parentStepId ? `<div><dt>Step</dt><dd>${e(data.parentStepId)}${parentLabel && parentLabel !== data.parentStepId ? ` · ${e(parentLabel)}` : ''}</dd></div>` : ''}
+                ${data.sourceComponent ? `<div><dt>Source</dt><dd>${e(data.sourceComponent)}</dd></div>` : ''}
+            </dl>` : ''}
+        </div>
+        ${metrics.length ? `<div class="dag-call-popup-metrics">${metrics.join('')}</div>` : ''}
+        ${data.callError ? `<dl class="dag-popup-fields dag-call-popup-error"><div><dt>Recorded error</dt><dd>${e(truncateText(data.callError, 240))}</dd></div></dl>` : ''}
+        ${data.placementUnknown ? '<p class="dag-call-popup-note">Exact prompt consumer unconfirmed.</p>' : ''}
+    </div>`;
+}
+
+
 // Popup for Full Flow node types (orchestrator, llm_call, checkpoint, response)
 function showFullFlowNodePopup(node, nodeData) {
     document.querySelectorAll('.node-popup').forEach(p => p.remove());
@@ -5023,12 +5240,22 @@ function showFullFlowNodePopup(node, nodeData) {
                 <div data-agent-parent-info>${renderAgentParentInfo()}</div>
             `;
             break;
-        case 'skill_llm':
+        case 'skill_injection':
+        case 'skill_activation':
+            title = `📚 ${nodeData.title || 'Skill evidence'} — ${nodeData.modeLabel || 'Activation unrecorded'}`;
+            color = nodeData.accent || 'var(--text-muted)';
+            content = renderSkillInjectionSummary(nodeData);
+            break;
+        case 'skill_llm': {
+            const config = getLLMType(nodeData.llmType);
+            title = `${config.icon} ${config.listLabel || config.label}`;
+            color = config.accent;
+            content = renderLLMPopupSummary(nodeData);
+            break;
+        }
         case 'llm_call':
-            const skillCall = nodeType === 'skill_llm';
-            const callConfig = getLLMType(nodeData.llmType);
-            title = skillCall ? `${callConfig.icon} ${callConfig.label}` : '💭 LLM Call';
-            color = skillCall ? callConfig.accent : 'var(--accent-blue)';
+            title = '💭 LLM Call';
+            color = 'var(--accent-blue)';
             const llmType = nodeData.llmType || 'unknown';
             const model = nodeData.model || 'unknown';
             const duration = nodeData.duration || 0;
@@ -5089,8 +5316,6 @@ function showFullFlowNodePopup(node, nodeData) {
                     <div>${tokens.toLocaleString()}</div>
                 </div>` : ''}
                 ${isPlanningType(llmType) ? renderPlannerClarifications(selected, nodeData.phaseNumber || 1) : ''}
-                ${skillCall && nodeData.success === false ? `<div class="dag-data-warning"><strong>Failed</strong>${nodeData.error ? `<div>${escapeHtml(nodeData.error)}</div>` : ''}</div>` : ''}
-                ${skillCall && nodeData.placementUnknown ? '<p class="pipeline-hook-placement-note">Placement could not be established from retained phase and timing evidence. The dotted link associates this call with the execution.</p>' : ''}
             `;
             break;
         case 'memory_llm': {
@@ -5193,6 +5418,7 @@ function showFullFlowNodePopup(node, nodeData) {
                         letter-spacing: 0.5px;
                     ">${escapeHtml(formattedMemType)}</span>
                 </div>
+                ${nodeData.model || (nodeData.callCategory !== 'logic' && memLlmType !== 'conversation_history_prepare') ? `
                 <div style="margin-top: 12px;">
                     <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;">Model</div>
                     <span style="
@@ -5207,6 +5433,7 @@ function showFullFlowNodePopup(node, nodeData) {
                         color: #d4a5ff;
                     ">${escapeHtml(memModel)}</span>
                 </div>
+                ` : ''}
                 ${nodeData.callLabel ? `
                 <div style="margin-top: 12px;">
                     <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;">Call ID</div>
@@ -5539,41 +5766,48 @@ function showFullFlowNodePopup(node, nodeData) {
             `;
             break;
         case 'phase_boundary':
-            title = `🔄 Phase ${nodeData.phaseFrom || '?'} → ${nodeData.phaseTo || '?'}`;
+            const phaseFrom = escapeHtml(nodeData.phaseFrom || '?');
+            const phaseTo = escapeHtml(nodeData.phaseTo || '?');
+            title = `🔄 Phase ${phaseFrom} → ${phaseTo}`;
             color = '#64d2ff';
             const phaseContinuationNote = nodeData.continuationNote || '';
             content = `
-                <div style="margin-top: 10px;">
-                    <div style="font-size: 11px; color: var(--text-muted);">Phase Transition</div>
-                    <div style="font-weight: 500; color: #64d2ff;">Phase ${nodeData.phaseFrom || '?'} completed → Phase ${nodeData.phaseTo || '?'} begins</div>
-                </div>
-                ${phaseContinuationNote ? `
-                <div style="margin-top: 10px;">
-                    <div style="font-size: 11px; color: var(--text-muted);">Continuation Note</div>
-                    <div style="font-size: 12px; line-height: 1.4; max-height: 80px; overflow-y: auto;">${escapeHtml(phaseContinuationNote)}</div>
-                </div>` : ''}
-                <div style="margin-top: 10px;">
-                    <div style="font-size: 11px; color: var(--text-muted);">Type</div>
-                    <span style="
-                        display: inline-block;
-                        padding: 4px 12px;
-                        background: linear-gradient(135deg, rgba(100, 210, 255, 0.2) 0%, rgba(100, 210, 255, 0.1) 100%);
-                        border: 1px solid rgba(100, 210, 255, 0.4);
-                        border-radius: 6px;
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: #64d2ff;
-                        letter-spacing: 0.5px;
-                    ">ITERATIVE PLANNING</span>
-                </div>
+                <dl class="dag-phase-popup-fields">
+                    <div>
+                        <dt>Phase Transition</dt>
+                        <dd style="font-weight: 500; color: #64d2ff;">Phase ${phaseFrom} completed → Phase ${phaseTo} begins</dd>
+                    </div>
+                    ${phaseContinuationNote ? `
+                    <div>
+                        <dt>Continuation Note</dt>
+                        <dd class="dag-phase-popup-note">${escapeHtml(phaseContinuationNote)}</dd>
+                    </div>` : ''}
+                    <div>
+                        <dt>Type</dt>
+                        <dd><span style="
+                            display: inline-block;
+                            padding: 4px 12px;
+                            background: linear-gradient(135deg, rgba(100, 210, 255, 0.2) 0%, rgba(100, 210, 255, 0.1) 100%);
+                            border: 1px solid rgba(100, 210, 255, 0.4);
+                            border-radius: 6px;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: #64d2ff;
+                            letter-spacing: 0.5px;
+                        ">ITERATIVE PLANNING</span></dd>
+                    </div>
+                </dl>
             `;
             break;
         default:
             return;
     }
 
+    const skillPopup = ['skill_injection', 'skill_activation'].includes(nodeType);
+    const skillCallPopup = nodeType === 'skill_llm';
+    const compactPopup = skillPopup || skillCallPopup || nodeType === 'pipeline_hook';
     const popup = document.createElement('div');
-    popup.className = nodeType === 'pipeline_hook' ? 'node-popup dag-hook-popup' : 'node-popup';
+    popup.className = skillPopup ? 'node-popup dag-skill-popup' : skillCallPopup ? 'node-popup dag-call-popup' : nodeType === 'pipeline_hook' ? 'node-popup dag-hook-popup' : 'node-popup';
     popup.style.cssText = `
         position: absolute;
         background: linear-gradient(135deg, rgba(25, 25, 35, 0.98) 0%, rgba(15, 15, 22, 0.98) 100%);
@@ -5582,9 +5816,9 @@ function showFullFlowNodePopup(node, nodeData) {
         border: 1px solid rgba(255, 255, 255, 0.15);
         border-radius: 16px;
         padding: 18px 20px;
-        ${nodeType === 'pipeline_hook' ? 'width: 340px; max-width: calc(100vw - 16px); min-width: 0;' : 'max-width: 380px; min-width: 280px;'}
+        ${compactPopup ? 'width: 340px; max-width: calc(100vw - 16px); min-width: 0;' : 'max-width: 380px; min-width: 280px;'}
         z-index: 1000;
-        font-size: 13px;
+        font-size: ${skillPopup || skillCallPopup ? 'var(--dag-popup-body-size)' : '13px'};
         box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5),
                     0 8px 24px rgba(0, 0, 0, 0.3),
                     inset 0 1px 0 rgba(255, 255, 255, 0.1),
@@ -5592,15 +5826,21 @@ function showFullFlowNodePopup(node, nodeData) {
     `;
 
     popup.innerHTML = `
-        ${nodeType === 'pipeline_hook' ? '' : `<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
+        ${compactPopup ? '' : `<div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
             <div style="font-weight: 600; color: ${color};">${title}</div>
         </div>`}
         ${content}
         ${nodeData.llmCallIdentity ? `<button type="button" class="dag-popup-detail-link" data-llm-call-details>View details in ${nodeData.llmDetailTab === 'dag-pre' ? 'Pre-Execution' : nodeData.llmDetailTab === 'dag-post' ? 'Post-Execution' : 'LLM Calls'} →</button>` : ''}
+        ${skillPopup ? '<button type="button" class="dag-popup-detail-link" data-skill-details>View in Skills →</button>' : ''}
         ${nodeData.hookIdentity ? `<button type="button" class="dag-popup-detail-link" data-hook-details>View details in ${nodeData.hookDetailTab === 'dag-pre' ? 'Pre-Execution' : nodeData.hookDetailTab === 'dag-post' ? 'Post-Execution' : 'Raw JSON'} →</button>` : ''}
     `;
 
     popup.addEventListener('click', handleLineageAction);
+    popup.querySelector('[data-skill-details]')?.addEventListener('click', () => {
+        if (popupRequestID !== selected?.request_id || popupSelectionVersion !== selectionVersion) return;
+        popup.remove();
+        void openSkillDetails(nodeData.skillDetailTarget, popupRequestID, popupSelectionVersion);
+    });
     popup.querySelector('[data-llm-call-details]')?.addEventListener('click', () => {
         void openLLMCallDetails({ identity: nodeData.llmCallIdentity, tab: nodeData.llmDetailTab }, popupRequestID, popupSelectionVersion);
     });
@@ -5620,6 +5860,11 @@ function showFullFlowNodePopup(node, nodeData) {
 
     // Clamp to viewport so popup is fully visible
     document.body.appendChild(popup);
+    if (nodeType === 'phase_boundary') {
+        const width = popup.getBoundingClientRect().width * 0.9;
+        popup.style.minWidth = '0';
+        popup.style.width = `min(${width}px, calc(100vw - 16px))`;
+    }
     const popupRect = popup.getBoundingClientRect();
     popupLeft = Math.max(8, Math.min(popupLeft, window.innerWidth - popupRect.width - 8));
     popupTop = Math.max(8, Math.min(popupTop, window.innerHeight - popupRect.height - 8));
@@ -5678,18 +5923,18 @@ function showNodePopup(node, step, result) {
 
     popup.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span style="font-weight: 600; font-size: 13px; color: var(--accent-teal);">${step.agent_name || capability}</span>
+            <span style="font-weight: 600; font-size: 13px; color: var(--accent-teal);">${escapeHtml(step.agent_name || capability)}</span>
             <span style="padding: 4px 10px; border-radius: 12px; font-size: 10px; font-weight: 600; background: ${statusColor}20; color: ${statusColor};">
                 ${status.toUpperCase()}
             </span>
         </div>
         ${capability && capability !== step.agent_name ? `
             <div style="font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">
-                <span style="color: var(--accent-purple);">⚡</span> ${capability}
+                <span style="color: var(--accent-purple);">⚡</span> ${escapeHtml(capability)}
             </div>
         ` : ''}
         ${step.metadata?.viewer_payloads_deferred || result?.metadata?.viewer_payloads_deferred ? '<div class="dag-data-warning">Overview preview. Open Step Details for the exact instruction, request, response and error.</div>' : ''}
-        <div style="color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">${truncateInstruction(step.instruction)}</div>
+        <div style="color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;">${escapeHtml(truncateInstruction(step.instruction))}</div>
 
         <!-- Execution Flow Info -->
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;">
@@ -5728,14 +5973,14 @@ function showNodePopup(node, step, result) {
         ${dependsOn.length > 0 ? `
             <div style="margin-bottom: 12px; padding: 8px 10px; background: rgba(0,0,0,0.2); border-radius: 8px; font-size: 11px;">
                 <span style="color: var(--text-muted);">Depends on:</span>
-                <span style="color: var(--text-secondary); margin-left: 6px;">${dependsOn.join(', ')}</span>
+                <span style="color: var(--text-secondary); margin-left: 6px;">${dependsOn.map(escapeHtml).join(', ')}</span>
             </div>
         ` : ''}
 
         ${implicitDeps.length > 0 ? `
             <div style="margin-bottom: 12px; padding: 8px 10px; background: ${DAG_PROVENANCE_COLOR}14; border-left: 2px dotted ${DAG_PROVENANCE_COLOR}; border-radius: 8px; font-size: 11px;">
                 <span style="color: ${DAG_PROVENANCE_COLOR}; font-weight: 600;">Uses results from earlier steps:</span>
-                <span style="color: var(--text-secondary); margin-left: 6px;">${implicitDeps.join(', ')}</span>
+                <span style="color: var(--text-secondary); margin-left: 6px;">${implicitDeps.map(escapeHtml).join(', ')}</span>
                 <div style="color: var(--text-muted); margin-top: 4px;">Data lineage only; this does not control execution order.</div>
             </div>
         ` : ''}
@@ -6409,7 +6654,11 @@ function toggleLLMInteraction(idx, type) {
             if (type === 'system_prompt' || type === 'prompt') {
                 content.innerHTML = `<pre style="white-space: pre-wrap; word-wrap: break-word; font-size: 11px; color: var(--text-secondary);">${escapeHtml(getLLMInteractionContent(interaction, type))}</pre>`;
             } else if (type === 'response') {
-                content.innerHTML = formatResponseJson(interaction.response || '');
+                if (['synthesis', 'synthesis_streaming'].includes(interaction.type) && content.dataset.synthesisOutput === 'raw') {
+                    content.innerHTML = `<pre class="dag-synthesis-output-raw">${escapeHtml(getLLMInteractionContent(interaction, 'response'))}</pre>`;
+                } else {
+                    content.innerHTML = formatResponseJson(interaction.response || '');
+                }
             }
         }
         content.dataset.rendered = 'true';
@@ -6417,6 +6666,48 @@ function toggleLLMInteraction(idx, type) {
 
     content.style.display = isHidden ? 'block' : 'none';
     if (arrow) arrow.textContent = isHidden ? '▼' : '▶';
+}
+
+function closeSynthesisOutputDialog() {
+    synthesisDialogCleanup?.();
+    synthesisDialogCleanup = null;
+}
+
+function openSynthesisOutput(idx, opener) {
+    const interaction = selected?.llm_interactions?.[idx];
+    if (activeTab !== 'dag-llm' || !['synthesis', 'synthesis_streaming'].includes(interaction?.type)) return;
+    closeSynthesisOutputDialog();
+    const text = getLLMInteractionContent(interaction, 'response');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'dag-synthesis-dialog';
+    dialog.setAttribute('aria-labelledby', 'dagSynthesisDialogTitle');
+    dialog.innerHTML = `<div class="dag-synthesis-dialog-header">
+        <div class="dag-synthesis-dialog-heading"><h2 id="dagSynthesisDialogTitle">Formatted synthesis output</h2><span>${interaction.type === 'synthesis_streaming' ? 'Streamed output' : 'Pre-hook output'}</span></div>
+        <div class="dag-synthesis-dialog-actions"><button type="button" class="copy-inline-btn" data-copy-synthesis-output>Copy raw</button><button type="button" class="dag-synthesis-dialog-close" aria-label="Close formatted output" title="Close formatted output" autofocus>×</button></div>
+    </div><div class="dag-synthesis-dialog-body dag-synthesis-formatted" tabindex="0" role="region" aria-label="Formatted synthesis response">${renderReadableMarkdown(text)}</div>`;
+    const listeners = new AbortController();
+    let closed = false;
+    const cleanup = (restoreFocus = false) => {
+        if (closed) return;
+        closed = true;
+        listeners.abort();
+        if (dialog.open) dialog.close();
+        dialog.remove();
+        if (synthesisDialogCleanup === cleanup) synthesisDialogCleanup = null;
+        if (restoreFocus && opener?.isConnected) opener.focus({ preventScroll: true });
+    };
+    synthesisDialogCleanup = cleanup;
+    const options = { signal: listeners.signal };
+    dialog.querySelector('[data-copy-synthesis-output]').addEventListener('click', event => copyTextWithFeedback(text, event.currentTarget), options);
+    dialog.querySelector('.dag-synthesis-dialog-close').addEventListener('click', () => cleanup(true), options);
+    dialog.addEventListener('close', () => cleanup(true), options);
+    dialog.addEventListener('click', event => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) cleanup(true);
+    }, options);
+    document.body.appendChild(dialog);
+    dialog.showModal();
 }
 
 // ---------------------------------------------------------------------------
@@ -6685,6 +6976,7 @@ function renderSingleLLMCard(interaction, idx, displayNum, displayLabel) {
     const category = interaction.category || 'llm';
     const isStreamingSynthesis = interaction.type === 'synthesis_streaming';
     const isSynthesis = interaction.type === 'synthesis' || isStreamingSynthesis;
+    const showSynthesisReader = isSynthesis && activeTab === 'dag-llm';
     const typeLabel = isStreamingSynthesis
         ? 'LLM synthesis output streamed to client'
         : interaction.type === 'synthesis'
@@ -6801,14 +7093,15 @@ function renderSingleLLMCard(interaction, idx, displayNum, displayLabel) {
                 ` : ''}
                 ${promptSections}
                 <div class="dag-step-response" style="background: rgba(0, 0, 0, 0.15); border-radius: 12px; margin-top: 8px; overflow: hidden;">
-                    <div class="dag-step-response-header" data-toggle-llm="${idx}" data-llm-type="response" style="background: rgba(255, 255, 255, 0.03); border-bottom: 1px solid rgba(255, 255, 255, 0.06);">
+                    <div class="dag-step-response-header${showSynthesisReader ? ' dag-synthesis-output-header' : ''}" data-toggle-llm="${idx}" data-llm-type="response" style="background: rgba(255, 255, 255, 0.03); border-bottom: 1px solid rgba(255, 255, 255, 0.06);">
                         <span><span class="expand-arrow" id="llm-response-arrow-${idx}">▶</span> ${isStreamingSynthesis ? 'View Streamed Output' : isSynthesis ? 'View Pre-hook Output' : 'View Response'}</span>
                         <span style="display: flex; align-items: center; gap: 8px;">
+                            ${showSynthesisReader ? `<button type="button" class="dag-synthesis-read-button" data-open-synthesis-output="${idx}" aria-haspopup="dialog">Open formatted view <span aria-hidden="true">↗</span></button>` : ''}
                             <button class="copy-inline-btn" data-copy-llm="${idx}" data-copy-type="response">Copy</button>
                             <span style="color: var(--text-muted); font-size: 10px;">${(interaction.completion_tokens || 0).toLocaleString()} tokens</span>
                         </span>
                     </div>
-                    <div id="llm-response-${idx}" class="dag-step-response-content" style="display: none; background: rgba(0, 0, 0, 0.2);" data-deferred="response" data-llm-idx="${idx}">
+                    <div id="llm-response-${idx}" class="dag-step-response-content" style="display: none; background: rgba(0, 0, 0, 0.2);" data-deferred="response" data-llm-idx="${idx}"${showSynthesisReader ? ' data-synthesis-output="raw"' : ''}>
                     </div>
                 </div>
             </div>
