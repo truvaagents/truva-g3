@@ -2,6 +2,7 @@
 // Run: node tests/dag-lineage-view.test.mjs
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { renderReadableMarkdown } from '../static/js/utils/format.js';
 
 const elements = new Map();
 const parentTab = { style: {} };
@@ -14,7 +15,7 @@ function element() {
             this._html = this._text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
         },
         classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-        querySelector() { return null; }, querySelectorAll() { return []; },
+        querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
         appendChild(child) { this.children.push(child); },
         prepend(child) { this.children.unshift(child); if (child.id) elements.set(child.id, child); },
         addEventListener() {}, removeEventListener() {}, setAttribute() {}, focus() {}, scrollIntoView() {}, remove() {},
@@ -36,7 +37,7 @@ globalThis.setTimeout = (callback, delay, ...args) => delay === 50 ? 0 : origina
 const moduleURL = new URL('../static/js/views/dag.js', import.meta.url);
 let source = await readFile(moduleURL, 'utf8');
 source = source.replace(/from '(\.\.[^']+)'/g, (_, path) => `from '${new URL(path, moduleURL).href}'`);
-source += `\nexport { collectDAGLegendEntries, dagLegendSample, loadConversationTitles, selectExecution, renderServerExecutionGroups, renderTimelineTurn, renderLegacyExecutionList, discoverExecutionLineage, renderExecutionLineageNavigation, renderAgentParentInfo, renderParentExecution, loadParentExecution, updateDetailTabs, renderExecutionDetail, renderSingleLLMCard, renderDelegatedExecutionLinks };
+source += `\nexport { collectDAGLegendEntries, dagLegendSample, loadConversationTitles, selectExecution, renderServerExecutionGroups, renderTimelineTurn, renderLegacyExecutionList, discoverExecutionLineage, renderExecutionLineageNavigation, renderAgentParentInfo, renderParentExecution, loadParentExecution, updateDetailTabs, renderExecutionDetail, renderSingleLLMCard, renderDelegatedExecutionLinks, toggleLLMInteraction };
 export function testState() { return selected; }
 export function testInstall(records, groups = []) { executions = records; groupedExecutionGroups = groups; activeTab = 'dag-raw'; for (const group of groups) { expandedGroupKeys.add(group.group_key); if (group.conversation_id) conversationCache.set(group.conversation_id, { data: group, history: [], cursor: '', pending: false }); } }
 export function testSetSelection(value, tab = 'dag-raw') { selected = value; activeTab = tab; }
@@ -46,6 +47,44 @@ export function testTitleGroups(value) { groupedExecutionGroups = value; groupin
 export function testTitleCache() { return new Map(conversationTitleCache); }
 `;
 const view = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+
+// The reading view is opt-in for one recorded value; code and untrusted HTML
+// remain literal, and switching presentation never changes the stored response.
+const streamedText = '**Summary**\n- Read `go.mod`\n\n```go\n// **literal code**\nvar x = "<script>alert(1)</script>"\n```';
+const streamed = { type: 'synthesis_streaming', response: streamedText, provider: 'test', success: true };
+view.testSetSelection({ llm_interactions: [streamed] }, 'dag-llm');
+const streamedCard = view.renderSingleLLMCard(streamed, 0);
+assert.match(streamedCard, /data-open-synthesis-output="0"/);
+assert.doesNotMatch(streamedCard, /data-streamed-output-format|data-output-format/);
+assert.match(view.renderSingleLLMCard({ ...streamed, type: 'synthesis' }, 1), /data-open-synthesis-output="1"/);
+assert.doesNotMatch(view.renderSingleLLMCard({ ...streamed, type: 'plan_generation' }, 2), /data-open-synthesis-output/);
+view.testSetSelection({ llm_interactions: [streamed] }, 'dag-post');
+assert.doesNotMatch(view.renderSingleLLMCard(streamed, 0), /data-open-synthesis-output/);
+view.testSetSelection({ llm_interactions: [streamed] }, 'dag-llm');
+const streamedContent = document.getElementById('llm-response-0');
+Object.assign(streamedContent.dataset, { deferred: 'response', llmIdx: '0', synthesisOutput: 'raw' });
+streamedContent.style.display = 'none';
+view.toggleLLMInteraction(0, 'response');
+assert.match(streamedContent.innerHTML, /\*\*Summary\*\*/);
+assert.match(streamedContent.innerHTML, /`go.mod`/);
+assert.match(streamedContent.innerHTML, /\/\/ \*\*literal code\*\*/);
+assert.match(streamedContent.innerHTML, /&lt;script&gt;/);
+assert.doesNotMatch(streamedContent.innerHTML, /<script>|<code>/);
+assert.equal(streamed.response, streamedText);
+assert.match(renderReadableMarkdown(streamedText), /<pre><code>\/\/ \*\*literal code\*\*/);
+assert.equal(renderReadableMarkdown('\uE000viewer-code\uE001 `a<b`'), '\uE000viewer-code\uE001 <code>a&lt;b</code>');
+const regularSynthesis = { ...streamed, type: 'synthesis' };
+view.testSetSelection({ llm_interactions: [regularSynthesis] }, 'dag-llm');
+delete streamedContent.dataset.rendered;
+streamedContent.style.display = 'none';
+view.toggleLLMInteraction(0, 'response');
+assert.match(streamedContent.innerHTML, /\*\*Summary\*\*/, 'regular synthesis supports the same raw response view');
+assert.doesNotMatch(streamedContent.innerHTML, /<code>/);
+const table = renderReadableMarkdown('Before\n\n| File | Finding |\n|---|---|\n| `a<b.go` | **Issue** |\n| x\\|y | <img src=x onerror=alert(1)> |\n\nAfter');
+assert.match(table, /Before[\s\S]*<table>[\s\S]*<code>a&lt;b.go<\/code>[\s\S]*<td>x\|y<\/td>[\s\S]*After/);
+assert.doesNotMatch(table, /<img/);
+assert.match(renderReadableMarkdown('| Not | a table |\n| ordinary | text |'), /\| Not \| a table \|/);
+
 // Legend entries are derived from actual rendered element styles and data.
 const legendElement = (data, styles = {}) => ({ data: () => data, style: key => ({
     'background-color': '#112233', 'background-opacity': '0.7', 'border-color': '#abcdef',
@@ -59,6 +98,7 @@ const legendData = [
     { nodeType: 'step', status: 'failed', trimmed: true, hasAutoIncludes: true },
     { nodeType: 'skill_llm', llmType: 'skill_activation_selection' },
     { nodeType: 'skill_llm', llmType: 'skill_resource_selection' },
+    { nodeType: 'skill_injection', activationKind: 'always', injectionState: 'injected', title: 'Skill injection', modeLabel: 'Always' },
     { nodeType: 'memory_llm', llmType: 'conversation_history_prepare' },
     { nodeType: 'pipeline_hook', hookStatus: 'failed', hookDecision: { action: 'continue' } },
 ];
@@ -70,6 +110,7 @@ const entries = view.collectDAGLegendEntries({
 assert.ok(entries.nodes.has('delegated_agent'));
 assert.ok(entries.nodes.has('llm:skill_llm:skill_activation_selection'));
 assert.ok(entries.nodes.has('llm:skill_llm:skill_resource_selection'));
+assert.equal(entries.nodes.get('skill:skill_injection:always:injected').label, 'Skill injection · Always');
 assert.equal(entries.nodes.get('llm:memory_llm:conversation_history_prepare').description, 'Context preparation');
 assert.ok(entries.indicators.has('status:failed'));
 assert.ok(entries.indicators.has('trimmed'));
@@ -94,7 +135,7 @@ const allConnections = view.collectDAGLegendEntries({ nodes: () => [], edges: ()
     provenance,
     legendElement({ edgeType: 'llm_step', llmType: 'result_distillation' }, { 'line-color': '#8250dc', 'line-style': 'dotted' }),
     legendElement({ edgeType: 'phase_transition' }, { 'line-style': 'dashed', 'line-dash-pattern': '8px 4px' }),
-    { ...legendElement({}), source: () => legendElement({ nodeType: 'step' }), target: () => legendElement({ nodeType: 'step' }) },
+    legendElement({ edgeType: 'step_dependency' }),
     legendElement({ edgeType: 'failed' }),
 ] }).connections;
 const connectionEntries = [...allConnections.values()];
@@ -179,6 +220,26 @@ assertDepthColors(elements.get('dagTableBody').innerHTML, 'grouped');
 assertDepthColors(view.renderTimelineTurn(deepGroup.turns[0], 0, 1, 'depth-4'), 'timeline');
 view.renderLegacyExecutionList();
 assertDepthColors(elements.get('dagTableBody').innerHTML, 'legacy');
+// PR #33's shape: a root suspends, a new run resumes that exact checkpoint,
+// then invokes the reviewer. The resume stays at Root and the reviewer at L1.
+const resumedRecords = [
+    { ...record('root'), agent_name: 'chat', interrupted: true, hitl_checkpoint_id: 'approval' },
+    { ...record('resumed'), agent_name: 'chat', metadata: { resume_checkpoint_id: 'approval' } },
+    { ...record('reviewer', 'resumed', 'step-1'), agent_name: 'reviewer' },
+];
+const resumedGroup = { ...group, turns: [{ execution: resumedRecords[0], related_executions: resumedRecords.slice(1) }] };
+view.testInstall(resumedRecords, [resumedGroup]);
+const assertResumeLabels = markup => {
+    assert.equal((markup.match(/dag-lineage-root/g) || []).length, 2);
+    assert.equal((markup.match(/dag-lineage-level-1/g) || []).length, 1);
+    assert.doesNotMatch(markup, /dag-lineage-unknown/);
+    assert.match(markup, /HITL continuation of root/);
+};
+view.renderServerExecutionGroups([resumedGroup]);
+assertResumeLabels(elements.get('dagTableBody').innerHTML);
+assertResumeLabels(view.renderTimelineTurn(resumedGroup.turns[0], 0, 1, 'reviewer'));
+view.renderLegacyExecutionList();
+assertResumeLabels(elements.get('dagTableBody').innerHTML);
 const incompleteRecords = [record('missing-prefix', 'expired-parent', 'step-1'), record('descendant', 'missing-prefix', 'step-2')];
 const incompleteGroup = { ...group, turns: [], orphans: incompleteRecords };
 view.testInstall(incompleteRecords, [incompleteGroup]);

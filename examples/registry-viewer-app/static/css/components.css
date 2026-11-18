@@ -143,6 +143,7 @@
 /* ── On-demand DAG legend ── */
 .dag-canvas-stage {
     position: relative;
+    z-index: 0;
     display: flex;
     flex: 1;
     min-height: 0;
@@ -835,6 +836,121 @@
     color: var(--accent-green);
 }
 
+.dag-viz-header { position: relative; z-index: 2; }
+
+.dag-clarification-details {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 179, 64, 0.2);
+    border-radius: var(--radius-lg);
+    background: linear-gradient(135deg, rgba(255, 179, 64, 0.08), rgba(255, 255, 255, 0.02));
+    font-size: 12px;
+}
+.dag-clarification-details > summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    max-width: 100%;
+    color: var(--accent-orange);
+    font-weight: 600;
+    cursor: pointer;
+    list-style: none;
+}
+.dag-clarification-details > summary::-webkit-details-marker { display: none; }
+.dag-clarification-details > summary:focus-visible {
+    outline: 2px solid var(--accent-orange);
+    outline-offset: 3px;
+    border-radius: var(--radius-sm);
+}
+.dag-clarification-icon, .dag-clarification-chevron { flex: 0 0 auto; }
+.dag-clarification-chevron { transition: transform var(--transition-fast); }
+.dag-clarification-details[open] > summary .dag-clarification-chevron { transform: rotate(180deg); }
+.dag-clarification-content {
+    margin-top: 10px;
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif;
+    font-size: 12px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.dag-clarification-title {
+    display: block;
+    margin-bottom: 10px;
+    color: var(--accent-orange);
+    font-size: 13px;
+    font-weight: 600;
+}
+.dag-clarification-question, .dag-clarification-progress {
+    margin: 0;
+    white-space: pre-wrap;
+    font: inherit;
+}
+.dag-clarification-section-title {
+    display: block;
+    margin: 12px 0 5px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+}
+.dag-clarification-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    list-style: none;
+    padding: 0;
+}
+.dag-clarification-fields li {
+    max-width: 100%;
+    padding: 2px 7px;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+    font-family: 'SF Mono', Monaco, monospace;
+    font-size: 11px;
+}
+.dag-clarification-description {
+    margin-top: 12px;
+    padding-top: 9px;
+    border-top: 1px solid var(--glass-border);
+    color: var(--text-muted);
+    font-size: 11px;
+}
+.dag-clarification-compact { margin: 0; padding: 0; border: 0; background: none; }
+.dag-clarification-compact > summary {
+    padding: 2px 7px;
+    border: 1px solid rgba(255, 179, 64, 0.3);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(135deg, rgba(255, 179, 64, 0.16), rgba(255, 179, 64, 0.05));
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+}
+.dag-clarification-compact > summary:hover,
+.dag-clarification-compact[open] > summary {
+    border-color: rgba(255, 179, 64, 0.55);
+    background: rgba(255, 179, 64, 0.19);
+}
+.dag-clarification-compact > .dag-clarification-content {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 12px;
+    z-index: 10;
+    width: min(440px, calc(100% - 24px));
+    max-height: min(420px, 60vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: 0;
+    padding: 16px;
+    border: 1px solid rgba(255, 179, 64, 0.28);
+    border-radius: var(--radius-xl);
+    background: linear-gradient(135deg, rgba(30, 29, 36, 0.97), rgba(14, 17, 28, 0.98));
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    box-shadow: var(--shadow-popup), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
 /* Keep the title and evidence tabs on one compact row. Tabs scroll horizontally
    instead of wrapping and taking vertical space away from the canvas. */
 #dagDetailPanel > .detail-header {
@@ -881,6 +997,85 @@
     scroll-margin-top: 12px;
 }
 
+.dag-synthesis-output-header { flex-wrap: wrap; gap: 8px; }
+.dag-synthesis-output-header > span:last-child { margin-left: auto; flex-wrap: wrap; }
+.dag-synthesis-read-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border: 1px solid rgba(100, 210, 255, 0.3);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(135deg, rgba(100, 210, 255, 0.14), rgba(100, 210, 255, 0.04));
+    color: var(--accent-teal);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.dag-synthesis-read-button:hover { border-color: rgba(100, 210, 255, 0.6); background: rgba(100, 210, 255, 0.16); }
+.dag-synthesis-read-button:focus-visible,
+.dag-synthesis-dialog-close:focus-visible { outline: 2px solid var(--accent-teal); outline-offset: 3px; }
+.dag-synthesis-dialog {
+    width: min(1120px, calc(100vw - 48px));
+    height: min(86vh, 900px);
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+    margin: auto;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--glass-border-light);
+    border-radius: var(--radius-xl);
+    background: linear-gradient(135deg, rgba(24, 27, 39, 0.98), rgba(12, 15, 24, 0.98));
+    color: var(--text-primary);
+    box-shadow: var(--shadow-popup), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+}
+.dag-synthesis-dialog[open] { display: flex; flex-direction: column; }
+.dag-synthesis-dialog::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+.dag-synthesis-dialog-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; flex: 0 0 auto; padding: 16px 22px; border-bottom: 1px solid var(--glass-border); background: rgba(255, 255, 255, 0.025); }
+.dag-synthesis-dialog-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.dag-synthesis-dialog-heading h2 { font-size: 16px; font-weight: 600; }
+.dag-synthesis-dialog-heading > span { padding: 3px 8px; border: 1px solid var(--glass-border); border-radius: var(--radius-pill); color: var(--text-secondary); font-size: 11px; }
+.dag-synthesis-dialog-actions { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.dag-synthesis-dialog-close { width: 30px; height: 30px; border: 1px solid var(--glass-border); border-radius: 50%; background: rgba(255, 255, 255, 0.04); color: var(--text-secondary); font-size: 22px; line-height: 1; cursor: pointer; }
+.dag-synthesis-dialog-close:hover { background: rgba(255, 255, 255, 0.1); color: var(--text-primary); }
+.dag-synthesis-dialog-body { flex: 1; min-height: 0; padding: 22px; overflow: auto; overscroll-behavior: contain; }
+.dag-synthesis-formatted {
+    color: var(--text-secondary);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.7;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.dag-synthesis-formatted code {
+    padding: 1px 5px;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--accent-teal);
+    font-family: 'SF Mono', Monaco, monospace;
+    font-size: 0.9em;
+}
+.dag-synthesis-formatted pre {
+    margin: 10px 0;
+    padding: 12px;
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-md);
+    background: rgba(0, 0, 0, 0.25);
+    overflow-x: auto;
+    white-space: pre;
+}
+.dag-synthesis-formatted pre code { padding: 0; border: 0; background: none; color: var(--text-primary); }
+.dag-synthesis-formatted .readable-markdown-table { margin: 12px 0; max-width: 100%; overflow-x: auto; }
+.dag-synthesis-formatted table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.dag-synthesis-formatted th,
+.dag-synthesis-formatted td { min-width: 100px; padding: 8px 10px; border: 1px solid var(--glass-border-light); text-align: left; vertical-align: top; }
+.dag-synthesis-formatted th { background: rgba(255, 255, 255, 0.05); color: var(--text-primary); font-weight: 600; }
+.dag-synthesis-output-raw { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .dag-popup-detail-link {
     display: block;
     margin-top: 12px;
@@ -892,13 +1087,41 @@
     cursor: pointer;
 }
 
+.dag-popup-fields,
+.dag-phase-popup-fields {
+    display: grid;
+    gap: 12px;
+}
+
+.dag-phase-popup-fields {
+    margin-top: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.dag-popup-fields dt,
+.dag-phase-popup-fields dt {
+    margin-bottom: 4px;
+    color: var(--text-muted);
+    font-size: 11px;
+}
+
+.dag-phase-popup-note {
+    max-height: 122px;
+    overflow-y: auto;
+    color: var(--text-secondary);
+    font-size: 12px;
+}
+
 .dag-llm-call-card:focus,
-.pipeline-hook-card:focus {
+.pipeline-hook-card:focus,
+.skill-event-card:focus {
     outline: 2px solid var(--accent-blue);
     outline-offset: 2px;
 }
 
-.dag-hook-popup-summary {
+.dag-hook-popup-summary,
+.dag-skill-popup-summary {
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -906,20 +1129,23 @@
     overflow-wrap: anywhere;
 }
 
-.dag-hook-popup-heading {
+.dag-hook-popup-heading,
+.dag-skill-popup-heading {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
 }
 
-.dag-hook-popup-name {
+.dag-hook-popup-name,
+.dag-skill-popup-title {
     min-width: 0;
     color: var(--accent-teal);
     font-weight: 600;
 }
 
-.dag-hook-popup-heading .dag-step-status {
+.dag-hook-popup-heading .dag-step-status,
+.dag-skill-popup-heading .dag-step-status {
     flex: 0 0 auto;
     padding: 4px 8px;
     font-size: 10px;
@@ -983,6 +1209,73 @@
 
 .dag-hook-popup-effect-count.has-failure {
     color: var(--accent-orange);
+}
+
+.dag-skill-popup-identity {
+    color: var(--text-primary);
+    font-size: var(--dag-popup-body-size, 13px);
+    font-weight: 500;
+}
+
+.dag-skill-popup-meta {
+    color: var(--text-secondary);
+    font-size: var(--dag-popup-body-size, 13px);
+}
+
+.dag-skill-popup-kind {
+    color: var(--accent-teal);
+    font-size: var(--dag-popup-body-size, 13px);
+}
+
+.dag-skill-popup-items {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.dag-skill-popup-identity,
+.dag-skill-popup-value,
+.dag-skill-popup-note {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+}
+
+.dag-skill-popup {
+    --dag-popup-body-size: 13px;
+    --dag-popup-badge-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+}
+
+.skill-event-card[tabindex] {
+    scroll-margin-top: 12px;
+}
+
+.dag-skill-popup-note {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: var(--dag-popup-body-size, 13px);
+}
+
+.dag-skill-popup .dag-step-status {
+    font-size: var(--dag-popup-badge-size);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+.dag-skill-popup .dag-popup-detail-link {
+    font-size: var(--dag-popup-body-size);
+    min-height: 26px;
+}
+
+.dag-skill-popup .dag-popup-detail-link:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+    border-radius: 4px;
 }
 
 .dag-hook-popup-group-item + .dag-hook-popup-group-item {
@@ -1510,6 +1803,7 @@
     .dag-family-panel { background: rgba(20, 20, 30, 0.95); }
 }
 @media (prefers-reduced-motion: reduce) {
+    .dag-clarification-chevron,
     .dag-fit-button,
     .dag-legend-toggle,
     .dag-legend-close { transition: none; }
@@ -1628,4 +1922,134 @@
     .dag-timeline-related:hover {
         transform: none;
     }
+}
+
+/* Compact summaries for skill activation and resource selector calls. */
+.dag-call-popup-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.dag-call-popup-heading {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.dag-call-popup-title {
+    font-weight: 600;
+    min-width: 0;
+}
+
+.dag-call-popup .dag-step-status {
+    flex: 0 0 auto;
+    padding: 4px 8px;
+    font-size: var(--dag-popup-badge-size, 12px);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+.dag-call-popup-purpose,
+.dag-call-popup-note {
+    margin: 0;
+    font-size: var(--dag-popup-body-size, 13px);
+    color: var(--text-secondary);
+}
+
+.dag-call-popup-meta,
+.dag-call-popup-metrics {
+    font-size: var(--dag-popup-body-size, 13px);
+    color: var(--text-secondary);
+}
+
+.dag-call-popup-meta {
+    display: grid;
+    gap: 12px;
+}
+
+.dag-call-popup-model {
+    display: inline-block;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 3px 9px;
+    border: 1px solid rgba(165, 94, 234, 0.4);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(135deg, rgba(165, 94, 234, 0.18), rgba(165, 94, 234, 0.08));
+    color: #d4a5ff;
+    font-family: 'SF Mono', monospace;
+    font-weight: 500;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+}
+
+.dag-call-popup-error {
+    font-size: var(--dag-popup-body-size, 13px);
+    color: var(--accent-red);
+}
+
+.dag-call-popup-error dd,
+.dag-call-popup-purpose {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+}
+
+.dag-call-popup .dag-popup-detail-link {
+    min-height: 26px;
+}
+
+.dag-call-popup .dag-popup-detail-link:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 4px;
+    border-radius: 4px;
+}
+
+/* Expanded typography is limited to Skills popups. */
+.dag-call-popup {
+    --dag-popup-body-size: 13px;
+    --dag-popup-badge-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.dag-call-popup-title,
+.dag-skill-popup-title {
+    font-size: 13px;
+}
+
+.dag-call-popup .dag-popup-detail-link {
+    font-size: var(--dag-popup-body-size);
+}
+
+.dag-call-popup-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+:is(.dag-call-popup, .dag-skill-popup) .dag-popup-metric {
+    display: inline-block;
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 3px 9px;
+    border: 1px solid rgba(100, 210, 255, 0.35);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(135deg, rgba(100, 210, 255, 0.14), rgba(100, 210, 255, 0.05));
+    color: #a0e3ff;
+    font-size: var(--dag-popup-body-size);
+    font-variant-numeric: tabular-nums;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+}
+
+:is(.dag-call-popup, .dag-skill-popup) .dag-popup-tokens {
+    border-color: rgba(62, 214, 186, 0.35);
+    background: linear-gradient(135deg, rgba(62, 214, 186, 0.14), rgba(62, 214, 186, 0.05));
+    color: #8be5d4;
 }

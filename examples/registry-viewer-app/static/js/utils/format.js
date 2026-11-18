@@ -359,6 +359,46 @@ export function renderMarkdown(md) {
     return html;
 }
 
+// Opt-in reading view: code stays literal while the existing renderer formats
+// surrounding prose. No model-supplied HTML, images or links are activated.
+export function renderReadableMarkdown(text) {
+    const code = [];
+    let marker = '\uE000viewer-code\uE001';
+    while (text.includes(marker)) marker += '\uE002';
+    const protect = html => `${marker}${code.push(html) - 1}${marker}`;
+    const prose = text
+        .replace(/^ {0,3}```[^\r\n]*\r?\n([\s\S]*?)^ {0,3}```[ \t]*\r?$/gm,
+            (_, body) => protect(`<pre><code>${escapeHtml(body)}</code></pre>`))
+        .replace(/`([^`\r\n]+)`/g, (_, body) => protect(`<code>${escapeHtml(body)}</code>`));
+    const lines = prose.split(/\r?\n/);
+    const blocks = [], paragraph = [];
+    const cells = line => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/)
+        .map(cell => cell.trim().replace(/\\\|/g, '|'));
+    const flush = () => { blocks.push(renderMarkdown(paragraph.join('\n'))); paragraph.length = 0; };
+    for (let index = 0; index < lines.length;) {
+        const header = cells(lines[index]);
+        const divider = lines[index + 1] && cells(lines[index + 1]);
+        if (!lines[index].includes('|') || !divider || divider.length !== header.length
+            || !divider.every(cell => /^:?-{3,}:?$/.test(cell))) {
+            paragraph.push(lines[index++]);
+            continue;
+        }
+        flush();
+        const rows = [];
+        index += 2;
+        while (index < lines.length && lines[index].includes('|')) {
+            const row = cells(lines[index]);
+            if (row.length !== header.length) break;
+            rows.push(`<tr>${row.map(cell => `<td>${renderMarkdown(cell)}</td>`).join('')}</tr>`);
+            index++;
+        }
+        blocks.push(`<div class="readable-markdown-table"><table><thead><tr>${header.map(cell => `<th scope="col">${renderMarkdown(cell)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
+    }
+    flush();
+    return blocks.join('').split(marker)
+        .map((part, index) => index % 2 ? code[Number(part)] : part).join('');
+}
+
 /**
  * Return a memory time-since duration string for the API.
  * @param {string} val - e.g., "1h", "6h", "24h", "3d", "7d"

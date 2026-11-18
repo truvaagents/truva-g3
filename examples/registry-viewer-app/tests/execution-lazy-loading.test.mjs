@@ -28,7 +28,7 @@ const moduleURL = new URL('../static/js/views/dag.js', import.meta.url);
 let source = await readFile(moduleURL, 'utf8');
 source = source.replace(/from '(\.\.[^']+)'/g, (_, path) => `from '${new URL(path, moduleURL).href}'`);
 source += `\nexport { fetchExecutions, navigateExecutionPage, selectExecution, setDagDetailTab, loadConversationTimeline, navigateConversationPage, setDagViewMode, rawExecutionText, loadSelectedSection, openConversationTimeline, closeConversationTimeline, discoverExecutionLineage };
-export function testSnapshot() { return { executions, selected, selectedOverview, selectedSection, viewMode, groupingMode, listPageCursor, listPageNumber, listPageCursors: new Map(listPageCursors), conversationKeys: [...conversationCache.keys()] }; }
+export function testSnapshot() { return { executions, selected, selectedOverview, selectedSection, viewMode, groupingMode, listPageCursor, listPageNumber, listPageCursors: new Map(listPageCursors), conversationKeys: [...conversationCache.keys()], skillContext: skillPlacementContexts.get(selected) }; }
 `;
 const view = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const requests = [];
@@ -41,6 +41,8 @@ let delayedSteps = null;
 let includeLLMCall = false;
 let missingRawJSON = false;
 let resumeCheckpointID = 'checkpoint-original';
+const skillDetailOverrides = new Map();
+let delayedSkillSource = null;
 const record = id => ({ request_id: id, original_request_id: id, original_request: `Request ${id}`, created_at: '2026-11-06T12:00:00Z', lifecycle: { state: 'completed' }, agent_name: 'test-agent' });
 const overview = id => ({ ...record(id), ...(id === 'child' ? { parent_request_id: 'parent', parent_step_id: 'step-parent' } : {}), detail_level: 'overview', payloads_deferred: true, available_sections: ['overview', 'steps', 'llm', 'pre', 'post', 'hitl', 'skills', 'raw', 'flow'], plan: { steps: [] }, result: { steps: [] } });
 globalThis.fetch = async (endpoint, options = {}) => {
@@ -74,6 +76,11 @@ globalThis.fetch = async (endpoint, options = {}) => {
             };
             data.plan = { steps: [{ step_id: 'opaque-step-id', agent_name: 'test-tool', instruction: 'Continue approved work' }] };
             data.result = { steps: [] };
+        }
+        if (skillDetailOverrides.has(`${id}:${section}`)) Object.assign(data, skillDetailOverrides.get(`${id}:${section}`));
+        if (id === 'skill-original' && section === 'skills' && delayedSkillSource) {
+            delayedSkillSource.started();
+            await delayedSkillSource.promise; // deliberately ignores cancellation
         }
         if (section === 'steps' && delayedSteps) await delayedSteps.promise;
         if (section === 'llm' || section === 'flow' || section === 'pre' || section === 'post') data.llm_interactions = [];
@@ -269,6 +276,48 @@ for (const status of [401, 403]) {
     }
 }
 denyRequest = null;
+const skillProjection = { sequence: 1, boundary: 'initial_planning', phase_number: 1, prompt_kind: 'planning', outcome: 'compiled', skill_refs: [] };
+const resumeDetails = { original_request_id: 'skill-original', metadata: { resume_checkpoint_id: 'skill-cp' },
+    resume_step_numbering: { checkpoint_id: 'skill-cp' },
+    hitl_lifecycle: { is_resume: true, checkpoint_id: 'skill-cp', initial_request_id: 'skill-original', current_request_id: 'resumed-skill' },
+    skills: { projections: [skillProjection] } };
+skillDetailOverrides.set('resumed-skill:flow', resumeDetails);
+skillDetailOverrides.set('skill-original:skills', { interrupted: true, skills: { projections: [skillProjection] } });
+skillDetailOverrides.set('skill-original:overview', { interrupted: true, checkpoint: { checkpoint_id: 'skill-cp' } });
+requests.length = 0;
+await view.selectExecution('resumed-skill');
+assert.equal(view.testSnapshot().skillContext.source.request_id, 'skill-original');
+assert.deepEqual(requests.filter(r => r.url.pathname.includes('/skill-original/')).map(r => r.url.searchParams.get('section')).sort(), ['overview', 'skills']);
+assert.ok(!requests.some(r => r.url.pathname.endsWith('/lineage')), 'original skill lookup does not traverse the execution family');
+const flowRead = requests.find(r => r.url.pathname.includes('/resumed-skill/') && r.url.searchParams.get('section') === 'flow');
+const originRead = requests.find(r => r.url.pathname.includes('/skill-original/'));
+assert.equal(flowRead.options.signal, originRead.options.signal, 'source read shares flow selection cancellation');
+assert.equal(view.testSnapshot().skillContext.source.checkpoint.checkpoint_id, 'skill-cp');
+await view.setDagDetailTab('dag-llm');
+assert.equal(requests.filter(r => r.url.pathname.includes('/skill-original/')).length, 2, 'other tabs do not re-read original evidence');
+
+denyRequest = url => url.pathname.includes('/skill-original/');
+denialStatus = 404;
+await view.selectExecution('resumed-skill');
+assert.equal(view.testSnapshot().selected.request_id, 'resumed-skill', 'expired source does not hide the current execution');
+assert.equal(view.testSnapshot().skillContext.source, null);
+for (const status of [403, 401]) {
+    denialStatus = status;
+    await view.selectExecution('resumed-skill');
+    assert.equal(view.testSnapshot().selected, null, 'concurrent source denial takes precedence over sibling invalidation');
+}
+denyRequest = null;
+let sourceStarted, releaseSource;
+const sourceBegin = new Promise(resolve => { sourceStarted = resolve; });
+delayedSkillSource = { started: sourceStarted, promise: new Promise(resolve => { releaseSource = resolve; }) };
+const oldSelection = view.selectExecution('resumed-skill');
+await sourceBegin;
+await view.selectExecution('new-selection');
+releaseSource();
+await oldSelection;
+assert.equal(view.testSnapshot().selected.request_id, 'new-selection', 'late original read cannot replace a newer selection');
+assert.equal(view.testSnapshot().skillContext.source, null);
+delayedSkillSource = null;
 view.destroy();
 assert.equal(view.testSnapshot().selected, null);
 assert.match(document.getElementById('dagDetailContent').innerHTML, /Select an execution/);
