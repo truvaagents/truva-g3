@@ -1,5 +1,10 @@
 # Registry Viewer App
 
+An independently deployable web dashboard for inspecting the TruvaG3 service
+registry, executions, LLM debug data, HITL checkpoints, skills, memory, and
+traces. The backend imports TruvaG3 framework modules. See the standalone
+repository instructions below for dependency and container build setup.
+
 Request lifecycle badges use the framework's optional `lifecycle` evidence,
 independently of individual step success. Older records without it are labelled
 unknown. A completed request can have failed steps or a negative application
@@ -9,22 +14,17 @@ refreshes do not reload selected evidence. Select an execution, open a detail
 tab, or use the explicit Refresh action to read current evidence.
 LLM and hook records can advance independently of the execution lifecycle.
 
-An independently deployable, real-time web dashboard for inspecting the TruvaG3
-service registry, execution records, LLM debug data, HITL checkpoints, skills,
-memory, and traces. The backend currently imports TruvaG3 framework modules;
-moving its source to another repository therefore requires the dependency and
-container-build changes described below.
-
 ## Table of Contents
 
 - [Features](#features)
+  - [Skills in the Execution DAG](#skills-in-the-execution-dag)
+  - [Skills Management](#skills-management)
 - [Bounded Execution Browsing](#bounded-execution-browsing)
 - [Quick Start](#-quick-start)
 - [Setup Script Commands](#setup-script-commands)
 - [Configuration](#configuration)
 - [Live Data Verification](#live-data-verification)
 - [API Endpoints](#api-endpoints)
-- [Skills Management](#skills-management)
 - [Service Data Structure](#service-data-structure)
 - [Docker](#docker)
 - [Kubernetes Deployment](#kubernetes-deployment)
@@ -46,8 +46,10 @@ container-build changes described below.
   - Connection details (ID, address, port)
   - Capabilities list with descriptions
   - Metadata (JSON format)
-- Auto-refresh every 5 seconds (configurable)
-- Statistics bar showing registered services, agents, tools, and total/public capabilities
+- Registry auto-refresh every 15 seconds when enabled
+- Statistics bar showing registered services, agents, and tools. The capability
+  counts beside **Tools** show total and public capabilities across agents and
+  tools in that order.
 
 ### LLM Debug View
 - Browse LLM debug records captured during orchestration
@@ -71,6 +73,8 @@ container-build changes described below.
 - Dark theme optimized for monitoring
 - Navigation for Registry, LLM Debug, HITL, Execution DAG, Skills, and Memory
 - Vanilla HTML, CSS, and JavaScript frontend with no browser framework dependency
+- In Execution DAG → **LLM Calls**, synthesis cards offer a formatted reading
+  view alongside the inline raw output. See [Raw synthesis and terminal application response](#raw-synthesis-and-terminal-application-response).
 - Execution DAG calls to registered agents use the starting agent's purple fill
   and a robot marker in both Full Flow and Steps Only. Ordinary tool colors stay
   unchanged; agent borders retain failure, pending and HITL status indicators.
@@ -102,6 +106,11 @@ levels; the number remains exact). **Root** and **L?** distinguish recorded
 roots from incomplete ancestry. Filtering or missing ancestors can make the
 depth unknown; the Viewer does not guess it. Indentation is capped visually,
 not the supported delegation depth. Parent links identify the invoking step.
+
+For a resume without an immediate parent, the Viewer reuses the suspended
+execution's depth when exactly one recorded suspension with a known depth
+matches the checkpoint, agent, and request family. It shows the resume as a
+continuation. If the match is inconclusive, the depth remains unknown.
 
 Select an agent step to open its child execution(s), including multiple children
 from one step. Click the starting agent node for its immediate parent and an
@@ -151,6 +160,35 @@ exact selected/ancestor records. Bound and backend-failure reasons remain visibl
 this is not an exhaustive family-history query. Search the request-family ID to
 continue looking through older pages. The separate parent read fetches only its
 overview and does not read the parent's LLM store.
+
+### Skills in the Execution DAG
+
+Full Flow shows recorded **Skill injection** nodes for planning, continuation,
+regeneration, synthesis, and resume. Node colors and labels distinguish
+**Always**, **Automatic**, **Explicit**, mixed, and unrecorded activation.
+Automatic activation can come from AI selection or developer policy. Reused
+projections carry a **reused** label.
+
+Open a node popup for the stage, outcome, up to three skill names and versions
+with their activation sources, and up to two resource names. The estimated
+token count appears under **Estimated skill context**. Additional entries use a
+**+N more** summary. Muted labels and vertical spacing distinguish fields from
+their values. **View in Skills** focuses the matching lifecycle card or explains
+why the record is missing or ambiguous.
+
+On a confirmed HITL resume with skill projections, Full Flow reads the
+original execution's Skills and Overview sections to verify inherited
+projections and the checkpoint. Verified prior projections show labels such
+as **Inherited planning skills**. Verified preparation at the resume boundary
+shows **Skills applied on resume**. These context links describe where the
+skills came from. Missing or inconsistent source evidence remains unconfirmed.
+
+Selector calls appear as separate **Skill Activation** and **Skill Resources**
+nodes. Their popups show recorded model, duration, and token usage when
+available. Full Flow places them before a prompt consumer when timing, phase,
+and recorded steps support the placement. A dotted **Placement not recorded**
+link shows evidence whose position is unconfirmed. Activation evidence without
+a recorded projection appears as **Skill activation**.
 
 ### Skills Management
 
@@ -208,19 +246,17 @@ execution-storage keys, rewrite records, or change framework retention.
   Pipeline hook popups show compact invocation summaries; full errors, effects,
   and decision details stay in the linked hook card. Hooks without a recorded
   stage link to Raw JSON instead of guessing a destination.
-  Full Flow also shows recorded **Skill Activation** and **Skill Resources**
-  calls in a shared lime color, before their observed planning or synthesis
-  consumer. When phase or timing evidence is insufficient, a dotted association
-  keeps the call visible without asserting execution order.
   The floating **Legend** button opens a glass panel over the canvas, with
   larger symbols taken from the displayed graph's actual styles. It includes
   only the node types, indicators and connections present in that view; opening
   it does not resize the graph or fetch more data. Close it with Escape, the
   close button, or an outside click. Step-layout statistics are inside the panel.
-  Warm-amber dotted arrows indicate **Earlier-step data** (data provenance),
-  distinct from blue flow and purple agent/model activity. Memory and approval
-  links use darker amber with dashed lines. The corresponding provenance popup
-  and step-detail labels use the same warm-amber color.
+  **Execution flow** uses solid gray arrows. **Skill selection** uses fuchsia
+  dash-dot arrows, **Prompt injection** uses solid teal, and **Step dependency**
+  uses yellow long dashes. Dotted amber arrows show **Earlier-step data**, which
+  identifies data provenance. Its popup and step-detail labels use the same
+  amber. The **Phase Transition** popup shows the recorded continuation note
+  in a scrollable area.
   The canvas fits the complete diagram on load, including deep or wide flows;
   zoom-out is no longer capped at 30%. Use the floating **Fit** button to return
   to the whole diagram after zooming or panning. Fit centers the diagram within
@@ -273,8 +309,8 @@ indefinitely.
 
 ### Prerequisites
 
-- **Infrastructure deployed**: This is an add-on app that connects to existing TruvaG3 infrastructure
-- Run any tool/agent example first (e.g., `cd examples/tool-example && ./setup.sh full-deploy`)
+- Deploy the shared TruvaG3 infrastructure to your Kind cluster first.
+  Follow [Run the Examples First](../../GETTING_STARTED.md#2-run-the-examples-first-recommended).
 
 ### Deploy to Kubernetes (Recommended)
 
@@ -440,7 +476,7 @@ the configured same-origin path; ordinary mode retains `JAEGER_UI_URL`.
 
 **Application-record inspection is unavailable in protected mode.** The ordinary
 endpoint uses a separate component-read credential protocol. After requester
-admission, protected inspection returns HTTP503 with
+admission, protected inspection returns HTTP 503 with
 `APPLICATION_INSPECTION_UNAVAILABLE_IN_PROTECTED_MODE` before inspector lookup.
 `/api/services` advertises `viewer_capabilities.application_records=false`, and the
 UI replaces the credential form with an explanation. Ordinary inspection remains
@@ -669,15 +705,20 @@ empty state and points readers to Full Flow.
 
 ### Raw synthesis and terminal application response
 
-The LLM Calls tab shows synthesis as model evidence. Its labels depend on the
-recorded interaction type:
+The **LLM Calls** tab labels synthesis output by recorded interaction type.
 
-- Buffered synthesis (`synthesis`): **Pre-hook LLM synthesis output**, with
-  **View Pre-hook Output**.
-- Native streaming (`synthesis_streaming`): **LLM synthesis output streamed to
-  client**, with **View Streamed Output**.
+- Buffered synthesis (`synthesis`) is labelled **Pre-hook LLM synthesis output**.
+  **View Pre-hook Output** expands the raw response inline.
+- Native streaming (`synthesis_streaming`) is labelled **LLM synthesis output
+  streamed to client**. **View Streamed Output** expands the raw response inline.
 
-Both contain model output produced before application `AfterSynthesis` hooks.
+Use **Open formatted view** for a scrollable dialog that renders headings,
+lists, tables, and code. **Copy raw** copies the recorded synthesis text.
+Close the dialog with its close button, Escape, or a backdrop click.
+Changing executions or leaving the view also closes it.
+
+The inline and formatted views show model output produced before application
+`AfterSynthesis` hooks.
 Those hooks may change the final application response, but cannot retract tokens
 already streamed. Neither label proves that the request completed successfully.
 When the execution record contains `final_response` with source
@@ -883,8 +924,8 @@ Enable LLM debug storage to capture full request/response payloads for troublesh
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TRUVAG3_LLM_DEBUG_ENABLED` | `false` | Enable LLM debug payload storage |
-| `TRUVAG3_LLM_DEBUG_TTL` | `24h` | Base retention for successful debug records; lineage promotion may extend it |
-| `TRUVAG3_LLM_DEBUG_ERROR_TTL` | `168h` (7 days) | Base retention for error debug records; HITL or investigation retention may extend it |
+| `TRUVAG3_LLM_DEBUG_TTL` | `72h` (3 days) | Base retention for successful debug records. Lineage promotion may extend it. |
+| `TRUVAG3_LLM_DEBUG_ERROR_TTL` | `72h` (3 days) | Base retention for error debug records. Lineage, HITL, or investigation retention may extend it. |
 
 **Example:**
 ```bash
