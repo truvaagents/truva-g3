@@ -1,13 +1,13 @@
 # Glassmorphism Design Guide
 
-This document captures the CSS techniques and best practices for glassmorphism used in the TruvaG3 Registry Viewer application. Based on 2026 web design trends and research.
+This guide describes the glass styles used in the TruvaG3 Registry Viewer and
+the CSS patterns behind them.
 
 ## What is Glassmorphism?
 
-Glassmorphism is a minimalistic design trend that creates a frosted glass-like appearance for UI elements. It provides:
-- Visual depth through transparency and blur
-- Clear hierarchy between foreground and background elements
-- Modern, premium aesthetic that reduces visual complexity
+Glassmorphism uses translucent surfaces and blur to create a frosted-glass
+appearance. Borders and shadows help distinguish panels from the content
+behind them.
 
 ## Core CSS Properties
 
@@ -73,14 +73,17 @@ Dark themes require adjusted values for proper visibility:
 ```
 
 ### Dark Theme Tips
-- Use higher opacity values (0.08-0.15) than light themes
-- Always use white or light gray text
+- Use subtle white overlays for highlights and more opaque backgrounds for
+  text-heavy panels.
+- Use light text with enough contrast against the panel. Use muted labels
+  and brighter values to establish a hierarchy.
 - Add inset shadows for premium depth feel
 - Consider gradient backgrounds over flat colors
 
 ## Apple's Liquid Glass Effect (2025-2026)
 
-Apple introduced the "Liquid Glass" design language in WWDC 2025. Key techniques:
+Apple introduced Liquid Glass at WWDC 2025. This CSS example illustrates a
+similar effect on the web.
 
 ```css
 .liquid-glass {
@@ -165,12 +168,13 @@ Apple introduced the "Liquid Glass" design language in WWDC 2025. Key techniques
 
   border-radius: 16px;
   padding: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.15);
 
   /* Multi-layer shadows */
   box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.2),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 8px 32px rgba(0, 0, 0, 0.25),
+    0 0 1px rgba(255, 255, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
     inset 0 -1px 0 rgba(0, 0, 0, 0.1);
 
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
@@ -187,7 +191,7 @@ Apple introduced the "Liquid Glass" design language in WWDC 2025. Key techniques
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(255, 255, 255, 0.2),
+    rgba(255, 255, 255, 0.3),
     transparent
   );
   border-radius: 16px 16px 0 0;
@@ -196,10 +200,13 @@ Apple introduced the "Liquid Glass" design language in WWDC 2025. Key techniques
 /* Status-specific colored glow */
 .dag-step-card.completed {
   border-left: 3px solid var(--accent-green);
+  border-color: rgba(50, 215, 75, 0.25);
   box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.2),
+    0 0 16px rgba(50, 215, 75, 0.10),
+    0 0 4px rgba(50, 215, 75, 0.22),
+    0 8px 32px rgba(0, 0, 0, 0.25),
     inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    -6px 0 24px -10px rgba(50, 215, 75, 0.4);
+    -6px 0 20px -10px rgba(50, 215, 75, 0.25);
 }
 ```
 
@@ -214,15 +221,16 @@ Apple introduced the "Liquid Glass" design language in WWDC 2025. Key techniques
     rgba(255, 255, 255, 0.04) 100%
   );
 
-  border-color: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.22);
 
   /* Subtle lift effect */
   transform: translateY(-2px);
 
   /* Enhanced shadow on hover */
   box-shadow:
-    0 16px 48px rgba(0, 0, 0, 0.25),
-    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 16px 48px rgba(0, 0, 0, 0.3),
+    0 0 2px rgba(255, 255, 255, 0.25),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
     inset 0 -1px 0 rgba(0, 0, 0, 0.1);
 }
 ```
@@ -258,12 +266,12 @@ width can make Fit center the graph outside the visible canvas after resizing.
 - Group entries into **Node types**, **Status & indicators**, and **Connections**.
   Include only symbols present in the current graph view, keeping checkpoint
   entries out of flows that contain no checkpoints.
-- Use warm amber **`#F3BB63`** for **Earlier-step data** arrows and their related
-  popup/detail labels. Keep their dotted pattern distinct from darker amber
-  dashed memory/approval links. Other arrow families use blue/cyan for flow,
-  hooks and phases, purple for model activity, red for failures and pink for
-  retries. Provenance describes data use, rather than an execution-order
-  constraint.
+- For the connection styles in the table, match each arrowhead to its stroke.
+  Selection widens flow, skill, and step-dependency arrows while preserving
+  their colors.
+- Use the same warm amber for **Earlier-step data** arrows and their labels in
+  popups and step details. Their dotted stroke distinguishes data provenance
+  from the dashed amber memory and approval links.
 - Match the renderer's line patterns: Cytoscape uses a fixed `[1, 1]` pattern
   for dotted strokes and the configured dash pattern for dashed strokes. Use
   the computed line/border caps as well, since round caps can close small gaps.
@@ -277,6 +285,17 @@ width can make Fit center the graph outside the visible canvas after resizing.
   are disabled for reduced-motion preferences.
 - Populate the legend from the rendered graph. Toggling it needs no backend
   requests and does not modify the graph or stored execution evidence.
+
+| Connection | Color | Stroke |
+|------------|-------|--------|
+| **Execution flow** | Neutral gray `#909090` | Solid |
+| **Skill selection** | Fuchsia `#F478E8` | Dash-dot `[6, 3, 1, 3]` |
+| **Prompt injection** | Teal `#3ED6BA` | Solid |
+| **Step dependency** | Lemon yellow `#F5ED47` | Long dashes `[11, 5]` |
+| **Earlier-step data** | Warm amber `#F3BB63` | Dotted |
+
+Cyan marks hook and phase links, purple marks agent-model links, red marks
+failed-step connections, and pink dotted lines mark semantic retries.
 
 ```css
 .dag-legend-panel {
@@ -294,6 +313,19 @@ width can make Fit center the graph outside the visible canvas after resizing.
   gap: 10px;
 }
 ```
+
+### DAG Node Popups
+
+Skills and Phase Transition popups share the label and value spacing in
+`.dag-popup-fields` and `.dag-phase-popup-fields`. Use muted labels, a
+4 px gap between a label and its value, and 12 px between field groups.
+Use secondary text for ordinary values and preserve the model and metric
+capsules where they help readers scan the popup. Put estimated skill context
+in the Skill Injection popup. The canvas label summarizes placement and skills.
+
+The Phase Transition continuation note uses secondary text and scrolls within
+a 122 px maximum height. Keep the outer popup within the viewport so users
+can read or scroll it on smaller screens.
 
 ## Brand Mark (TruvaG3 Two-Tone)
 
@@ -452,21 +484,20 @@ registry-viewer (with emphasis); see "CSS rules" above.
 ### 1. Performance Optimization
 
 ```css
-/* Limit glassmorphic elements - they're GPU intensive */
-/* Use sparingly: 2-3 elements per viewport max */
-
-/* For lower-powered devices, reduce blur */
-@media (prefers-reduced-motion: reduce) {
-  .glass {
-    backdrop-filter: blur(4px);
-  }
-}
+/* Limit overlapping blurred surfaces and check performance on target devices. */
 
 /* Avoid animating backdrop-filter directly */
 /* Instead, animate opacity or transform */
 .glass-transition {
   transition: transform 0.3s, opacity 0.3s;
   /* NOT: transition: backdrop-filter 0.3s; */
+}
+
+/* Respect the user's motion preference. */
+@media (prefers-reduced-motion: reduce) {
+  .glass-transition {
+    transition: none;
+  }
 }
 ```
 
@@ -490,23 +521,20 @@ registry-viewer (with emphasis); see "CSS rules" above.
 ### 3. Accessibility
 
 ```css
-/* Ensure sufficient contrast */
+/* Use the resolved panel background when checking text contrast. */
 .glass-text {
-  color: #ffffff;
-  /* Add text shadow for readability over varied backgrounds */
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  color: var(--text-secondary);
 }
 
-/* Never use dark text on dark glass */
-/* White or light gray text only */
+.glass-label {
+  color: var(--text-muted);
+}
 ```
 
 ### 4. Background Requirements
 
-Glassmorphism works best with:
-- Gradient backgrounds with color variation
-- Images or patterns behind the glass
-- Multiple overlapping glass elements
+Gradients, subtle images, and patterns can add texture behind glass panels
+while preserving text contrast.
 
 ```css
 /* Good background for glass elements */
@@ -569,5 +597,5 @@ body {
 
 ---
 
-*Last updated: January 2026*
+*Last updated: November 2026*
 *Applied in: TruvaG3 Registry Viewer - Execution DAG Tab*
