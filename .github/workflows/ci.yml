@@ -141,6 +141,9 @@ jobs:
           # Examples are not part of go.work; disable workspace mode so each
           # example resolves deps via its own go.mod + replace directives.
           GOWORK: 'off'
+          # Honor each example's go/toolchain directives without changing the
+          # pinned toolchain used by the separate framework jobs.
+          GOTOOLCHAIN: auto
         run: |
           set -e
           while IFS= read -r modfile; do
