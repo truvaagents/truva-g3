@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+/github-repository-tool
+/profiles/*.local.json
+.review-env-*

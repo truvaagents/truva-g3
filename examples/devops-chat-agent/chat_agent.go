@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/truvaagents/truva-g3/ai"
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/orchestration"
+	"github.com/truvaagents/truva-g3/orchestration/redisprovider"
 	"github.com/truvaagents/truva-g3/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -21,11 +24,17 @@ import (
 // to coordinate DevOps and Kubernetes tools and provide real-time responses via SSE.
 type DevOpsChatAgent struct {
 	*core.BaseAgent
-	orchestrator *orchestration.AIOrchestrator
-	sessionStore *SessionStore
-	httpClient   *http.Client // Traced HTTP client
-	hitl         *HITLInfrastructure
-	mu           sync.RWMutex
+	orchestrator         *orchestration.AIOrchestrator
+	orchestratorStopped  bool
+	orchestratorBackends *redisprovider.OwnedBackends
+	aiChainError         error
+	aiFallbackError      error
+	sessionStore         *SessionStore
+	httpClient           *http.Client // Traced HTTP client
+	hitl                 *HITLInfrastructure
+	mu                   sync.RWMutex
+	readinessProbe       sync.Mutex
+	readinessTimeout     time.Duration
 
 	// LLM debug recording — populated only when TRUVAG3_LLM_DEBUG_ENABLED=true.
 	// Both are nil when the env var is unset. main.go calls Shutdown(ctx) /
@@ -37,6 +46,10 @@ type DevOpsChatAgent struct {
 
 // NewDevOpsChatAgent creates a new DevOps chat agent with AI and telemetry configured.
 func NewDevOpsChatAgent(connection core.RedisConnectionConfig, keyspace core.RedisKeyspace) (*DevOpsChatAgent, error) {
+	readinessTimeout, err := chatReadinessTimeout(os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
 	agent := core.NewBaseAgent("devops-chat-agent")
 
 	// Create AI client with provider chain for failover.
@@ -49,91 +62,22 @@ func NewDevOpsChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 	//       ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
 	//       ai.WithChainLogger(agent.Logger),
 	//   )
+	var chainErr, fallbackErr error
 	chainClient, err := ai.NewChainClient(
 		ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
 		ai.WithChainLogger(agent.Logger),
 	)
 	if err != nil {
-		agent.Logger.Warn("Failed to create AI chain client, trying single provider", map[string]interface{}{
-			"error": err.Error(),
-		})
-		// Fallback to single provider - returns core.AIClient interface
-		singleClient, err := ai.NewClient(
-			ai.WithTelemetry(telemetry.GetTelemetryProvider()), // AI span visibility in Jaeger
-		)
-		if err != nil {
-			// AI is optional - some orchestration features still work without it
-			agent.Logger.Warn("AI client creation failed, some features will be limited", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
+		chainErr = err
+		singleClient, singleErr := ai.NewClient(
+			ai.WithTelemetry(telemetry.GetTelemetryProvider()), ai.WithLogger(agent.Logger))
+		fallbackErr = singleErr
+		if singleErr == nil {
 			agent.AI = singleClient
 		}
 	} else {
 		agent.AI = chainClient
 	}
-
-	// Wrap agent.AI with InstrumentedAIClient so background LLM calls (e.g. the
-	// ReflectionJob and KnowledgeExtractionHook) are recorded to the LLM debug store
-	// and visible in the registry-viewer LLM Debug screen alongside orchestrator calls.
-	// Recording is keyed by request_id baggage on the call context — the reflection
-	// job sets this to its pass_id ("reflect-XXXXXXXX").
-	//
-	// The recorder and wrapped client are captured in local variables here and stored
-	// on the DevOpsChatAgent struct below so main.go can Shutdown/Close them during
-	// graceful shutdown to drain in-flight async recordings.
-	var instrumentedClient *ai.InstrumentedAIClient
-	var debugRecorder *telemetry.RedisLLMCallRecorder
-	if os.Getenv("TRUVAG3_LLM_DEBUG_ENABLED") == "true" && agent.AI != nil {
-		var recErr error
-		debugRecorder, recErr = telemetry.NewRedisLLMCallRecorder(
-			telemetry.WithRecorderLogger(agent.Logger),
-			telemetry.WithRecorderKeyspace(keyspace),
-		)
-		if recErr != nil {
-			agent.Logger.Warn("LLM debug recording unavailable for agent-side calls", map[string]interface{}{
-				"error": recErr.Error(),
-			})
-			debugRecorder = nil
-		} else {
-			instrumentedClient = ai.NewInstrumentedClient(agent.AI, debugRecorder,
-				ai.WithComponentName("devops-chat-agent"),
-				ai.WithInstrumentedLogger(agent.Logger),
-			)
-			agent.AI = instrumentedClient
-		}
-	}
-
-	// Declare metrics this agent will emit for observability
-	telemetry.DeclareMetrics("devops-chat-agent", telemetry.ModuleConfig{
-		Metrics: []telemetry.MetricDefinition{
-			{
-				Name:    "chat.request.duration_ms",
-				Type:    "histogram",
-				Help:    "Chat request duration in milliseconds",
-				Labels:  []string{"session_id", "status"},
-				Unit:    "milliseconds",
-				Buckets: []float64{100, 500, 1000, 2000, 5000, 10000, 30000},
-			},
-			{
-				Name:   "chat.requests",
-				Type:   "counter",
-				Help:   "Number of chat requests",
-				Labels: []string{"status"},
-			},
-			{
-				Name: "chat.sessions.active",
-				Type: "gauge",
-				Help: "Number of active chat sessions",
-			},
-			{
-				Name:   "chat.orchestration.tool_calls",
-				Type:   "counter",
-				Help:   "Number of tool calls made during chat orchestration",
-				Labels: []string{"tool_name"},
-			},
-		},
-	})
 
 	// Create traced HTTP client with production settings
 	// Increased timeout for complex multi-tool orchestration
@@ -146,18 +90,11 @@ func NewDevOpsChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 	})
 	tracedClient.Timeout = 300 * time.Second // Increased for complex orchestration
 
-	// Session data shares DB 0 and is isolated by the versioned deployment keyspace.
-	sessionStore, err := NewSessionStore(connection, keyspace, 48*time.Hour, 50, agent.Logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create session store: %w", err)
-	}
-
 	chatAgent := &DevOpsChatAgent{
-		BaseAgent:          agent,
-		sessionStore:       sessionStore,
-		httpClient:         tracedClient,
-		instrumentedClient: instrumentedClient, // nil unless TRUVAG3_LLM_DEBUG_ENABLED=true
-		debugRecorder:      debugRecorder,      // nil unless TRUVAG3_LLM_DEBUG_ENABLED=true
+		BaseAgent:        agent,
+		readinessTimeout: readinessTimeout,
+		httpClient:       tracedClient,
+		aiChainError:     chainErr, aiFallbackError: fallbackErr,
 	}
 
 	// Register capabilities
@@ -170,6 +107,7 @@ func NewDevOpsChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 // memoryHooks are optional pipeline hooks for shared agent memory (episodic, knowledge, coordination).
 // activityCoordinator is optional — enables real-time status updates at phase boundaries.
 func (t *DevOpsChatAgent) InitializeOrchestrator(
+	ctx context.Context,
 	discovery core.Discovery,
 	hitl *HITLInfrastructure,
 	hitlConfig orchestration.HITLConfig,
@@ -177,9 +115,18 @@ func (t *DevOpsChatAgent) InitializeOrchestrator(
 	activityCoordinator core.ActivityCoordinator,
 	skillRegistry orchestration.SkillRegistry,
 ) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.mu.RLock()
+	stopped, initialized := t.orchestratorStopped, t.orchestrator != nil
+	t.mu.RUnlock()
+	if stopped {
+		return fmt.Errorf("orchestrator is stopped")
+	}
+	if initialized {
+		return nil
+	}
 	if discovery == nil {
 		return fmt.Errorf("discovery service not available")
 	}
@@ -200,6 +147,14 @@ func (t *DevOpsChatAgent) InitializeOrchestrator(
 				Namespace: "devops", Name: "infrastructure-change-documentation", Version: "published",
 				Activation: orchestration.SkillActivationAuto,
 			},
+			{
+				Namespace: "security", Name: "dependency-vulnerability-report", Version: "published",
+				Activation: orchestration.SkillActivationAuto,
+			},
+			{
+				Namespace: "code-review", Name: "pull-request-review", Version: "published",
+				Activation: orchestration.SkillActivationAuto,
+			},
 		},
 	}
 	resolved, err := orchestration.ResolveOrchestratorConfig(orchestration.ConfigResolution{
@@ -218,6 +173,7 @@ func (t *DevOpsChatAgent) InitializeOrchestrator(
 	config.MetricsEnabled = true
 	config.EnableTelemetry = true
 	config.HITL = hitlConfig
+	config.ExcludedCapabilities = append(config.ExcludedCapabilities, "devops_operations", "create_pull_request_review", "reply_to_pull_request_comment", "reconcile_pull_request_comment_reply")
 
 	// LLM token limits are read from env vars by DefaultConfig()
 	// and stored in PlanAIOptions / SynthesisAIOptions.
@@ -322,37 +278,64 @@ is always more valuable than giving up early.`,
 		})
 	}
 
+	modelReviewSummary := false
+	if raw, exists := os.LookupEnv("TRUVAG3_DEVOPS_MODEL_REVIEW_SUMMARIES"); exists {
+		modelReviewSummary, err = strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("TRUVAG3_DEVOPS_MODEL_REVIEW_SUMMARIES must be a boolean")
+		}
+	}
 	// Create dependencies using factory pattern with dependency injection
 	deps := orchestration.OrchestratorDependencies{
 		Discovery:                   discovery,
-		AIClient:                    t.AI,
+		AIClient:                    withReportSynthesis(t.AI),
 		Logger:                      t.Logger,
 		Telemetry:                   telemetry.GetTelemetryProvider(),
 		EnableErrorAnalyzer:         true,
-		PipelineHooks:               memoryHooks,
+		PipelineHooks:               append(memoryHooks, securityReportHook{modelSummary: modelReviewSummary}),
 		ActivityCoordinator:         activityCoordinator,
 		ConversationHistoryPreparer: conversationHistoryPreparer,
 	}
+	if modelReviewSummary {
+		var fallback orchestration.ResultProcessor = orchestration.NewStructuralTrimmer(config.ResultTrim.PreserveKeys, t.Logger)
+		if config.ResultDistill.Enabled {
+			fallback = orchestration.BuildDistillationEnabledResultProcessor(config.ResultDistill, t.AI, nil, t.Logger)
+		}
+		deps.ResultProcessor = chatReviewSnapshotProcessor{fallback: fallback}
+	}
 
-	// Create orchestrator
-	orch, err := orchestration.CreateOrchestrator(config, deps)
+	backends, err := configureChatDebugBackends(config, t.Logger)
 	if err != nil {
-		return fmt.Errorf("failed to create orchestrator: %w", err)
+		return err
 	}
-
-	// Start the orchestrator
-	ctx := context.Background()
-	if err := orch.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start orchestrator: %w", err)
+	orch, err := orchestration.CreateResolvedOrchestrator(config, deps)
+	if err != nil {
+		_ = backends.Close()
+		return fmt.Errorf("create orchestrator: %w", err)
 	}
-
-	// Wire HITL controller if infrastructure is available
 	if hitl != nil {
 		orch.SetInterruptController(hitl.Controller)
-		t.hitl = hitl
 	}
-
-	t.orchestrator = orch
+	if err := orch.Start(ctx); err != nil {
+		orch.Stop()
+		_ = backends.Close()
+		return fmt.Errorf("start orchestrator: %w", err)
+	}
+	t.mu.Lock()
+	publishErr := ctx.Err()
+	if publishErr == nil && t.orchestratorStopped {
+		publishErr = fmt.Errorf("orchestrator is stopped")
+	}
+	publish := publishErr == nil && t.orchestrator == nil
+	if publish {
+		t.orchestrator, t.orchestratorBackends, t.hitl = orch, backends, hitl
+	}
+	t.mu.Unlock()
+	if !publish {
+		orch.Stop()
+		_ = backends.Close()
+		return publishErr
+	}
 
 	t.Logger.Info("Orchestrator initialized successfully", map[string]interface{}{
 		"operation":             "initialize_orchestrator",
@@ -447,6 +430,7 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 	history := t.sessionStore.GetHistory(sessionID)
 	metadata := map[string]interface{}{}
 	t.addConversationHistoryMetadata(metadata, sessionID, history)
+	addSecurityResumeContext(metadata, query, history)
 
 	// Log start with trace context
 	t.Logger.InfoWithContext(ctx, "Processing chat request", map[string]interface{}{
@@ -486,11 +470,16 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 	// This sends SSE events as each tool completes during execution.
 	// Use a monotonic counter for step IDs to avoid collisions in multi-phase plans
 	// where both stepIndex and step.StepID (e.g. "step-1") reset/reuse across phases.
-	globalStepCounter := 0
+	var globalStepCounter atomic.Int64
+	report := &securityReportDelivery{}
+	ctx = context.WithValue(ctx, securityReportContextKey{}, report)
 	ctx = orchestration.WithStepCallback(ctx, func(stepIndex, totalSteps int, step orchestration.RoutingStep, stepResult orchestration.StepResult) {
-		globalStepCounter++
+		if isSecurityReportStep(stepResult) {
+			report.hold.Store(true)
+		}
+		stepNumber := globalStepCounter.Add(1)
 		callback.SendStep(
-			fmt.Sprintf("step_%d", globalStepCounter),
+			fmt.Sprintf("step_%d", stepNumber),
 			step.AgentName,
 			stepResult.Success,
 			stepResult.Duration.Milliseconds(),
@@ -499,6 +488,9 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 
 	// Pass raw query + metadata (history auto-promoted to enrichments by orchestrator)
 	result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata, func(chunk core.StreamChunk) error {
+		if report.hold.Load() {
+			chunk.Content = ""
+		}
 		return forwardStreamChunk(ctx, callback, chunk)
 	})
 	if err != nil {
@@ -511,25 +503,33 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 			return execution, err // Preserve the real interrupted execution result.
 		}
 
-		t.Logger.ErrorWithContext(ctx, "Streaming orchestration failed", map[string]interface{}{
+		failureType := chatFailureType(err, "orchestration_failed")
+		t.Logger.ErrorWithContext(ctx, "Streaming orchestration failed", map[string]any{
 			"operation":   "process_chat",
-			"error":       err.Error(),
+			"status":      "failure",
+			"error_type":  failureType,
+			"error":       "streaming orchestration did not complete",
 			"duration_ms": time.Since(startTime).Milliseconds(),
 		})
-		telemetry.RecordSpanError(ctx, err)
+		telemetry.RecordSpanError(ctx, errors.New(failureType))
 		return execution, fmt.Errorf("streaming orchestration failed: %w", err)
 	}
 
-	if result == nil || execution == nil || !execution.Success {
+	if result == nil || execution == nil || (!execution.Success && !report.hold.Load()) {
 		return execution, &orchestration.ErrCheckpointExecutionFailed{}
 	}
 	response := result.Response
+	if report.hold.Load() {
+		if report.text == "" || response != report.text || (report.modelSummary && !report.accepted) {
+			return execution, errors.New("security review report was not rendered")
+		}
+		sendSecurityReport(callback, response)
+	}
 	requestID := result.RequestID
 	agentsInvolved := result.AgentsInvolved
 	confidence := result.Confidence
 	executionTime := result.ExecutionTime
 
-	// Log streaming stats
 	t.Logger.DebugWithContext(ctx, "Streaming completed", map[string]interface{}{
 		"operation":        "process_chat",
 		"request_id":       requestID,
@@ -539,10 +539,6 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 		"finish_reason":    result.FinishReason,
 	})
 
-	// Note: Step events are now sent in real-time via the context callback
-	// (WithStepCallback above) so we don't need to send them again here.
-
-	// Send usage stats if available
 	if result.Usage != nil {
 		callback.SendUsage(
 			result.Usage.PromptTokens,
@@ -551,12 +547,10 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 		)
 	}
 
-	// Send finish reason if available
 	if result.FinishReason != "" {
 		callback.SendFinish(result.FinishReason)
 	}
 
-	// Add span event for completion
 	telemetry.AddSpanEvent(ctx, "orchestration.completed",
 		attribute.String("request_id", requestID),
 		attribute.Int("agents_used", len(agentsInvolved)),
@@ -564,7 +558,6 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 		attribute.String("execution_time", executionTime.String()),
 	)
 
-	// Send completion
 	callback.SendDone(requestID, agentsInvolved, time.Since(startTime).Milliseconds(), &result.OrchestratorResponse)
 	var completionDeliveryErr error
 	deferred, resumeDelivery := callback.(*terminalResumeCallback)
@@ -599,6 +592,10 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 	}
 	if result.Clarification != nil {
 		assistantMetadata["clarification"] = result.Clarification
+	}
+	if report.resumeID != "" {
+		assistantMetadata[securityResumeMetadataKey] = report.resumeID
+		assistantMetadata["review_resume_capability"] = report.resumeCapability
 	}
 	complete := func(deliveryErr error) {
 		if deliveryErr != nil {
@@ -636,9 +633,10 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 	return execution, nil
 }
 
-// ProcessQuery handles a non-streaming query for agent-to-agent delegation.
-// Uses the synchronous ProcessRequest path (no SSE). When sessionID is provided,
-// conversation history is included for contextual follow-ups.
+// ProcessQuery runs a delegated chat request synchronously. The request waits
+// for a decision at each approval checkpoint. The resume coordinator claims
+// and finalizes approved checkpoints before this method saves or returns
+// the successful response.
 func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query string) (*orchestration.OrchestratorResponse, error) {
 	startTime := time.Now()
 
@@ -657,6 +655,7 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 	if sessionID != "" {
 		history := t.sessionStore.GetHistory(sessionID)
 		t.addConversationHistoryMetadata(metadata, sessionID, history)
+		addSecurityResumeContext(metadata, query, history)
 		t.Logger.InfoWithContext(ctx, "Processing query with session context", map[string]interface{}{
 			"operation":     "process_query",
 			"session_id":    sessionID,
@@ -680,9 +679,9 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 	// cannot distinguish them from streaming requests.
 	ctx = orchestration.WithRequestMode(ctx, orchestration.RequestModeNonStreaming)
 
-	// Non-streaming orchestration — blocks until plan + execute + synthesize complete.
-	// Loop handles multi-gate HITL: a resumed plan may hit a second gate.
-	currentCtx := ctx
+	// Each resumed execution can reach another approval checkpoint.
+	report := &securityReportDelivery{}
+	currentCtx := context.WithValue(ctx, securityReportContextKey{}, report)
 	currentQuery := query
 	result, execution, err := orch.ProcessRequestWithExecution(currentCtx, currentQuery, metadata)
 	for err != nil && orchestration.IsInterrupted(err) {
@@ -709,7 +708,6 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 			"original_request_id": checkpoint.OriginalRequestID,
 		})
 
-		// Wait for human decision via Redis SUBSCRIBE (event-driven, not polling)
 		hitl := t.GetHITL()
 		if hitl == nil {
 			noHITLErr := fmt.Errorf("HITL interrupted but HITL infrastructure not configured")
@@ -717,12 +715,11 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 			return nil, noHITLErr
 		}
 		hitlTimeout := 15 * time.Minute // matches TRUVAG3_HITL_DEFAULT_TIMEOUT
-		// Use CommandStore.SubscribeCommand directly (interface-first design).
-		// WaitForCommand on WebhookInterruptHandler is just a thin wrapper around this.
-		// Using the interface avoids constructing an unnecessary concrete handler.
+		// This request owns the subscription until a decision, timeout, or
+		// caller cancellation.
 		cmdChan, cleanup, subErr := hitl.CommandStore.SubscribeCommand(currentCtx, checkpoint.CheckpointID)
 		if subErr != nil {
-			telemetry.RecordSpanError(currentCtx, subErr)
+			telemetry.RecordSpanError(currentCtx, errors.New("checkpoint subscription failed"))
 			return nil, fmt.Errorf("failed to subscribe for HITL command: %w", subErr)
 		}
 
@@ -731,7 +728,6 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 		var waitErr error
 		select {
 		case cmd = <-cmdChan:
-			// Human responded
 		case <-timer.C:
 			waitErr = fmt.Errorf("HITL timeout: no decision within %v", hitlTimeout)
 		case <-currentCtx.Done():
@@ -741,7 +737,6 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 		cleanup()
 
 		if waitErr != nil {
-			// Timeout or context cancelled — return structured response, not error
 			outcome := "expired"
 			if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
 				outcome = "cancelled"
@@ -766,7 +761,6 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 			attribute.String("checkpoint_id", checkpoint.CheckpointID),
 		)
 
-		// Rejected — return structured response, not error
 		if cmd.Type == orchestration.CommandReject || cmd.Type == orchestration.CommandAbort {
 			return &orchestration.OrchestratorResponse{
 				RequestID: checkpoint.RequestID,
@@ -780,8 +774,8 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 		if hitl.Resumer == nil {
 			return nil, fmt.Errorf("HITL resume coordinator not configured")
 		}
-		// The command handler persisted approval before publishing. Only the
-		// coordinator may claim that durable state and finalize the result.
+		// The command handler stores the approval before it notifies the request.
+		// The coordinator claims that approval and persists the resume outcome.
 		execution, err = hitl.Resumer.ResumeWithExecutor(currentCtx, checkpoint.CheckpointID,
 			orchestration.ResumeExecutorFunc(func(resumeCtx context.Context, approved *orchestration.ExecutionCheckpoint) (*orchestration.ExecutionResult, error) {
 				var resumeErr error
@@ -789,24 +783,27 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 				result, resumed, resumeErr = t.executeApprovedCheckpointResponse(resumeCtx, approved)
 				return resumed, resumeErr
 			}))
-		// Loop continues if err is another ErrInterrupted (multi-gate plan)
 	}
 	if err != nil {
-		// Real error — not HITL
-		t.Logger.ErrorWithContext(currentCtx, "Query orchestration failed", map[string]interface{}{
+		failureType := chatFailureType(err, "orchestration_failed")
+		t.Logger.ErrorWithContext(currentCtx, "Query orchestration failed", map[string]any{
 			"operation":   "process_query",
-			"error":       err.Error(),
+			"status":      "failure",
+			"error_type":  failureType,
+			"error":       "chat orchestration did not complete",
 			"duration_ms": time.Since(startTime).Milliseconds(),
 		})
-		telemetry.RecordSpanError(currentCtx, err)
+		telemetry.RecordSpanError(currentCtx, errors.New(failureType))
 		return nil, fmt.Errorf("orchestration failed: %w", err)
 	}
 
 	if result == nil || execution == nil || !execution.Success {
 		return nil, &orchestration.ErrCheckpointExecutionFailed{}
 	}
+	if report.hold.Load() && report.modelSummary && (!report.accepted || result.Response != report.text) {
+		return nil, errors.New("verified review answer was not accepted")
+	}
 
-	// Store response in session for continuity (only when session was provided)
 	if sessionID != "" {
 		assistantMetadata := map[string]interface{}{
 			"request_id":  result.RequestID,
@@ -817,6 +814,10 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 		}
 		if result.Clarification != nil {
 			assistantMetadata["clarification"] = result.Clarification
+		}
+		if report.resumeID != "" {
+			assistantMetadata[securityResumeMetadataKey] = report.resumeID
+			assistantMetadata["review_resume_capability"] = report.resumeCapability
 		}
 		t.sessionStore.AddMessage(sessionID, Message{
 			Role:      "assistant",
@@ -995,6 +996,7 @@ func (t *DevOpsChatAgent) registerCapabilities() {
 	})
 
 	// Health and discovery
+	t.RegisterCapability(core.Capability{Name: "ready", Endpoint: "/ready", Handler: t.handleReady, Internal: true})
 	t.RegisterCapability(core.Capability{
 		Name:        "health",
 		Description: "Health check with orchestrator status",

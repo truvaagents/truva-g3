@@ -1,6 +1,6 @@
 # Standalone Dockerfile for my-streaming-agent
 # This Dockerfile builds the agent independently without workspace dependencies
-# Usage (from my-streaming-agent directory): docker build -t my-streaming-agent:latest .
+# Standalone build context: this example directory. Deploy through setup.sh.
 
 FROM golang:1.27.3-alpine AS builder
 
@@ -44,12 +44,12 @@ COPY --from=builder --chown=appuser:appgroup /app/my-streaming-agent .
 USER appuser
 
 # Set default PORT if not provided
-ENV PORT=8095
+ENV PORT=8391
 
 # Note: Health checks handled by Kubernetes probes (livenessProbe/readinessProbe)
 # See k8-deployment.yaml for probe configuration
 
-# Expose port (default 8095)
+# Expose port (default 8391)
 EXPOSE ${PORT}
 
 # Run the binary

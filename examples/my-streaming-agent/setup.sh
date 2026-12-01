@@ -4,7 +4,7 @@
 # This script sets up the local development environment and can deploy to Kubernetes
 # Modeled after travel-chat-agent/setup.sh
 
-set -e
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLES_DIR="$(dirname "$SCRIPT_DIR")"
@@ -84,82 +84,28 @@ setup_redis() {
 
 # Check for API keys
 check_api_keys() {
-    local found_keys=""
-
-    # Check OpenAI (priority: 1000)
-    if [ -n "$OPENAI_API_KEY" ]; then
-        found_keys="OpenAI (env)"
-    elif [ -f .env ] && grep -q "^OPENAI_API_KEY=sk-" .env; then
-        found_keys="OpenAI (.env)"
-    fi
-
-    # Check Anthropic (priority: 900)
-    if [ -n "$ANTHROPIC_API_KEY" ]; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}Anthropic (env)"
-    elif [ -f .env ] && grep -q "^ANTHROPIC_API_KEY=sk-ant-" .env; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}Anthropic (.env)"
-    fi
-
-    # Check OpenRouter (priority: 850)
-    if [ -n "$OPENROUTER_API_KEY" ]; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}OpenRouter (env)"
-    elif [ -f .env ] && grep -q "^OPENROUTER_API_KEY=" .env; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}OpenRouter (.env)"
-    fi
-
-    # Check Groq (priority: 700)
-    if [ -n "$GROQ_API_KEY" ]; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}Groq (env)"
-    elif [ -f .env ] && grep -q "^GROQ_API_KEY=gsk_" .env; then
-        [ -n "$found_keys" ] && found_keys="$found_keys, "
-        found_keys="${found_keys}Groq (.env)"
-    fi
-
-    if [ -n "$found_keys" ]; then
-        log_success "AI provider key(s) found: $found_keys"
-        return 0
-    else
-        log_warn "No AI provider API keys configured"
-        echo ""
-        echo -e "${YELLOW}┌────────────────────────────────────────────────────────────┐${NC}"
-        echo -e "${YELLOW}│  AI Features Require an API Key                            │${NC}"
-        echo -e "${YELLOW}├────────────────────────────────────────────────────────────┤${NC}"
-        echo -e "${YELLOW}│  Configure at least ONE provider in your .env file:        │${NC}"
-        echo -e "${YELLOW}│                                                            │${NC}"
-        echo -e "${YELLOW}│    OPENAI_API_KEY=sk-your-key                              │${NC}"
-        echo -e "${YELLOW}│    ANTHROPIC_API_KEY=sk-ant-your-key                       │${NC}"
-        echo -e "${YELLOW}│    OPENROUTER_API_KEY=your-key                             │${NC}"
-        echo -e "${YELLOW}│    GROQ_API_KEY=gsk_your-key                               │${NC}"
-        echo -e "${YELLOW}│                                                            │${NC}"
-        echo -e "${YELLOW}│  Multiple providers enable automatic failover.             │${NC}"
-        echo -e "${YELLOW}└────────────────────────────────────────────────────────────┘${NC}"
-        echo ""
-        return 1
-    fi
+    local key
+    for key in $TRUVAG3_AI_PROVIDER_KEYS; do
+        if [ -n "${!key:-}" ]; then
+            log_success "AI provider credential configured ($key)"
+            return 0
+        fi
+    done
+    log_warn "No API-key provider configured; set a supported key or configure an imported ambient-credential provider"
+    return 1
 }
 
-# Create .env file
 setup_env() {
-    log_info "Setting up environment..."
-
-    if [ ! -f .env ]; then
-        echo "REDIS_URL=redis://localhost:6379" > .env
-        echo "PORT=8391" >> .env
-        echo "APP_ENV=development" >> .env
-        log_success "Created default .env file"
-    else
-        log_success ".env file already exists"
-    fi
-
-    # Check for API keys
+    log_info "Preparing local configuration..."
+    load_env
     check_api_keys || true
+}
 
-    echo ""
+require_implementation() {
+    if [ ! -f "$SCRIPT_DIR/main.go" ]; then
+        log_error "This is an authoring scaffold. Implement main.go following PROMPT.md and the Agent Development Guide before building or deploying."
+        return 1
+    fi
 }
 
 # Load environment variables from .env file
@@ -215,6 +161,7 @@ deploy_k8s() {
     # Setup secrets and config
     setup_k8s_secrets
     setup_agent_config
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
 
     # Deploy the chat agent
     kubectl apply -f "$SCRIPT_DIR/k8-deployment.yaml"
@@ -246,7 +193,7 @@ print_summary() {
     # TODO(developer): once you've added a card for this agent to
     # examples/chat-ui/dashboard.html, point users at the specific page
     # (e.g., http://chat.localhost/<your-page>.html) here.
-    echo "  Chat UI:    http://chat.localhost  (click your agent's card on the dashboard)"
+    echo "  Chat UI:    add/deploy your domain page and dashboard card explicitly"
     echo ""
     echo -e "${BLUE}Monitoring Dashboards:${NC}"
     echo "  Grafana:    http://grafana.localhost (admin/admin)"
@@ -263,46 +210,44 @@ print_summary() {
     echo -e "${BLUE}Useful commands:${NC}"
     echo "  kubectl get pods -n $NAMESPACE"
     echo "  kubectl logs -n $NAMESPACE -l app=my-streaming-agent -f"
-    echo "  $0 test            - Run API tests"
+    echo "  $0 test            - Read-only smoke checks"
     echo "  $0 cleanup         - Delete everything"
     echo ""
     echo -e "${BLUE}All services accessible via *.localhost (no port-forwarding needed)${NC}"
 }
 
-# Test the API
+# Read-only smoke checks. Real model/SSE requests are explicit Step 12 work.
 test_api() {
     local host="${1:-my-streaming-agent.localhost}"
-
-    log_info "Testing my-streaming-agent at $host..."
-    echo ""
-
-    # Health check
-    log_info "Step 1: Health check"
-    curl -s "http://$host/health" | jq . 2>/dev/null || echo "Request sent"
-    echo ""
-
-    # Create session
-    log_info "Step 2: Create session"
-    SESSION_RESPONSE=$(curl -s -X POST "http://$host/chat/session")
-    echo "$SESSION_RESPONSE" | jq . 2>/dev/null || echo "$SESSION_RESPONSE"
-    SESSION_ID=$(echo "$SESSION_RESPONSE" | jq -r '.session_id' 2>/dev/null)
-    echo ""
-
-    if [ "$SESSION_ID" != "null" ] && [ -n "$SESSION_ID" ]; then
-        log_info "Session created: $SESSION_ID"
-        echo ""
-
-        # Test streaming chat
-        log_info "Step 3: Test SSE chat stream"
-        echo "Sending: 'What is the cluster status?'"
-        echo ""
-        curl -N -X POST "http://$host/chat/stream" \
-            -H "Content-Type: application/json" \
-            -d "{\"session_id\": \"$SESSION_ID\", \"message\": \"What is the cluster status?\"}" 2>/dev/null || echo "Request sent"
-        echo ""
+    local base="http://$host"
+    local headers
+    log_info "Checking health, readiness, capability catalog and browser CORS..."
+    curl --fail --silent --show-error --max-time 15 "$base/health" | jq -e . >/dev/null
+    curl --fail --silent --show-error --max-time 15 "$base/ready" | jq -e . >/dev/null
+    curl --fail --silent --show-error --max-time 15 "$base/api/capabilities" | jq -e . >/dev/null
+    headers=$(curl --fail --silent --show-error --max-time 15 -i -X OPTIONS "$base/chat/stream" \
+        -H 'Origin: http://chat.localhost' \
+        -H 'Access-Control-Request-Method: POST' \
+        -H 'Access-Control-Request-Headers: Content-Type, Accept, X-User-ID')
+    local origin methods allowed
+    origin=$(printf '%s\n' "$headers" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-origin:/ { sub(/^[^:]*:[[:space:]]*/, ""); print }')
+    methods=$(printf '%s\n' "$headers" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-methods:/ { sub(/^[^:]*:[[:space:]]*/, ""); print tolower($0) }')
+    if [[ "$origin" != "*" && "$origin" != "http://chat.localhost" ]]; then
+        log_error "CORS preflight does not allow the chat UI origin"
+        return 1
     fi
-
-    log_success "Test complete"
+    if [[ "$methods" != "*" ]] && ! printf '%s\n' "$methods" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Fxq post; then
+        log_error "CORS preflight does not allow POST"
+        return 1
+    fi
+    allowed=$(printf '%s\n' "$headers" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-headers:/ { sub(/^[^:]*:[[:space:]]*/, ""); print tolower($0) }')
+    for header in content-type accept x-user-id; do
+        if [[ "$allowed" != "*" ]] && ! printf '%s\n' "$allowed" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Fxq "$header"; then
+            log_error "CORS preflight does not allow $header"
+            return 1
+        fi
+    done
+    log_success "Read-only smoke checks passed; no model request was sent"
 }
 
 # Run the application locally
@@ -321,13 +266,12 @@ run_app() {
     echo "=============================================="
     echo ""
 
-    # Load .env if exists
-    if [ -f .env ]; then
-        export $(cat .env | grep -v '^#' | xargs)
-    fi
+    load_env
 
     # Set defaults if not set
-    export REDIS_URL=${REDIS_URL:-"redis://localhost:6379"}
+    if [ -z "${REDIS_URL:-}" ] && [ -z "${TRUVAG3_REDIS_MODE:-}" ] && [ -z "${TRUVAG3_REDIS_ADDRS:-}" ]; then
+        export REDIS_URL="redis://localhost:6379/0"
+    fi
     export PORT=${PORT:-8391}
 
     ./my-streaming-agent
@@ -403,6 +347,7 @@ rebuild() {
     load_env
     setup_k8s_secrets
     setup_agent_config
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
 
     # Apply Kubernetes manifests
     log_info "Applying Kubernetes manifests..."
@@ -434,6 +379,7 @@ rollout() {
     log_info "Updating secrets and config from .env..."
     setup_k8s_secrets
     setup_agent_config
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
 
     # Apply k8-deployment.yaml to pick up ConfigMap changes
     log_info "Applying k8-deployment.yaml..."
@@ -509,9 +455,11 @@ Kubernetes Deployment Commands:
   deploy         Build, load to Kind, and deploy to Kubernetes
   rebuild        Rebuild with --no-cache and redeploy (fresh dependencies)
   rollout        Restart deployment to pick up new secrets/config from .env
+  skills-sync    Publish agent-owned packages through the Skills API
+  skills-check   Verify published packages match source
   forward        Port forward agent only
   forward-all    Port forward agent + monitoring (recommended)
-  test           Run API tests
+  test           Read-only health/readiness/catalog/CORS smoke checks
   logs           Show agent logs
   cleanup        Remove deployed resources
   cleanup-all    Delete Kind cluster and all resources
@@ -528,10 +476,10 @@ Examples:
   $0 infra            # Setup monitoring
   $0 docker           # Build Docker images
   $0 deploy           # Deploy to K8s
-  $0 verify           # Verify ingress routes
+  $0 test             # Read-only ingress/health/schema/CORS checks
 
   # Test the chat
-  $0 test             # Run API tests
+  $0 test             # Read-only smoke checks
 
   # TODO(developer): replace with sample queries that exercise your agent's
   # capabilities and the tools it orchestrates. For example:
@@ -539,6 +487,13 @@ Examples:
   #   "<sample query 2>"
 EOF
 }
+
+# Building an unimplemented scaffold must fail before cluster/config mutations.
+case "${1:-help}" in
+    setup|run|run-all|build|docker|deploy|rebuild|rollout|full-deploy)
+        require_implementation || exit 1
+        ;;
+esac
 
 # Handle arguments
 case "${1:-help}" in
@@ -610,6 +565,14 @@ case "${1:-help}" in
         ;;
     test)
         test_api "${2:-my-streaming-agent.localhost}"
+        ;;
+    skills-sync)
+        load_env
+        truvag3_sync_agent_skills "$SCRIPT_DIR/skills/packages"
+        ;;
+    skills-check)
+        load_env
+        truvag3_check_agent_skills "$SCRIPT_DIR/skills/packages"
         ;;
     logs)
         logs

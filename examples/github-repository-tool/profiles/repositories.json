@@ -1,0 +1,14 @@
+{
+  "profiles": [
+    {
+      "id": "networking-course",
+      "repository": "truvaagents/networking-basics-course",
+      "base_branch": "main",
+      "read_prefixes": ["."],
+      "write_prefixes": ["."],
+      "allow_draft_pr": true,
+      "require_review": true,
+      "branch_prefix": "repository-content/"
+    }
+  ]
+}

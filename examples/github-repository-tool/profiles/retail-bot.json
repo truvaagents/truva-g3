@@ -1,0 +1,18 @@
+{
+  "profiles": [
+    {
+      "id": "retail-order-service",
+      "repository": "truvaagents/retail-order-service",
+      "base_branch": "main",
+      "read_prefixes": [
+        "."
+      ],
+      "write_prefixes": [
+        "testdata/pr-review-acceptance"
+      ],
+      "allow_draft_pr": true,
+      "allow_pr_review": true,
+      "branch_prefix": "bot-review/"
+    }
+  ]
+}

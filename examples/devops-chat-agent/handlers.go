@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,7 +21,6 @@ func (t *DevOpsChatAgent) handleCreateSession(w http.ResponseWriter, r *http.Req
 
 	// Handle CORS preflight
 	if r.Method == http.MethodOptions {
-		setCORSHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -49,11 +50,13 @@ func (t *DevOpsChatAgent) handleCreateSession(w http.ResponseWriter, r *http.Req
 		"user_id":    userID,
 	})
 
-	writeJSON(w, http.StatusCreated, map[string]interface{}{
+	if err := writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"session_id": session.ID,
 		"created_at": session.CreatedAt,
 		"expires_at": session.CreatedAt.Add(t.sessionStore.GetTTL()),
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 // handleGetSession retrieves session information.
@@ -76,13 +79,15 @@ func (t *DevOpsChatAgent) handleGetSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	if err := writeJSON(w, http.StatusOK, map[string]interface{}{
 		"session_id":    session.ID,
 		"created_at":    session.CreatedAt,
 		"updated_at":    session.UpdatedAt,
 		"message_count": len(session.Messages),
 		"metadata":      session.Metadata,
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 // handleGetHistory retrieves conversation history for a session.
@@ -110,75 +115,43 @@ func (t *DevOpsChatAgent) handleGetHistory(w http.ResponseWriter, r *http.Reques
 
 	messages := t.sessionStore.GetHistory(sessionID)
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	if err := writeJSON(w, http.StatusOK, map[string]interface{}{
 		"session_id": sessionID,
 		"messages":   messages,
 		"count":      len(messages),
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
-// handleHealth returns health status with orchestrator metrics.
+// Liveness is process-only; readiness checks initialized work and the session store.
 func (t *DevOpsChatAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	_ = writeJSON(w, http.StatusOK, map[string]interface{}{"status": "healthy", "service": "devops-chat-agent", "orchestrator_initialized": t.GetOrchestrator() != nil})
+}
 
-	health := map[string]interface{}{
-		"status":    "healthy",
-		"timestamp": time.Now().Unix(),
-		"service":   "devops-chat-agent",
+func (t *DevOpsChatAgent) handleReady(w http.ResponseWriter, r *http.Request) {
+	if t.GetOrchestrator() == nil || t.sessionStore == nil || !t.readinessProbe.TryLock() {
+		_ = writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "initializing_or_unavailable"})
+		return
 	}
-
-	// Check Redis/Discovery connection
-	if discovery := t.GetDiscovery(); discovery != nil {
-		_, err := discovery.Discover(ctx, core.DiscoveryFilter{})
-		if err != nil {
-			health["status"] = "degraded"
-			health["redis"] = "unavailable"
-			t.Logger.WarnWithContext(ctx, "Health check: Redis unavailable", map[string]interface{}{
-				"operation": "health_check",
-				"error":     err.Error(),
-			})
-		} else {
-			health["redis"] = "healthy"
+	budget := t.readinessTimeout
+	if budget <= 0 {
+		budget = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
+	defer cancel()
+	done := make(chan error, 1)
+	// One in-flight probe at most, even when a Redis call ignores cancellation.
+	go func() { defer t.readinessProbe.Unlock(); done <- t.sessionStore.client.HealthCheck(ctx) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			_ = writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+			return
 		}
-	} else {
-		health["redis"] = "not configured"
+	case <-ctx.Done():
 	}
-
-	// Check orchestrator status
-	orch := t.GetOrchestrator()
-	if orch != nil {
-		metrics := orch.GetMetrics()
-		health["orchestrator"] = map[string]interface{}{
-			"status":              "active",
-			"total_requests":      metrics.TotalRequests,
-			"successful_requests": metrics.SuccessfulRequests,
-			"failed_requests":     metrics.FailedRequests,
-			"average_latency_ms":  metrics.AverageLatency.Milliseconds(),
-		}
-	} else {
-		health["orchestrator"] = "initializing"
-	}
-
-	// Check AI provider
-	if t.AI != nil {
-		health["ai_provider"] = "connected"
-	} else {
-		health["ai_provider"] = "not configured"
-	}
-
-	// Add session stats
-	health["active_sessions"] = t.sessionStore.GetActiveSessionCount()
-
-	// Set appropriate status code
-	statusCode := http.StatusOK
-	if health["status"] == "degraded" || health["status"] == "unhealthy" {
-		statusCode = http.StatusServiceUnavailable
-	}
-
-	setCORSHeaders(w)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(health)
+	_ = writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "dependency_unavailable"})
 }
 
 // handleDiscover shows available tools and their capabilities.
@@ -198,11 +171,11 @@ func (t *DevOpsChatAgent) handleDiscover(w http.ResponseWriter, r *http.Request)
 
 	allComponents, err := discovery.Discover(ctx, core.DiscoveryFilter{})
 	if err != nil {
-		t.Logger.ErrorWithContext(ctx, "Discovery failed", map[string]interface{}{
-			"operation": "discover_tools",
-			"error":     err.Error(),
+		t.Logger.ErrorWithContext(ctx, "Discovery failed", map[string]any{
+			"operation": "discover_tools", "status": "failure", "error_type": "discovery_failed",
+			"error": "could not list discoverable components",
 		})
-		telemetry.RecordSpanError(ctx, err)
+		telemetry.RecordSpanError(ctx, errors.New("component discovery failed"))
 		writeError(w, http.StatusServiceUnavailable, "Discovery failed", err)
 		return
 	}
@@ -232,24 +205,18 @@ func (t *DevOpsChatAgent) handleDiscover(w http.ResponseWriter, r *http.Request)
 		"agents": agents,
 	}
 
-	writeJSON(w, http.StatusOK, response)
+	if err := writeJSON(w, http.StatusOK, response); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "discover_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 // Helper functions
 
-// setCORSHeaders sets CORS headers for cross-origin requests.
-func setCORSHeaders(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-User-ID")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-}
-
-// writeJSON writes a JSON response with CORS headers.
-func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
-	setCORSHeaders(w)
+// writeJSON returns the local encoder error; framework middleware owns CORS.
+func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(data)
+	return json.NewEncoder(w).Encode(data)
 }
 
 // writeError writes an error response with CORS headers.
@@ -262,7 +229,6 @@ func writeError(w http.ResponseWriter, statusCode int, message string, err error
 	if err != nil {
 		response["details"] = err.Error()
 	}
-	setCORSHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(response)
@@ -293,7 +259,6 @@ func getUserID(r *http.Request) string {
 func (t *DevOpsChatAgent) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	// Handle CORS preflight
 	if r.Method == http.MethodOptions {
-		setCORSHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -329,17 +294,18 @@ func (t *DevOpsChatAgent) handleListSessions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	if err := writeJSON(w, http.StatusOK, map[string]interface{}{
 		"sessions": sessions,
 		"total":    total,
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 // handleUpdateTitle updates the title of a session.
 func (t *DevOpsChatAgent) handleUpdateTitle(w http.ResponseWriter, r *http.Request) {
 	// Handle CORS preflight
 	if r.Method == http.MethodOptions {
-		setCORSHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -377,15 +343,16 @@ func (t *DevOpsChatAgent) handleUpdateTitle(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	if err := writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok": true,
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 func (t *DevOpsChatAgent) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	// Handle CORS preflight
 	if r.Method == http.MethodOptions {
-		setCORSHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -417,9 +384,11 @@ func (t *DevOpsChatAgent) handleDeleteSession(w http.ResponseWriter, r *http.Req
 
 	t.sessionStore.Delete(body.SessionID)
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	if err := writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok": true,
-	})
+	}); err != nil {
+		t.Logger.WarnWithContext(r.Context(), "Response write failed", map[string]interface{}{"operation": "session_response", "error_type": "response_write", "status": "failure"})
+	}
 }
 
 // handleQuery handles non-streaming queries for agent-to-agent delegation.
@@ -432,19 +401,23 @@ func (t *DevOpsChatAgent) handleDeleteSession(w http.ResponseWriter, r *http.Req
 //	Direct:       POST /query  {"query": "..."}                                    — curl / testing
 //	Direct:       POST /query  {"message": "..."}                                  — alternative field name
 //
-// Response follows OrchestrationResponse from guide (line 662-671):
+// The response follows the agent guide's non-streaming response contract:
 //
 //	{"request_id", "request", "response", "tools_used", "execution_time", "confidence", "metadata"}
 func (t *DevOpsChatAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
-
-	// Handle CORS preflight
 	if r.Method == http.MethodOptions {
-		setCORSHeaders(w)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	ctx := r.Context()
+	startTime := time.Now()
+	outcome := "failure"
+	defer func() {
+		if outcome == "failure" {
+			outcome = chatFailureType(ctx.Err(), outcome)
+		}
+		recordChatOutcome(startTime, "query", outcome)
+	}()
 
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "Only POST requests are supported", nil)
@@ -530,16 +503,17 @@ func (t *DevOpsChatAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Process through AI orchestrator
 	telemetry.AddSpanEvent(ctx, "orchestration_started",
-		attribute.String("query", query),
+		attribute.Int("query_bytes", len(query)),
 	)
 
 	result, err := t.ProcessQuery(ctx, sessionID, query)
 	if err != nil {
-		// Note: ProcessQuery already calls telemetry.RecordSpanError, so we only log here
-		t.Logger.ErrorWithContext(ctx, "Query orchestration failed", map[string]interface{}{
-			"operation":   "query",
-			"error":       err.Error(),
-			"duration_ms": time.Since(startTime).Milliseconds(),
+		failureType := chatFailureType(err, "orchestration_failed")
+		outcome = chatFailureType(err, "failure")
+		telemetry.RecordSpanError(ctx, errors.New(failureType))
+		t.Logger.ErrorWithContext(ctx, "Query failed", map[string]any{
+			"operation": "query", "status": outcome, "error_type": failureType,
+			"error": "chat orchestration did not complete", "duration_ms": time.Since(startTime).Milliseconds(),
 		})
 		writeError(w, http.StatusInternalServerError, "Orchestration failed", err)
 		return
@@ -549,7 +523,7 @@ func (t *DevOpsChatAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 	//    This makes the handler-level span findable via: Tags → request_id=<value>
 	telemetry.SetSpanAttributes(ctx, attribute.String("request_id", result.RequestID))
 
-	// 7. Build response — matches OrchestrationResponse from guide (line 662-671)
+	// 7. Build the non-streaming response.
 	response := map[string]interface{}{
 		"request_id":     result.RequestID,
 		"request":        query,
@@ -570,10 +544,19 @@ func (t *DevOpsChatAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 		response["usage_by_phase"] = result.UsageByPhase
 	}
 
-	// 8. Record metrics
-	durationMs := float64(time.Since(startTime).Milliseconds())
-	telemetry.Counter("chat.requests", "status", "success", "module", "devops-chat-agent")
-	telemetry.RecordRequest("devops-chat-agent", "query", durationMs, "success")
+	if err := writeJSON(w, http.StatusOK, response); err != nil {
+		telemetry.RecordSpanError(ctx, errors.New("query response write failed"))
+		t.Logger.ErrorWithContext(ctx, "Query response write failed", map[string]any{
+			"operation": "query", "request_id": result.RequestID, "status": "failure",
+			"error_type": "response_write", "error": "could not write query response",
+			"duration_ms": time.Since(startTime).Milliseconds(),
+		})
+		return
+	}
+	outcome = "success"
+	if result.Clarification != nil {
+		outcome = "clarification"
+	}
 
 	// 9. Add completion span event (request_id first per Pattern 6)
 	telemetry.AddSpanEvent(ctx, "orchestration_completed",
@@ -588,9 +571,8 @@ func (t *DevOpsChatAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 		"operation":   "query",
 		"request_id":  result.RequestID,
 		"tools_used":  len(result.AgentsInvolved),
-		"duration_ms": int64(durationMs),
-		"status":      "success",
+		"duration_ms": time.Since(startTime).Milliseconds(),
+		"status":      outcome,
 	})
 
-	writeJSON(w, http.StatusOK, response)
 }

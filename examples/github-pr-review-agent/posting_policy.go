@@ -2,119 +2,96 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
-
-	"github.com/truvaagents/truva-g3/telemetry"
 )
 
-// ShouldPostReview applies all deterministic gates before posting. Gates are
-// ordered so the cheapest checks run first. The last check (throttle) acquires
-// a Redis SETNX with TTL; once acquired, the caller commits to posting.
-func (a *PRReviewAgent) ShouldPostReview(
-	ctx context.Context,
-	input ReviewPRInput,
-	bundle PRBundleManifest,
-	result ReviewTaskResult,
-) bool {
-	// Global kill-switch short-circuits all writes regardless of other config.
-	if a.Config.PostingDisabled {
-		return false
-	}
-	if a.Config.DryRun {
-		return false
-	}
-	if !input.PostReview {
-		return false
-	}
-	if !a.Config.AllowedRepos.Contains(input.Owner + "/" + input.Repo) {
-		return false
-	}
-	if bundle.HeadSHA == "" || result.HeadSHA != bundle.HeadSHA {
-		return false
-	}
-	if result.Decision == "REQUEST_CHANGES" && !a.Config.AllowRequestChanges {
-		return false
-	}
-	if result.Decision == "REQUEST_CHANGES" && MaxConfidence(result.Findings) < a.Config.RequestChangesMinConfidence {
-		return false
-	}
-	if !AllFindingsHaveValidDiffPositions(result.Findings) {
-		return false
-	}
-	// Throttle: at most one posted review per (owner, repo, head SHA) per
-	// configured interval. acquirePostThrottle uses Redis SETNX with TTL.
-	return a.acquirePostThrottle(ctx, input.Owner, input.Repo, bundle.HeadSHA)
+func (a *PRReviewAgent) ShouldPostReview(_ context.Context, input ReviewPRInput, bundle PRBundleManifest, result ReviewTaskResult) bool {
+	postingEnabled := !a.Config.PostingDisabled && !a.Config.DryRun
+	postingRequested := input.PostReview && bundle.Profile.ReviewEnabled
+	repositoryAllowed := a.Config.AllowedRepos.Contains(input.Owner + "/" + input.Repo)
+	headMatches := result.HeadSHA == bundle.HeadSHA
+	decisionAllowed := result.Decision != "REQUEST_CHANGES" || a.Config.AllowRequestChanges
+	return postingEnabled && postingRequested && repositoryAllowed && headMatches && decisionAllowed && result.SummaryStatus != "unavailable"
 }
 
-func (a *PRReviewAgent) acquirePostThrottle(ctx context.Context, owner, repo, headSHA string) bool {
-	if a.RedisClient == nil {
-		// Local dev without Redis: don't silently gate posting.
-		return true
+func renderPublication(bundle PRBundleManifest, result ReviewTaskResult) CreatePRReviewRequest {
+	comments := BuildGitHubReviewComments(result.Findings)
+	eligible := 0
+	for _, finding := range result.Findings {
+		if finding.Inline && publicationText(finding.Path) == finding.Path {
+			eligible++
+		}
 	}
-	key := postThrottleKey(owner, repo, headSHA)
-	ok, err := a.RedisClient.SetNX(ctx, key, "1", a.Config.PostMinInterval).Result()
+	body := publicationText(result.Summary)
+	if eligible > len(comments) {
+		body = fmt.Sprintf("%d additional findings are included in the review body or retained review task.\n\n", eligible-len(comments)) + body
+	}
+	req := CreatePRReviewRequest{
+		PosterID:       reviewerPosterID,
+		ProfileID:      bundle.Profile.ID,
+		ProfileVersion: bundle.Profile.Version,
+		PullNumber:     result.PullNumber,
+		CommitID:       result.HeadSHA,
+		Event:          result.Decision,
+		Body:           publicationBody(body),
+		Comments:       comments,
+	}
+	raw, _ := json.Marshal(req)
+	digest := sha256.Sum256(raw)
+	req.ReviewKey = "pr-review-" + hex.EncodeToString(digest[:])
+	return req
+}
+
+func (a *PRReviewAgent) publishResult(ctx context.Context, result *ReviewTaskResult, recoveringDraft bool) {
+	complete := a.observePublication(ctx, "publish_pull_request_review", "review", result.Decision)
+	outcome := "unknown"
+	defer func() { complete(outcome, result.PostStatus) }()
+	receipt, err := a.ToolClient.CreatePRReview(ctx, result.Payload)
 	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.WarnWithContext(ctx, "review_pr: post throttle check failed; denying post", map[string]interface{}{
-			"operation":  "review_pr",
-			"error_type": "redis_error",
-			"error":      err.Error(),
-			"owner":      owner,
-			"repo":       repo,
-			"head_sha":   headSHA,
-		})
-		return false
-	}
-	return ok
-}
-
-// releasePostThrottle deletes the throttle key for (owner, repo, headSHA),
-// allowing a retry of a failed PostReview to proceed instead of being blocked
-// for the full PostMinInterval. Caller should invoke this only when posting
-// was attempted and failed — successful posts must keep the slot consumed so
-// repeat-post protection still works.
-func (a *PRReviewAgent) releasePostThrottle(ctx context.Context, owner, repo, headSHA string) {
-	if a.RedisClient == nil {
+		var toolErr *ToolCallError
+		refused := errors.As(err, &toolErr) && toolErr.Code != "REVIEW_OUTCOME_UNKNOWN"
+		if refused {
+			outcome = "failed"
+		}
+		// A failed reconciliation cannot disprove an earlier write or receipt.
+		switch result.PostStatus {
+		case "unknown":
+		case "created", "existing":
+			if result.ReviewID <= 0 || result.GitHubReviewURL == "" {
+				result.PostStatus = "unknown"
+			}
+		default:
+			result.PostStatus = "unknown"
+			if refused && (!recoveringDraft || reviewWriteRefused(toolErr.Code)) {
+				result.PostStatus = "failed"
+			}
+		}
+		result.PostError = err.Error()
+		if result.PostStatus == "unknown" && toolErr != nil && toolErr.Code == "REVIEW_JOURNAL_UNAVAILABLE" {
+			result.PostError = "REVIEW_JOURNAL_UNAVAILABLE: publication could not be confirmed. Retry using the retained review."
+		}
 		return
 	}
-	key := postThrottleKey(owner, repo, headSHA)
-	if err := a.RedisClient.Del(ctx, key).Err(); err != nil {
-		a.Logger.WarnWithContext(ctx, "review_pr: post throttle release failed; key will TTL out", map[string]interface{}{
-			"operation":  "review_pr",
-			"error_type": "redis_error",
-			"error":      err.Error(),
-			"owner":      owner,
-			"repo":       repo,
-			"head_sha":   headSHA,
-		})
-	}
+	result.PostStatus = receipt.Disposition
+	outcome = receipt.Disposition
+	result.GitHubReviewURL = receipt.HTMLURL
+	result.ReviewID = receipt.ID
+	result.PostError = ""
 }
 
-func postThrottleKey(owner, repo, headSHA string) string {
-	return fmt.Sprintf("github-pr-review:post-throttle:%s/%s:%s", owner, repo, headSHA)
-}
-
-// PostReview calls github-tool.create_pr_review. APPROVE is rejected at the
-// tool boundary regardless of what this agent sends.
-func (a *PRReviewAgent) PostReview(
-	ctx context.Context,
-	input ReviewPRInput,
-	bundle PRBundleManifest,
-	result ReviewTaskResult,
-) (string, error) {
-	resp, err := a.ToolClient.CreatePRReview(ctx, CreatePRReviewRequest{
-		Owner:      input.Owner,
-		Repo:       input.Repo,
-		PullNumber: input.PullNumber,
-		CommitID:   bundle.HeadSHA,
-		Event:      result.Decision,
-		Body:       result.Summary,
-		Comments:   BuildGitHubReviewComments(result.Findings),
-	})
-	if err != nil {
-		return "", err
+// The repository tool checks the journal before applying these rules to a
+// new write. A service or lookup failure cannot settle a recovered draft.
+func reviewWriteRefused(code string) bool {
+	switch code {
+	case "STALE_HEAD", "PR_NOT_OPEN", "PR_BASE_MISMATCH", "REVIEW_REJECTED":
+		return true
+	default:
+		return false
 	}
-	return resp.HTMLURL, nil
 }
 
 func MaxConfidence(findings []ReviewFinding) float64 {
@@ -162,20 +139,40 @@ func AllFindingsHaveValidDiffPositions(findings []ReviewFinding) bool {
 func BuildGitHubReviewComments(findings []ReviewFinding) []GitHubReviewComment {
 	out := make([]GitHubReviewComment, 0, len(findings))
 	for _, f := range findings {
+		if !f.Inline || len(out) >= 30 {
+			continue
+		}
+		path, line, side := f.Path, f.Line, f.Side
+		if f.RelatedAnchor != nil {
+			path, line, side = f.RelatedAnchor.Path, f.RelatedAnchor.Line, f.RelatedAnchor.Side
+		}
+		if publicationText(path) != path {
+			continue
+		}
 		out = append(out, GitHubReviewComment{
-			Path: f.Path,
-			Line: f.Line,
-			Side: f.Side,
-			Body: formatFindingBody(f),
+			AllowSourceReply: !f.Sensitive && !privateFinding(f.Claim, f.Evidence, f.Suggestion),
+			Path:             path,
+			Line:             line,
+			Side:             side,
+			Body:             truncateString(publicationText(formatFindingBody(f)), 15000),
 		})
 	}
 	return out
 }
 
 func formatFindingBody(f ReviewFinding) string {
+	if f.Sensitive || privateFinding(f.Claim, f.Evidence, f.Suggestion) {
+		return fmt.Sprintf("**%s** — %s\n\n_Suggestion:_ %s", severityLabel(f.Severity), privateClaim, privateFix)
+	}
 	// Single-line header + evidence/suggestion stacked below.
 	// Keep it terse — GitHub review comments are scanned, not read.
 	s := fmt.Sprintf("**%s** — %s", severityLabel(f.Severity), f.Claim)
+	if f.Origin == "pre_existing" {
+		s += " _(pre-existing)_"
+	}
+	if f.RelatedAnchor != nil {
+		s += fmt.Sprintf("\n\n_Actual issue location:_ `%s:%d` (%s).\n\n_Relationship to this changed line:_ %s", f.Path, f.Line, f.Side, f.RelatedAnchor.Rationale)
+	}
 	if f.Evidence != "" {
 		s += "\n\n" + "_Evidence:_ " + f.Evidence
 	}
@@ -196,4 +193,11 @@ func severityLabel(s string) string {
 	default:
 		return s
 	}
+}
+
+func publicationBody(summary string) string {
+	if len(summary) <= 15000 {
+		return summary
+	}
+	return truncateString(summary, 15000) + "\n\nReview details truncated; the complete review and dependency reports remain in the retained task."
 }

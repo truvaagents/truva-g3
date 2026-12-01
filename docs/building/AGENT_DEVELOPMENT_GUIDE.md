@@ -2,7 +2,23 @@
 
 This guide provides a comprehensive, step-by-step tutorial for developing **agents** in the TruvaG3 framework. Agents are active components that use AI-powered orchestration to coordinate multiple tools and provide intelligent responses to natural language queries.
 
+## Using this guide with scaffolds
+
+This guide governs agent implementation. The prompts under `examples/my-*/`
+and reference-example code are supporting material and do not override it.
+Follow the specialist guides linked here for their tracing, logging, metrics,
+schema, skills, configuration, limits and approval contracts. Report stale or
+contradictory snippets instead of copying them. Review actual changed code
+against these documents and affected module architecture before deployment;
+record code locations, findings, resolutions and verification in `plan.md`.
+A plan review or successful live response alone does not prove that the code
+follows these guides.
+Complete the [before implementation checklist](#before-implementation-checklist)
+before writing agent code.
+
 ## Table of Contents
+
+- [Before implementation checklist](#before-implementation-checklist)
 
 1. [Understanding Agents in TruvaG3](#1-understanding-agents-in-truvag3)
 2. [Choosing Your Agent Type](#2-choosing-your-agent-type)
@@ -12,6 +28,7 @@ This guide provides a comprehensive, step-by-step tutorial for developing **agen
    - [Optional: Enable Agent Skills](#optional-enable-agent-skills)
 6. [Step 3: Register Capabilities](#6-step-3-register-capabilities)
 7. [Step 4: Implement Handlers](#7-step-4-implement-handlers)
+   - [Run orchestration more than once in a handler](#run-orchestration-more-than-once-in-a-handler)
 8. [Step 5: Add SSE Streaming (Streaming Agents Only)](#8-step-5-add-sse-streaming-streaming-agents-only)
 9. [Step 6: Add Session Management (Chat Agents Only)](#9-step-6-add-session-management-chat-agents-only)
 10. [Step 7: Create the Main Entry Point](#10-step-7-create-the-main-entry-point)
@@ -29,6 +46,125 @@ This guide provides a comprehensive, step-by-step tutorial for developing **agen
 16. [Best Practices](#16-best-practices)
 17. [Troubleshooting](#17-troubleshooting)
 18. [Quick Reference](#18-quick-reference)
+
+---
+
+## Before implementation checklist
+
+Use this checklist before creating an agent or changing how it runs. Record
+choices and planned checks in `plan.md`. Mark items that do not apply as **N/A**
+and explain why.
+
+Checking a planning item does not prove that the code works. Verify the code
+before deployment. Use only the features the agent needs; skills, HITL, queues,
+separate API/worker deployments and new test suites are not required for every agent.
+
+### Decisions to record
+
+- [ ] **Read the required guides and interface rules.** Read the nearest `AGENTS.md`, this guide,
+  [Framework Design Principles](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md) and affected
+  module `ARCHITECTURE.md` files. Consult the
+  [tracing](../observability/DISTRIBUTED_TRACING_GUIDE.md),
+  [logging](../observability/LOGGING_IMPLEMENTATION_GUIDE.md),
+  [metrics](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping),
+  [prompting](EFFECTIVE_PROMPTS_GUIDE.md),
+  [schema](TOOL_SCHEMA_DISCOVERY_GUIDE.md),
+  [configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md) and
+  [limits](../reference/LIMITS_CHEATSHEET.md) contracts. Add the
+  [skills](../orchestration/AGENT_SKILLS_GUIDE.md),
+  [backend composition](../orchestration/ORCHESTRATION_BACKEND_PORTABILITY_GUIDE.md),
+  [async](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md),
+  [scheduling](../orchestration/SCHEDULED_TASKS_GUIDE.md) and
+  [HITL](../orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md) guides when applicable.
+- [ ] **Choose how the agent runs.** Identify the entry points: HTTP JSON,
+  server-sent events (SSE), webhooks, queues, scheduled work or calls from other
+  agents. For queued work, choose one process or separate API and worker
+  processes. List the backends each process needs and who closes their clients.
+  Distinguish jobs run by the agent from requests sent by the scheduled executor.
+- [ ] **Define capability and result contracts.** List public versus internal
+  capabilities, input/output schemas and self-delegation exclusions. Define
+  acceptance, completion and any applicable partial-coverage, clarification or
+  approval outcomes. A synchronous delegated capability must return its completed
+  outcome or an explicit failure; an HTTP 202 task receipt belongs to a separately
+  documented asynchronous submission contract. Do not switch a synchronous call
+  to polling after a short wait. For external writes, define the application's
+  authorization policy, retry/idempotency rules and evidence of completion. Decide how to
+  reconcile an uncertain result without blindly repeating the action; these
+  application decisions are not guarantees supplied by prompts or skills.
+- [ ] **Plan startup and shutdown.** Identify who creates and closes each client
+  and backend. Declare metrics before telemetry starts; initialize telemetry before
+  AI clients. Give helpers the configured logger before they use it, including in
+  workers without a framework server. Keep startup diagnostics until they can be
+  logged. Check primary and fallback provider paths. Use `core.Runnable` for
+  background jobs. Test that cancellation reaches the operations doing the work.
+  Define the shutdown order: finish or record task outcomes, stop orchestration,
+  close backends, then flush telemetry. Allow enough HTTP, worker and pod shutdown
+  time. A shutdown timeout does not prove that active work stopped.
+- [ ] **Resolve configuration, identity and limits.** Use the documented
+  configuration resolver, precedence and validation mode; validate agent-owned
+  settings and reuse existing keys before adding new ones. Document tunable
+  provider/model, input/output, dependency-call and readiness budgets. Preserve
+  documented fixed limits and zero/disable semantics. Align framework logger,
+  pod `app` and telemetry service identity. Distinguish request, original request,
+  parent invocation/step, task, trace, session and conversation IDs across HTTP
+  and queues; keep these IDs out of metric labels.
+- [ ] **Decide which procedures belong in skills.** Skills are optional. Keep
+  stable identity and universal behavior in `PromptConfig`, and request/tool
+  data separate from instructions. For skill-owned procedures, specify identities,
+  explicit bindings, activation/required policy, registry ownership and setup
+  publication. `required` controls failure when a bound candidate cannot be
+  resolved, even before activation, and when required active content cannot be
+  loaded; it does not force activation. `always` controls activation. Account
+  for the deployment override of the
+  complete binding list. Verify loading and projection through the actual
+  orchestration runtime (fixtures can exercise it); publication alone does not
+  prove attachment or authority. Enable stored execution or LLM debug evidence
+  deliberately, with the corresponding backends and retention policy.
+- [ ] **Plan a portable deployment.** Use the example's `setup.sh` and shared
+  helpers; confirm its supported verbs with `help`. Keep the example independent
+  of sibling examples. For browser clients, include the CORS and SSE delivery
+  contracts. For owned skills, cover every supported deploy/rebuild/rollout path:
+  automatic preparation warns on failure, while explicit `skills-sync` and
+  `skills-check` remain strict. Match management and runtime datastore settings.
+- [ ] **Allocate the next example port.** Check the shared
+  [port allocation table](https://github.com/truvaagents/truva-g3/blob/main/examples/README.md#ports) and choose the highest
+  allocated example port plus one. Do not skip numbers or reuse an assigned
+  port. Add the new row in the same change, and align the code default,
+  `.env.example`, Dockerfiles, Kubernetes ports/probes, setup commands and README.
+- [ ] **Check reference freshness.** Check the current framework APIs used by
+  the chosen patterns. Record stale snippets, conflicting instructions and
+  runtime assumptions in `plan.md`, with the governing contract and resolution.
+  An example can demonstrate a valid domain feature while its lifecycle or
+  observability scaffolding needs correction; assess the specific code copied.
+  Test cancellation where the work runs, and check the actual exported metric types.
+- [ ] **Define the acceptance evidence.** Map each applicable contract to its
+  intended code owner/location and a focused check using the matrix below.
+  Plan success, failure and cancellation cases, with offline fixtures separated
+  from live provider calls and external writes. Reuse framework instrumentation
+  and existing checks; add application observations only at boundaries it owns.
+
+### Evidence to collect
+
+| Area | Acceptance evidence to plan before coding | Contract reference |
+| --- | --- | --- |
+| Lifecycle | Cancel active work. Check that handlers stop and task outcomes are recorded before backends close. Test shutdown timeouts and cancellation of underlying operations. | [Core resource management](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management); [backend ownership §11](../orchestration/ORCHESTRATION_BACKEND_PORTABILITY_GUIDE.md#11-handle-ownership-and-background-work) |
+| Metrics | Check exported metric types, counter changes and durations. Identify which function records each metric. Use a limited set of label values and explicit units. Custom domain metrics are optional. | [Metric type mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping); [this guide §12](#12-logging-and-observability) |
+| Tracing and delegation | Test configured primary/fallback providers and HTTP/queue paths. Verify caller and conversation IDs. A fresh root has no parent; each child's `parent_request_id` and `parent_step_id` match its immediate caller and invoking step. Keep replay keys in their documented field. Check links for workers that start a separate trace. | [Correlation taxonomy](../observability/DISTRIBUTED_TRACING_GUIDE.md#correlation-taxonomy) · [AI tracing](../observability/DISTRIBUTED_TRACING_GUIDE.md#17-ai-module-distributed-tracing) · [Async tracing](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#8-distributed-tracing-across-async-boundaries) |
+| Registry Viewer, when used | Confirm Root and L1 labels on parent/child executions. Enable execution and LLM debug storage on the agent being checked; set access and retention. In a fresh run, follow the first Planning node in Full Flow to its LLM Calls card. | [Delegated execution navigation](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#delegated-execution-navigation) · [LLM debug storage](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#llm-debug-storage) |
+| Logging and delivery | Check correlated completion logs for success and failure, with `operation`, `status` and `duration_ms`. Server failures need `ERROR` logs, safe error text and an `error_type` from a limited set of categories. Test write/flush failure separately from completed external actions. Keep credentials and full source/prompt bodies out of ordinary logs and spans. | [Logging checklist](../observability/LOGGING_IMPLEMENTATION_GUIDE.md#logging-checklist-for-new-code) · [SSE delivery](#8-step-5-add-sse-streaming-streaming-agents-only) |
+| Liveness and readiness | Prove `/health` avoids dependency I/O. Check only dependencies required by the process role in `/ready`. Stall a dependency and verify the response respects its deadline, including clients that ignore command-context cancellation. | [Handlers and probes](#7-step-4-implement-handlers); [Core shutdown limits](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management) |
+| Skills, when used | Verify Git package/publication agreement, effective binding, pinned version/hash and phase-appropriate projection. Exercise activation/resource selection modes in use, required-content failure and resume pinning if HITL is used; keep stored lifecycle evidence free of instruction bodies. | [Skills §§6–9, 11, 13–15](../orchestration/AGENT_SKILLS_GUIDE.md) |
+| Capability outcomes and external effects | Check schemas, self-call exclusions and the distinction between task acceptance and completion. Pass valid and unusable results through the caller's parser; verify the reported outcome against the capability contract. For writes, test retries and uncertain outcomes. Test approval and resume when enabled. | [Capabilities](#6-step-3-register-capabilities) · [Async responsibilities](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#48-framework-vs-developer-responsibilities) · [HITL](#15-adding-human-in-the-loop-hitl-approval) |
+| Configuration and deployment | Check effective precedence, invalid explicit values, selected backend roles, service identity and probe/drain budgets. Validate the setup paths being changed; use the documented skills-specific precedence and publication rules. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
+
+Use focused fixtures and existing framework/helper checks.
+Follow the repository's required gates for the code being changed. Before live
+deployment/testing, review the actual implementation against the mapped
+contracts and record code references, offline results and unresolved findings
+in `plan.md`. After any planned live validation, add the observed runtime
+evidence before claiming completion; mark checks that were not run explicitly.
+Compilation, configuration flags and a successful response do not establish
+these acceptance behaviors.
 
 ---
 
@@ -192,6 +328,7 @@ The agent struct embeds `*core.BaseAgent` and holds the orchestrator, HTTP clien
 package main
 
 import (
+    "context"
     "fmt"
     "net/http"
     "sync"
@@ -200,41 +337,22 @@ import (
     "github.com/truvaagents/truva-g3/ai"
     "github.com/truvaagents/truva-g3/core"
     "github.com/truvaagents/truva-g3/orchestration"
+    "github.com/truvaagents/truva-g3/orchestration/redisprovider"
     "github.com/truvaagents/truva-g3/telemetry"
 )
 
 type YourAgent struct {
     *core.BaseAgent
-    orchestrator *orchestration.AIOrchestrator
-    httpClient   *http.Client
-    mu           sync.RWMutex
+    orchestrator         *orchestration.AIOrchestrator
+    orchestratorStopped  bool
+    orchestratorBackends *redisprovider.OwnedBackends
+    httpClient           *http.Client
+    maxRequestBytes      int64
+    mu                   sync.RWMutex
 }
 
-func NewYourAgent() (*YourAgent, error) {
-    agent := core.NewBaseAgent("your-agent")
-
-    // Create AI client with provider chain for automatic failover
-    // Provider chain: OpenAI (primary) → Anthropic (backup)
-    chainClient, err := ai.NewChainClient(
-        ai.WithProviderChain("openai", "anthropic"),
-        ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
-        ai.WithChainLogger(agent.Logger),
-    )
-    if err != nil {
-        // Fallback to single provider
-        singleClient, err := ai.NewClient()
-        if err != nil {
-            agent.Logger.Warn("AI client creation failed", map[string]interface{}{
-                "error": err.Error(),
-            })
-        } else {
-            agent.AI = singleClient
-        }
-    } else {
-        agent.AI = chainClient
-    }
-
-    // Declare custom metrics for observability
+// Register metric instruments before main initializes telemetry.
+func init() {
     telemetry.DeclareMetrics("your-agent", telemetry.ModuleConfig{
         Metrics: []telemetry.MetricDefinition{
             {
@@ -246,13 +364,33 @@ func NewYourAgent() (*YourAgent, error) {
                 Buckets: []float64{100, 500, 1000, 5000, 10000, 30000},
             },
             {
-                Name:   "orchestration.requests",
+                Name:   "orchestration.requests.total",
                 Type:   "counter",
                 Help:   "Number of orchestration requests",
                 Labels: []string{"status"},
             },
         },
     })
+}
+
+func NewYourAgent() (*YourAgent, error) {
+    requestBytes, err := positiveIntEnv("TRUVAG3_YOUR_AGENT_REQUEST_BYTES", 64<<10)
+    if err != nil {
+        return nil, err
+    }
+    agent := core.NewBaseAgent("your-agent")
+
+    // Create AI client with provider chain for automatic failover
+    // Provider chain: OpenAI (primary) → Anthropic (backup)
+    chainClient, err := ai.NewChainClient(
+        ai.WithProviderChain("openai", "anthropic"),
+        ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
+        ai.WithChainLogger(agent.Logger),
+    )
+    if err != nil {
+        return nil, fmt.Errorf("configure AI provider chain: %w", err)
+    }
+    agent.AI = chainClient
 
     // Create traced HTTP client for distributed tracing propagation
     tracedClient := telemetry.NewTracedHTTPClientWithTransport(&http.Transport{
@@ -264,8 +402,9 @@ func NewYourAgent() (*YourAgent, error) {
     tracedClient.Timeout = 300 * time.Second
 
     yourAgent := &YourAgent{
-        BaseAgent:  agent,
-        httpClient: tracedClient,
+        BaseAgent:       agent,
+        httpClient:      tracedClient,
+        maxRequestBytes: int64(requestBytes),
     }
 
     yourAgent.registerCapabilities()
@@ -283,27 +422,55 @@ import (
     "context"
     "fmt"
     "net/http"
-    "os"
-    "strings"
     "sync"
     "time"
 
     "github.com/truvaagents/truva-g3/ai"
     "github.com/truvaagents/truva-g3/core"
     "github.com/truvaagents/truva-g3/orchestration"
+    "github.com/truvaagents/truva-g3/orchestration/redisprovider"
     "github.com/truvaagents/truva-g3/telemetry"
     "go.opentelemetry.io/otel/attribute"
 )
 
 type YourChatAgent struct {
     *core.BaseAgent
-    orchestrator *orchestration.AIOrchestrator
-    sessionStore *SessionStore
-    httpClient   *http.Client
-    mu           sync.RWMutex
+    orchestrator         *orchestration.AIOrchestrator
+    orchestratorStopped  bool
+    orchestratorBackends *redisprovider.OwnedBackends
+    sessionStore         *SessionStore
+    httpClient           *http.Client
+    maxRequestBytes      int64
+    mu                   sync.RWMutex
+}
+
+// Register metric instruments before main initializes telemetry.
+func init() {
+    telemetry.DeclareMetrics("your-chat-agent", telemetry.ModuleConfig{
+        Metrics: []telemetry.MetricDefinition{
+            {
+                Name:    "chat.request.duration_ms",
+                Type:    "histogram",
+                Help:    "Chat request duration in milliseconds",
+                Labels:  []string{"status"},
+                Unit:    "milliseconds",
+                Buckets: []float64{100, 500, 1000, 2000, 5000, 10000, 30000},
+            },
+            {
+                Name:   "chat.requests.total",
+                Type:   "counter",
+                Help:   "Number of chat requests",
+                Labels: []string{"status"},
+            },
+        },
+    })
 }
 
 func NewYourChatAgent() (*YourChatAgent, error) {
+    requestBytes, err := positiveIntEnv("TRUVAG3_YOUR_AGENT_REQUEST_BYTES", 64<<10)
+    if err != nil {
+        return nil, err
+    }
     agent := core.NewBaseAgent("your-chat-agent")
 
     // AI client with auto-detect chain (discovers providers from available API keys)
@@ -314,31 +481,9 @@ func NewYourChatAgent() (*YourChatAgent, error) {
         ai.WithChainTimeout(240*time.Second), // Extended for reasoning models
     )
     if err != nil {
-        singleClient, _ := ai.NewClient(ai.WithTimeout(240 * time.Second))
-        agent.AI = singleClient
-    } else {
-        agent.AI = chainClient
+        return nil, fmt.Errorf("configure AI provider chain: %w", err)
     }
-
-    // Declare metrics (same pattern)
-    telemetry.DeclareMetrics("your-chat-agent", telemetry.ModuleConfig{
-        Metrics: []telemetry.MetricDefinition{
-            {
-                Name:    "chat.request.duration_ms",
-                Type:    "histogram",
-                Help:    "Chat request duration in milliseconds",
-                Labels:  []string{"session_id", "status"},
-                Unit:    "milliseconds",
-                Buckets: []float64{100, 500, 1000, 2000, 5000, 10000, 30000},
-            },
-            {
-                Name:   "chat.requests",
-                Type:   "counter",
-                Help:   "Number of chat requests",
-                Labels: []string{"status"},
-            },
-        },
-    })
+    agent.AI = chainClient
 
     // Traced HTTP client (same pattern)
     tracedClient := telemetry.NewTracedHTTPClientWithTransport(&http.Transport{
@@ -349,24 +494,10 @@ func NewYourChatAgent() (*YourChatAgent, error) {
     })
     tracedClient.Timeout = 300 * time.Second
 
-    // Resolve one standalone, Sentinel, or cluster topology and DB-0 keyspace.
-    redisResolution, err := core.ResolveRedisConnectionConfig(nil, os.LookupEnv)
-    if err != nil {
-        return nil, fmt.Errorf("resolve Redis topology: %w", err)
-    }
-    redisKeyspace, err := core.NewRedisKeyspace(os.Getenv("TRUVAG3_REDIS_NAMESPACE"))
-    if err != nil {
-        return nil, fmt.Errorf("resolve Redis namespace: %w", err)
-    }
-    sessionStore, err := NewSessionStore(redisResolution, redisKeyspace, 48*time.Hour, 50, agent.Logger)
-    if err != nil {
-        return nil, fmt.Errorf("failed to create session store: %w", err)
-    }
-
     chatAgent := &YourChatAgent{
-        BaseAgent:    agent,
-        sessionStore: sessionStore,
-        httpClient:   tracedClient,
+        BaseAgent:       agent,
+        maxRequestBytes: int64(requestBytes),
+        httpClient:      tracedClient,
     }
 
     chatAgent.registerCapabilities()
@@ -399,11 +530,20 @@ In a real agent, include only the method for that agent's concrete type.
 ### Key Points
 
 1. **Embed `*core.BaseAgent`**: Provides `Logger`, `AI`, `Discovery`, `RegisterCapability()`, and `GetID()`
-2. **AI provider chain**: Use `ai.NewChainClient()` for automatic failover between providers. Falls back to `ai.NewClient()` for single provider
+2. **AI provider chain**: Use `ai.NewChainClient()` for ordered failover; the chain can contain a single configured provider
 3. **Traced HTTP client**: Always use `telemetry.NewTracedHTTPClientWithTransport()` for trace context propagation to downstream tools
 4. **Mutex protection**: The orchestrator is initialized asynchronously, so protect access with `sync.RWMutex`
-5. **Declare metrics**: Use `telemetry.DeclareMetrics()` to register custom metrics at startup
+5. **Declare metrics**: Call `telemetry.DeclareMetrics()` in package `init()` before telemetry initialization; verify exported instrument types and values
 6. **Optional memory fields**: `BaseAgent` has two optional fields — `ConversationMemory` (session-scoped history) and `SemanticMemory` (cross-session similarity search). Set them when your agent needs conversation context or long-term knowledge retrieval. See [Adding Context to Your Agent](ADDING_CONTEXT_TO_YOUR_AGENT_GUIDE.md) for implementation patterns
+
+`NewBaseAgent` starts with a `NoOpLogger`. `NewFramework` installs the configured
+logger and updates standard AI clients through `SetLogger`. The non-streaming
+constructor returns AI configuration errors instead of silently changing its
+provider policy. If you choose a fallback, retain its diagnostic and report it
+after logger injection, as `PRReviewAgent.reportAIInitialization` does in
+[review_agent.go](../../examples/github-pr-review-agent/review_agent.go).
+Construct other long-lived helpers after logger injection, or update their
+logger explicitly. Workers without a framework host need explicit logger setup.
 
 ### AI Client Configuration
 
@@ -420,23 +560,35 @@ The code above uses `ai.NewChainClient()` for multi-provider failover. Key conce
 
 ## 5. Step 2: Configure the Orchestrator
 
-The orchestrator is initialized **after** the framework starts (because it needs Discovery, which connects to Redis during `framework.Run()`). This is done in a background goroutine from `main.go`.
+The orchestrator is initialized **after** the framework starts (because it needs Discovery, which connects to Redis during `framework.Run()`). A registered `core.Runnable` waits cancellably for `GetDiscovery()` and starts it with the framework lifecycle context; see Step 7. Do not copy an unmanaged initializer goroutine from an older example.
 
 ### InitializeOrchestrator Method
 
 ```go
 // your_agent.go (continued)
 
-func (a *YourAgent) InitializeOrchestrator(discovery core.Discovery) error {
-    a.mu.Lock()
-    defer a.mu.Unlock()
-
+func (a *YourAgent) InitializeOrchestrator(ctx context.Context, discovery core.Discovery) error {
+    if err := ctx.Err(); err != nil {
+        return err
+    }
+    // Hold the state lock only for inspection/publication, never backend I/O.
+    // Health handlers use this same mutex through GetOrchestrator().
+    a.mu.RLock()
+    stopped, initialized := a.orchestratorStopped, a.orchestrator != nil
+    a.mu.RUnlock()
+    if stopped {
+        return fmt.Errorf("orchestrator is stopped")
+    }
+    if initialized {
+        return nil
+    }
     if discovery == nil {
         return fmt.Errorf("discovery service not available")
     }
 
-    // 1. Create orchestrator config
-    config := orchestration.DefaultConfig()
+    // 1. Build code defaults; resolve environment once below.
+    config := orchestration.NewDefaultOrchestratorConfig()
+    config.Name = "your-agent" // match BaseAgent, framework, pod and telemetry identity
     config.RoutingMode = orchestration.ModeAutonomous     // AI-driven, no workflow
     config.SynthesisStrategy = orchestration.StrategyLLM  // LLM synthesizes results
     config.MetricsEnabled = true
@@ -499,37 +651,127 @@ Provide clear, actionable information and warn about potentially destructive ope
         EnableErrorAnalyzer: true, // Enable LLM-based error analysis (Layer 3)
     }
 
-    // 6. Create and start orchestrator
-    orch, err := orchestration.CreateOrchestrator(config, deps)
+    // 6. Resolve configuration and explicitly compose enabled debug storage.
+    // Called after core.NewFramework has installed the configured logger.
+    resolved, err := orchestration.ResolveOrchestratorConfig(orchestration.ConfigResolution{
+        Base: config, Environment: orchestration.EnvironmentStrict,
+    })
     if err != nil {
+        return fmt.Errorf("resolve orchestrator configuration: %w", err)
+    }
+    backends, err := configureDebugBackends(resolved.Config, a.Logger)
+    if err != nil {
+        return fmt.Errorf("configure orchestration backends: %w", err)
+    }
+    orch, err := orchestration.CreateResolvedOrchestrator(resolved.Config, deps)
+    if err != nil {
+        _ = backends.Close()
         return fmt.Errorf("failed to create orchestrator: %w", err)
     }
-
-    ctx := context.Background()
     if err := orch.Start(ctx); err != nil {
+        orch.Stop()
+        _ = backends.Close()
         return fmt.Errorf("failed to start orchestrator: %w", err)
     }
-
-    a.orchestrator = orch
-
-    a.Logger.Info("Orchestrator initialized", map[string]interface{}{
-        "routing_mode":       config.RoutingMode,
-        "synthesis_strategy": config.SynthesisStrategy,
+    // Stop/cancellation or a competing initializer may have won during setup.
+    a.mu.Lock()
+    publishErr := ctx.Err()
+    if publishErr == nil && a.orchestratorStopped {
+        publishErr = fmt.Errorf("orchestrator is stopped")
+    }
+    publish := publishErr == nil && a.orchestrator == nil
+    if publish {
+        a.orchestrator, a.orchestratorBackends = orch, backends
+    }
+    a.mu.Unlock()
+    if !publish {
+        orch.Stop()
+        _ = backends.Close()
+        return publishErr // nil when another initializer already published
+    }
+    a.Logger.InfoWithContext(ctx, "Orchestrator initialized", map[string]interface{}{
+        "operation": "orchestrator_initialize",
+        "routing_mode": resolved.Config.RoutingMode,
     })
-
     return nil
+}
+
+// Compose only enabled debug stores that were not explicitly injected.
+// A nil owner means no Redis clients were needed; OwnedBackends.Close is nil-safe.
+func configureDebugBackends(
+    config *orchestration.OrchestratorConfig,
+    logger core.Logger,
+) (*redisprovider.OwnedBackends, error) {
+    var roles []redisprovider.ClientRole
+    if config.ExecutionStore.Enabled && config.ExecutionStoreBackend == nil {
+        roles = append(roles, redisprovider.ClientRoleExecution)
+    }
+    if config.LLMDebug.Enabled && config.LLMDebugStore == nil {
+        roles = append(roles, redisprovider.ClientRoleLLMDebug)
+    }
+    if len(roles) == 0 {
+        return nil, nil
+    }
+    backends, err := redisprovider.NewDefaultBackends(logger,
+        redisprovider.WithDefaultBackendRoles(roles...),
+    )
+    if err != nil {
+        return nil, err
+    }
+    if err := orchestration.WireOrchestratorBackends(config, backends.Backends()); err != nil {
+        _ = backends.Close()
+        return nil, err
+    }
+    return backends, nil
+}
+
+// Invoke after Framework.Run has drained HTTP and Runnables.
+func (a *YourAgent) stopOrchestrator() {
+    a.mu.Lock()
+    a.orchestratorStopped = true
+    orch, backends := a.orchestrator, a.orchestratorBackends
+    a.orchestrator, a.orchestratorBackends = nil, nil
+    a.mu.Unlock()
+    if orch != nil {
+        orch.Stop()
+    }
+    if backends != nil {
+        _ = backends.Close()
+    }
 }
 ```
 
-For JSON-shaped plans, an agent can set
-`config.PlanAIOptions.ResponseFormat = orchestration.StringPtr("json")`.
-Configure synthesis separately through `SynthesisAIOptions`. This is a
-provider-portable preference inherited by model requests, not a guarantee:
-an adapter omits it when the selected model is not declared to support JSON
-mode and records that adjustment. An explicitly required JSON format instead
-fails with an unsupported-feature error. Inspect effective provider requests
-before claiming JSON enforcement, especially on a fallback route. JSON mode
-does not replace the orchestrator's plan validation.
+Use the same initializer/stop pattern on the streaming agent's concrete type.
+The Runnable in Step 7 passes its `ctx` to this method. Backend construction
+and orchestrator startup run outside the state mutex, so probe handlers can
+inspect initialization state without waiting for that work. The final locked
+check prevents a late initializer from publishing after shutdown. The snippet
+composes the included Redis/Valkey execution and LLM-debug roles only when
+enabled and not already injected: a debug flag alone is not a backend.
+If skills are enabled, inject their registry as described
+below, or include the skills role in the application-owned backend composition.
+Keep writer/reader topology and namespace aligned. Custom providers can replace
+these primitives through the documented interfaces. Numeric values above are
+illustrative code defaults; strict environment resolution applies configured
+limits before construction.
+
+`AIOrchestrator.Stop()` currently cancels its internal context; it is not a join
+barrier for all background work or active requests. Settle application-tracked
+handlers/tasks before releasing their dependencies, and handle a framework
+drain timeout explicitly. The snippet shows ownership and cleanup order, not
+an application-specific active-work barrier.
+
+Request JSON mode for planning separately from synthesis:
+
+```go
+config.PlanAIOptions.ResponseFormat = orchestration.StringPtr("json")
+// Leave SynthesisAIOptions.ResponseFormat unset for a Markdown answer.
+```
+
+This is a preference: an adapter may omit it for models without declared JSON
+support. An explicitly required unsupported format fails instead. Inspect the
+effective request on primary and fallback routes; JSON mode does not replace
+plan validation. See [AI provider compatibility](../reference/API_REFERENCE.md#ai-module).
 
 ### PromptConfig Tips
 
@@ -569,11 +811,13 @@ configuration and fails startup.
 
 The following replaces the configuration-resolution and construction portions
 of the earlier example. For this path, initialize the earlier `config` value
-with `orchestration.NewDefaultOrchestratorConfig()` instead of
-`orchestration.DefaultConfig()`, apply the ordinary fields shown above, and let
+with `orchestration.NewDefaultOrchestratorConfig()`, apply the ordinary fields
+shown above, reuse `configureDebugBackends`, and let
 `ResolveOrchestratorConfig` perform the one selected environment-resolution
-pass. `EnvironmentStrict` validates all supported orchestration environment
-settings, not only the skill settings.
+pass. `EnvironmentStrict` rejects malformed orchestration environment settings
+that the resolver reads; it is not a blanket validation of every environment
+key. Skills have their own precedence and inactive-setting rules, described in
+[Skills §9.1](../orchestration/AGENT_SKILLS_GUIDE.md#91-configuration-precedence).
 
 The `skillRegistry` argument comes from the application startup code; it is not
 created by `WithSkills`. The included Redis/Valkey composition and a custom
@@ -587,7 +831,7 @@ func createSkillEnabledOrchestrator(
     config *orchestration.OrchestratorConfig,
     deps orchestration.OrchestratorDependencies,
     skillRegistry orchestration.SkillRegistry,
-) (*orchestration.AIOrchestrator, error) {
+) (*orchestration.AIOrchestrator, *redisprovider.OwnedBackends, error) {
     skillConfig := orchestration.SkillConfig{
         Enabled: true,
         Bindings: []orchestration.SkillBinding{
@@ -612,27 +856,42 @@ func createSkillEnabledOrchestrator(
         },
     )
     if err != nil {
-        return nil, fmt.Errorf("resolve orchestrator configuration: %w", err)
+        return nil, nil, fmt.Errorf("resolve orchestrator configuration: %w", err)
     }
 
+    backends, err := configureDebugBackends(resolved.Config, deps.Logger)
+    if err != nil {
+        return nil, nil, fmt.Errorf("configure orchestration backends: %w", err)
+    }
     orch, err := orchestration.CreateResolvedOrchestrator(resolved.Config, deps)
     if err != nil {
-        return nil, fmt.Errorf("create orchestrator: %w", err)
+        _ = backends.Close()
+        return nil, nil, fmt.Errorf("create orchestrator: %w", err)
     }
-    return orch, nil
+    return orch, backends, nil
 }
 ```
 
-This helper constructs the orchestrator but does not start it. The caller must
-still call `orch.Start(ctx)` and assign the started instance as shown in the
-earlier `InitializeOrchestrator` example.
+The helper creates the orchestrator but does not start it. Follow the earlier
+`InitializeOrchestrator` example:
 
-`always` activates on every request, `auto` lets the bounded activation policy
-choose, and `explicit` requires a trusted activation from application code.
-`Required: true` means that an unavailable bound package fails the applicable
-request boundary; it does not force an `auto` skill to activate. A `published`
-binding is resolved to one exact revision at request start and remains pinned
-for that execution.
+1. Call `orch.Start(ctx)` before making the instance available to handlers.
+2. Keep the returned backend owner alive while orchestration uses it.
+3. Stop the orchestrator before closing its backends. Clean up both if startup
+   fails or another initializer has already installed an instance.
+
+The supplied skill registry has a separate owner. Keep it alive until the
+orchestrator stops.
+
+| Skill setting | Meaning |
+| --- | --- |
+| `always` | Activate on requests that reach skill preparation. |
+| `auto` | Let the activation policy choose. A required skill may still remain inactive. |
+| `explicit` | Require activation by trusted application code. |
+| `Required: true` | Fail if the binding cannot be resolved, even before activation. Also fail if required active content cannot be loaded. |
+| `published` version | Resolve to one exact revision at request start and keep it for that execution. |
+
+`required` controls failure behavior; it does not mean `always`.
 
 Either environment-enabled resolution mode lets deployment configuration
 replace the code-owned binding list. Skill environment values are validated
@@ -660,7 +919,11 @@ TRUVAG3_SKILL_BINDINGS_JSON='[]'
 
 ## 6. Step 3: Register Capabilities
 
-Agent capabilities define the HTTP endpoints your agent exposes. **Critical rule:** All agent capabilities must be marked `Internal: true` to prevent the orchestrator's LLM from including the agent's own endpoints in execution plans (which would cause recursive self-calls).
+Agent capabilities define the HTTP endpoints your agent exposes. Mark generic
+orchestration, chat and utility endpoints `Internal: true` so they are excluded
+from LLM tool selection. Public domain capabilities intended for delegation
+are the explicit exception described below; exclude self-delegation for those
+capabilities as well.
 
 ### Non-Streaming Agent Capabilities
 
@@ -668,12 +931,12 @@ Agent capabilities define the HTTP endpoints your agent exposes. **Critical rule
 func (a *YourAgent) registerCapabilities() {
     // Primary endpoint: Natural language orchestration
     a.RegisterCapability(core.Capability{
-        Name:        "orchestrate_natural",
+        Name: "orchestrate_natural",
         Description: "Process natural language requests using AI-powered orchestration. " +
-                     "Required: request (natural language query). " +
-                     "Optional: ai_synthesis (boolean, default: true), metadata (object).",
+            "Required: request (natural language query). " +
+            "Optional: metadata (object).",
         Endpoint:    "/orchestrate/natural",
-        InputTypes:  []string{"json", "text"},
+        InputTypes:  []string{"json"},
         OutputTypes: []string{"json"},
         Handler:     a.handleNaturalOrchestration,
         Internal:    true, // CRITICAL: Prevents recursive self-calls
@@ -687,12 +950,6 @@ func (a *YourAgent) registerCapabilities() {
                 },
             },
             OptionalFields: []core.FieldHint{
-                {
-                    Name:        "ai_synthesis",
-                    Type:        "boolean",
-                    Example:     "true",
-                    Description: "Enable AI synthesis of results (default: true)",
-                },
                 {
                     Name:        "metadata",
                     Type:        "object",
@@ -714,16 +971,11 @@ func (a *YourAgent) registerCapabilities() {
         Internal:    true,
     })
 
-    // Utility: Discover available tools
     a.RegisterCapability(core.Capability{
-        Name:        "discover_tools",
-        Description: "Discovers available tools and their capabilities",
-        Endpoint:    "/discover",
-        InputTypes:  []string{},
-        OutputTypes: []string{"json"},
-        Handler:     a.handleDiscover,
-        Internal:    true,
+        Name: "ready", Description: "Initialized orchestration and dependency readiness",
+        Endpoint: "/ready", Handler: a.handleReady, Internal: true,
     })
+
 }
 ```
 
@@ -748,6 +1000,7 @@ func (a *YourChatAgent) registerCapabilities() {
     a.RegisterCapability(core.Capability{Name: "update_title", Endpoint: "/chat/session/{id}/title", Handler: a.handleUpdateTitle, Internal: true})
     a.RegisterCapability(core.Capability{Name: "delete_session", Endpoint: "/chat/session/delete", Handler: a.handleDeleteSession, Internal: true})
     a.RegisterCapability(core.Capability{Name: "health", Endpoint: "/health", Handler: a.handleHealth, Internal: true})
+    a.RegisterCapability(core.Capability{Name: "ready", Endpoint: "/ready", Handler: a.handleReady, Internal: true})
     a.RegisterCapability(core.Capability{Name: "discover", Endpoint: "/discover", Handler: a.handleDiscover, Internal: true})
 }
 ```
@@ -805,15 +1058,24 @@ when sizing a complete synchronous request.
 
 Capabilities with `Internal: false` enter the orchestrator's tiered tool selection, where only lightweight summaries (not full descriptions) are sent to the LLM. Front-load your `Description` or set an explicit `Summary` field — see [TOOL_DEVELOPMENT_GUIDE.md — Tiered Selection and the Summary Field](TOOL_DEVELOPMENT_GUIDE.md#tiered-selection-and-the-summary-field).
 
+Exclude the agent's own public capability names from its local orchestrator
+catalog using `config.ExcludedCapabilities` (for example, `"research_topic"`).
+This exclusion does not alter registration, so other agents can still discover
+the capability. It is a capability-name filter, not an authenticated caller or
+service-identity check.
+
 ### Writing Effective Capability Descriptions
 
 The LLM uses descriptions to select tools and generate JSON payloads. TruvaG3 uses 3-phase progressive enhancement:
 
-| Phase | Accuracy | What You Provide |
-|-------|----------|------------------|
-| Phase 1 | ~85-90% | `Description` field (always required) |
-| Phase 2 | ~95% | `InputSummary` with `FieldHint` structs (recommended for production) |
-| Phase 3 | ~99% | Schema endpoint (optional, auto-generated from Phase 2) |
+| Phase | Purpose | What You Provide |
+|-------|---------|------------------|
+| Phase 1 | Capability selection | Clear `Description`/`Summary` |
+| Phase 2 | Argument and result field guidance | `InputSummary` and `OutputSummary` |
+| Phase 3 | Configured structural validation | Resolvable schema, including automatic generation where supported |
+
+These layers improve guidance and validation; they do not promise a fixed model
+accuracy rate or prove semantic correctness.
 
 **Description formula:** `[Action] [what it does]. Required: [fields]. Optional: [fields with defaults].`
 
@@ -839,6 +1101,67 @@ for explicit in-process delegation, use `core.WithIncomingCall` with the
 invoking execution and optional local step, checking its validation error.
 Incoming facts provide correlation and do not authenticate the caller.
 
+If a handler hands work to a queue, the incoming request context does not travel
+with the task automatically. Retain the validated caller and conversation facts
+and supported trace linkage explicitly, restore them on the consumer before
+managed orchestration, and clear unrelated worker context. Where transport
+conversation headers are consumed outside managed ingress, use
+`core.ExtractRequestContext` and the documented validation/precedence contract;
+an invalid explicit header must not reveal a lower-priority identity. Preserve
+optional absence rather than guessing membership from the root ID or history.
+
+### Run orchestration more than once in a handler
+
+A caller can plan one capability step, and the receiving handler can run its
+own `AIOrchestrator` twice while serving that step. In this example, the
+handler starts an investigation, verifies its findings, then supplies the
+instruction and evidence for a summary. Self-delegation rules apply when a
+planner dispatches a registered capability.
+
+```go
+func investigateAndSummarize(
+    r *http.Request, orch *orchestration.AIOrchestrator, investigationRequest string,
+    verify func(*orchestration.OrchestratorResponse) ([]byte, error),
+) (*orchestration.OrchestratorResponse, error) {
+    ctx := r.Context()
+    investigation, _, err := orch.ProcessRequestWithExecution(ctx, investigationRequest, nil)
+    if err != nil {
+        return nil, err
+    }
+
+    // The application's verifier returns JSON with the verified findings and coverage gaps.
+    verifiedJSON, err := verify(investigation)
+    if err != nil {
+        return nil, err
+    }
+
+    instruction, metadata := buildVerifiedSummaryRequest(verifiedJSON)
+    summary, _, err := orch.ProcessRequestWithExecution(ctx, instruction, metadata)
+    return summary, err
+}
+
+func buildVerifiedSummaryRequest(verifiedJSON []byte) (string, map[string]any) {
+    const instruction = "Summarize the verified review. Plan a terminal run with no steps. " +
+        "Return a JSON object with one summary string."
+    return instruction, map[string]any{core.EnrichmentRAGContext: string(verifiedJSON)}
+}
+```
+
+`buildVerifiedSummaryRequest` is a helper for this example. In the runnable PR
+reviewer, the [review pipeline calls `summarizeReview`](../../examples/github-pr-review-agent/review_pipeline.go#L161)
+after verification. [`summarizeReview`](../../examples/github-pr-review-agent/analysis_summary.go#L20)
+builds the evidence and supplies the summary instruction. [`investigate`](../../examples/github-pr-review-agent/orchestration_runtime.go#L451)
+passes both to the orchestrator. The [review skill](../../examples/github-pr-review-agent/skills/packages/code-review/pr-review-investigation.json#L25)
+guides the model once that run starts.
+
+Reuse the HTTP request context so both runs respect the caller's deadline and
+cancellation. Each run gets its own `request_id`. When the context carries valid
+caller information, both runs record the same `parent_request_id` and, if
+provided, the same `parent_step_id`. With execution recording enabled and both
+parent IDs recorded, Registry Viewer can show both runs under one caller step.
+Use timestamps or spans to see the order in which the runs occurred.
+See [Correlation Taxonomy](../observability/DISTRIBUTED_TRACING_GUIDE.md#correlation-taxonomy).
+
 ### Non-Streaming Handler (ProcessRequest)
 
 ```go
@@ -846,10 +1169,13 @@ Incoming facts provide correlation and do not authenticate the caller.
 package main
 
 import (
+    "context"
     "encoding/json"
     "errors"
     "fmt"
+    "io"
     "net/http"
+    "strings"
     "time"
 
     "github.com/truvaagents/truva-g3/core"
@@ -860,132 +1186,120 @@ import (
 
 // OrchestrationResponse is the JSON response for non-streaming requests.
 type OrchestrationResponse struct {
-    RequestID     string                 `json:"request_id"`
-    Request       string                 `json:"request"`
-    Response      string                 `json:"response"`
-    ToolsUsed     []string               `json:"tools_used"`
-    ExecutionTime string                 `json:"execution_time"`
-    Confidence    float64                `json:"confidence"`
-    Metadata      map[string]interface{} `json:"metadata,omitempty"`
+    RequestID     string                              `json:"request_id"`
+    Request       string                              `json:"request"`
+    Response      string                              `json:"response"`
+    ToolsUsed     []string                            `json:"tools_used"`
+    ExecutionTime string                              `json:"execution_time"`
+    Confidence    float64                             `json:"confidence"`
+    Metadata      map[string]interface{}              `json:"metadata,omitempty"`
     Clarification *orchestration.ClarificationRequest `json:"clarification,omitempty"`
 }
 
 func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Request) {
-    startTime := time.Now()
-    ctx := r.Context()
+    started, ctx := time.Now(), r.Context()
+    outcome, errorType := "failure", ""
+    requestID := core.GetRequestID(ctx)
+    defer func() {
+        if outcome == "failure" && ctx.Err() != nil {
+            outcome, errorType = "cancelled", "cancelled"
+        }
+        duration := time.Since(started).Milliseconds()
+        telemetry.Counter("orchestration.requests.total", "status", outcome)
+        telemetry.Histogram("orchestration.request.duration_ms", float64(duration), "status", outcome)
+        fields := map[string]interface{}{
+            "operation": "natural_orchestration", "request_id": requestID,
+            "status": outcome, "duration_ms": duration,
+        }
+        if errorType != "" {
+            fields["error_type"], fields["error"] = errorType, errorType
+            telemetry.RecordSpanError(ctx, fmt.Errorf("%s", errorType))
+            if errorType == "invalid_request" || errorType == "cancelled" {
+                a.Logger.WarnWithContext(ctx, "Orchestration request ended", fields)
+            } else {
+                a.Logger.ErrorWithContext(ctx, "Orchestration request failed", fields)
+            }
+        } else {
+            a.Logger.InfoWithContext(ctx, "Orchestration request completed", fields)
+        }
+    }()
+    fail := func(code int, kind, message string) {
+        errorType = kind
+        if err := writeError(w, code, message); err != nil {
+            errorType = "response_write"
+        }
+    }
 
-    // 1. Add span event for Jaeger visibility
+    if r.Method != http.MethodPost {
+        w.Header().Set("Allow", http.MethodPost)
+        fail(http.StatusMethodNotAllowed, "invalid_request", "Only POST supported")
+        return
+    }
     telemetry.AddSpanEvent(ctx, "request_received",
         attribute.String("operation", "natural_orchestration"),
-    )
-
-    // 2. Log with trace context for correlation
-    a.Logger.InfoWithContext(ctx, "Processing orchestration request", map[string]interface{}{
-        "operation": "natural_orchestration",
-        "method":    r.Method,
-    })
-
-    // 3. Parse and validate request
+        attribute.String("request_id", requestID))
+    r.Body = http.MaxBytesReader(w, r.Body, a.maxRequestBytes)
+    body, err := io.ReadAll(r.Body)
+    if err != nil {
+        var tooLarge *http.MaxBytesError
+        if errors.As(err, &tooLarge) {
+            fail(http.StatusRequestEntityTooLarge, "invalid_request", "Request exceeds byte limit")
+        } else {
+            fail(http.StatusBadRequest, "invalid_request", "Cannot read request")
+        }
+        return
+    }
     var req struct {
         Request  string                 `json:"request"`
         Metadata map[string]interface{} `json:"metadata,omitempty"`
     }
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        telemetry.RecordSpanError(ctx, err)
-        a.Logger.ErrorWithContext(ctx, "Failed to decode request", map[string]interface{}{
-            "operation": "natural_orchestration",
-            "error":     err.Error(),
-        })
-        writeError(w, http.StatusBadRequest, "Invalid request format", err)
+    if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.Request) == "" {
+        fail(http.StatusBadRequest, "invalid_request", "A JSON request with a non-empty request field is required")
         return
     }
-
-    if req.Request == "" {
-        writeError(w, http.StatusBadRequest, "Request field is required", nil)
-        return
-    }
-
-    // 4. Check orchestrator availability
-    a.mu.RLock()
-    orch := a.orchestrator
-    a.mu.RUnlock()
-
+    orch := a.GetOrchestrator()
     if orch == nil {
-        writeError(w, http.StatusServiceUnavailable, "Orchestrator initializing", nil)
+        fail(http.StatusServiceUnavailable, "initializing", "Orchestrator initializing")
         return
     }
-
-    // 5. Process through AI orchestrator
     telemetry.AddSpanEvent(ctx, "orchestration_started",
-        attribute.String("request", req.Request),
-    )
-
+        attribute.String("request_id", requestID),
+        attribute.Int("request_bytes", len(req.Request)))
     result, err := orch.ProcessRequest(ctx, req.Request, req.Metadata)
     if err != nil {
-        // Check if the error originated from an AI provider (e.g., 400 Bad Request, 429 Rate Limit).
-        // core.ProviderError carries the original HTTP status, provider name, and model —
-        // surface the real status instead of masking everything as 500.
         var pe core.ProviderError
         if errors.As(err, &pe) && pe.StatusCode() >= 400 && pe.StatusCode() < 500 {
-            a.Logger.WarnWithContext(ctx, "LLM provider returned client error", map[string]interface{}{
-                "operation":   "natural_orchestration",
-                "error":       pe.Error(),
-                "status_code": pe.StatusCode(),
-                "provider":    pe.Provider(),
-                "model":       pe.Model(),
-                "is_transient": pe.IsTransient(),
-                "duration_ms": time.Since(startTime).Milliseconds(),
-            })
-            telemetry.RecordSpanError(ctx, err)
-            writeError(w, pe.StatusCode(), pe.Error(), err)
-            return
+            // Preserve the provider status, but never echo its raw body.
+            fail(pe.StatusCode(), "provider_error", "AI provider rejected the request")
+        } else {
+            fail(http.StatusInternalServerError, "orchestration_error", "Orchestration failed")
         }
-
-        a.Logger.ErrorWithContext(ctx, "Orchestration failed", map[string]interface{}{
-            "operation":   "natural_orchestration",
-            "error":       err.Error(),
-            "duration_ms": time.Since(startTime).Milliseconds(),
-        })
-        telemetry.RecordSpanError(ctx, err)
-        writeError(w, http.StatusInternalServerError, "Orchestration failed", err)
         return
     }
-
-    // 6. Build and send response
+    requestID = result.RequestID
     response := &OrchestrationResponse{
-        RequestID:     result.RequestID,
-        Request:       req.Request,
-        Response:      result.Response,
-        ToolsUsed:     result.AgentsInvolved,
-        ExecutionTime: time.Since(startTime).String(),
-        Confidence:    result.Confidence,
-        Metadata:      result.Metadata,
-        Clarification: result.Clarification,
+        RequestID: result.RequestID, Request: req.Request, Response: result.Response,
+        ToolsUsed: result.AgentsInvolved, ExecutionTime: time.Since(started).String(),
+        Confidence: result.Confidence, Metadata: result.Metadata, Clarification: result.Clarification,
     }
-
-    // 7. Record metrics
-    durationMs := float64(time.Since(startTime).Milliseconds())
-    telemetry.RecordRequest(telemetry.ModuleOrchestration, "natural_request", durationMs, "success")
-
-    // 8. Add completion span event
+    if err := writeJSON(w, http.StatusOK, response); err != nil {
+        errorType = "response_write"
+        return // A response may be partially written; do not send another.
+    }
+    outcome = "success"
+    if result.Clarification != nil {
+        outcome = "clarification"
+    }
     telemetry.AddSpanEvent(ctx, "orchestration_completed",
-        attribute.String("request_id", result.RequestID),
-        attribute.Int("tools_used", len(result.AgentsInvolved)),
-        attribute.Float64("confidence", result.Confidence),
-    )
-
-    // 9. Log completion
-    a.Logger.InfoWithContext(ctx, "Orchestration completed", map[string]interface{}{
-        "operation":   "natural_orchestration",
-        "request_id":  result.RequestID,
-        "tools_used":  len(result.AgentsInvolved),
-        "duration_ms": time.Since(startTime).Milliseconds(),
-        "status":      "success",
-    })
-
-    writeJSON(w, http.StatusOK, response)
+        attribute.String("request_id", requestID), attribute.String("status", outcome))
 }
 ```
+
+This handler's metrics describe the adapter outcome. A successful local write
+does not prove that the client consumed the response or that every business
+operation succeeded. Preserve the framework's terminal/partial/approval facts
+in the application result contract. The deferred completion block owns metrics
+and logs for validation, orchestration and local delivery failures.
 
 ### Error Propagation: Why This Pattern Matters
 
@@ -1099,12 +1413,10 @@ func (a *YourChatAgent) ProcessWithStreaming(
     )
 
     // 5. Attach per-step callback for real-time tool progress
-    globalStepCounter := 0
     ctx = orchestration.WithStepCallback(ctx,
         func(stepIndex, totalSteps int, step orchestration.RoutingStep, stepResult orchestration.StepResult) {
-            globalStepCounter++
             callback.SendStep(
-                fmt.Sprintf("step_%d", globalStepCounter),
+                step.StepID,
                 step.AgentName,
                 stepResult.Success,
                 stepResult.Duration.Milliseconds(),
@@ -1120,22 +1432,23 @@ func (a *YourChatAgent) ProcessWithStreaming(
                 phaseNum, _ := chunk.Metadata["phase"].(int)
                 callback.SendStatus("phase_complete",
                     fmt.Sprintf("Phase %d complete. Planning next phase...", phaseNum))
-                return nil
+                return callback.Err()
             }
             // Forward content chunks to SSE
             if chunk.Content != "" {
                 callback.SendChunk(chunk.Content)
             }
-            return nil
+            return callback.Err()
         },
     )
     if err != nil {
         a.Logger.ErrorWithContext(ctx, "Streaming orchestration failed", map[string]interface{}{
             "operation":   "process_chat",
-            "error":       err.Error(),
+            "error":       "streaming orchestration failed",
+            "error_type":  "orchestration_error",
             "duration_ms": time.Since(startTime).Milliseconds(),
         })
-        telemetry.RecordSpanError(ctx, err)
+        telemetry.RecordSpanError(ctx, fmt.Errorf("streaming orchestration failed"))
         return fmt.Errorf("streaming orchestration failed: %w", err)
     }
 
@@ -1187,8 +1500,9 @@ func (a *YourChatAgent) ProcessWithStreaming(
 
     // 11. Store assistant response in session history
     assistantMetadata := map[string]interface{}{
-        "request_id": result.RequestID,
-        "tools_used": result.AgentsInvolved,
+        "request_id":      result.RequestID,
+        "tools_used":      result.AgentsInvolved,
+        "delivery_failed": callback.Err() != nil,
     }
     if result.Clarification != nil {
         assistantMetadata["clarification"] = result.Clarification
@@ -1199,6 +1513,10 @@ func (a *YourChatAgent) ProcessWithStreaming(
         Timestamp: time.Now(),
         Metadata:  assistantMetadata,
     })
+
+    if err := callback.Err(); err != nil {
+        return fmt.Errorf("stream response delivery failed: %w", err)
+    }
 
     // 12. Log completion
     a.Logger.InfoWithContext(ctx, "Chat request completed", map[string]interface{}{
@@ -1214,10 +1532,10 @@ func (a *YourChatAgent) ProcessWithStreaming(
 }
 ```
 
-Tier 1 conversation-history protection is automatic once your agent passes raw turns in metadata and creates the orchestrator through `CreateOrchestrator(...)`. If you want Tier 2 recursive compaction, use the Layer 2 helper and inject the resulting preparer:
+Tier 1 conversation-history protection is automatic once your agent passes raw turns in metadata and constructs the managed orchestrator with its resolved configuration. If you want Tier 2 recursive compaction, use the Layer 2 helper and inject the resulting preparer:
 
 ```go
-config := orchestration.DefaultConfig()
+config := resolved.Config // the same effective configuration used for construction
 preparer, err := orchestration.BuildCompactionEnabledConversationHistoryPreparer(
     config,
     a.AI,
@@ -1241,91 +1559,78 @@ That helper creates the default cache and LLM compactor for you, then applies an
 
 For a dedicated walkthrough of Tier 1 defaults, Tier 2 recursive compaction, and full Layer 3 construction, see [CONVERSATION_HISTORY_GUIDE.md](../memory-and-chat/CONVERSATION_HISTORY_GUIDE.md).
 
-### Health Handler (Common to Both Types)
+### Health and Readiness Handlers (Both Agent Types)
+
+Keep process liveness independent of Redis/model availability. Readiness checks
+initialized orchestration and the dependencies needed to accept work. Adapt the
+receiver to the concrete streaming/non-streaming type. Register both endpoints
+as internal. Framework CORS middleware owns the response policy; helpers must not
+replace it with unconditional wildcard headers.
 
 ```go
 func (a *YourAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
+    a.writeProbeResponse(w, r, http.StatusOK, map[string]interface{}{
+        "status":                   "healthy",
+        "timestamp":                time.Now().Unix(),
+        "orchestrator_initialized": a.GetOrchestrator() != nil,
+        "ai_configured":            a.AI != nil,
+    })
+}
 
-    health := map[string]interface{}{
-        "status":    "healthy",
-        "timestamp": time.Now().Unix(),
+func (a *YourAgent) handleReady(w http.ResponseWriter, r *http.Request) {
+    discovery := a.GetDiscovery()
+    if a.GetOrchestrator() == nil || discovery == nil {
+        a.writeProbeResponse(w, r, http.StatusServiceUnavailable, map[string]string{"status": "initializing"})
+        return
     }
-
-    // Check Redis/Discovery
-    if discovery := a.GetDiscovery(); discovery != nil {
-        if _, err := discovery.Discover(ctx, core.DiscoveryFilter{}); err != nil {
-            health["status"] = "degraded"
-            health["redis"] = "unavailable"
-            a.Logger.WarnWithContext(ctx, "Health check: Redis unavailable", map[string]interface{}{
-                "error": err.Error(),
-            })
-        } else {
-            health["redis"] = "healthy"
-        }
+    // An illustrative bounded probe; use the application's documented budget.
+    ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+    defer cancel()
+    if _, err := discovery.Discover(ctx, core.DiscoveryFilter{}); err != nil {
+        a.writeProbeResponse(w, r, http.StatusServiceUnavailable, map[string]string{"status": "dependency_unavailable"})
+        return
     }
+    a.writeProbeResponse(w, r, http.StatusOK, map[string]string{"status": "ready"})
+}
 
-    // Check orchestrator
-    a.mu.RLock()
-    orch := a.orchestrator
-    a.mu.RUnlock()
-
-    if orch != nil {
-        metrics := orch.GetMetrics()
-        health["orchestrator"] = map[string]interface{}{
-            "status":              "active",
-            "total_requests":      metrics.TotalRequests,
-            "successful_requests": metrics.SuccessfulRequests,
-        }
-    } else {
-        health["orchestrator"] = "initializing"
+// Probe success stays quiet; failed local delivery is still observable.
+func (a *YourAgent) writeProbeResponse(w http.ResponseWriter, r *http.Request, code int, body interface{}) {
+    started := time.Now()
+    if err := writeJSON(w, code, body); err != nil {
+        telemetry.RecordSpanError(r.Context(), fmt.Errorf("probe response write failed"))
+        a.Logger.ErrorWithContext(r.Context(), "Probe response write failed", map[string]interface{}{
+            "operation": "probe_response", "status": "failure",
+            "error_type": "response_write", "error": "probe response write failed",
+            "duration_ms": time.Since(started).Milliseconds(),
+        })
     }
-
-    // Check AI
-    if a.AI != nil {
-        health["ai_provider"] = "connected"
-    } else {
-        health["ai_provider"] = "not configured"
-    }
-
-    statusCode := http.StatusOK
-    if health["status"] == "degraded" || health["status"] == "unhealthy" {
-        statusCode = http.StatusServiceUnavailable
-    }
-
-    setCORSHeaders(w)
-    w.Header().Set("Content-Type", "application/json")
-    w.WriteHeader(statusCode)
-    json.NewEncoder(w).Encode(health)
 }
 
 // Helper functions
 
-func setCORSHeaders(w http.ResponseWriter) {
-    w.Header().Set("Access-Control-Allow-Origin", "*")
-    w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-User-ID")
-    w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-}
-
-func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
-    setCORSHeaders(w)
+func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) error {
     w.Header().Set("Content-Type", "application/json")
     w.WriteHeader(statusCode)
-    json.NewEncoder(w).Encode(data)
+    return json.NewEncoder(w).Encode(data)
 }
 
-func writeError(w http.ResponseWriter, statusCode int, message string, err error) {
-    response := map[string]interface{}{
-        "error":   message,
-        "status":  statusCode,
-        "success": false,
-    }
-    if err != nil {
-        response["details"] = err.Error()
-    }
-    writeJSON(w, statusCode, response)
+func writeError(w http.ResponseWriter, statusCode int, message string) error {
+    // The caller supplies safe text; raw upstream errors are not public details.
+    return writeJSON(w, statusCode, map[string]interface{}{
+        "error": message, "status": statusCode, "success": false,
+    })
 }
 ```
+
+The readiness example passes a deadline to discovery; it only meets that deadline
+if the discovery client honors cancellation. Verify the actual client behavior.
+For a Redis connectivity probe, use the existing bounded
+`core.CheckRedisStartup` helper with the application's client and probe budget,
+as [the PR review agent](../../examples/github-pr-review-agent/handlers.go) does.
+Keep the response budget below the Kubernetes probe timeout and account for
+any underlying call that outlives the response. Probe delivery failures are
+observed separately from application request metrics; routine successful probes
+remain quiet.
 
 ---
 
@@ -1377,8 +1682,8 @@ frame; automatic reruns can repeat completed effects. Framework completion and
 transport delivery are distinct evidence. See the DevOps chat example for this
 pass-through and final-frame error pattern. The response-aware interface below
 is application-owned, not a change to `core.StreamCallback` or universal field
-coverage for all examples. Its minimal sender omits delivery-error storage;
-use the DevOps implementation when adopting the complete error/history pattern.
+coverage for all examples. The sender below retains write/flush failures; use
+the DevOps implementation for its complete error/history and HITL adapters.
 
 For HITL resume, a callback may buffer terminal frames until durable coordinator
 finalization. Observe their actual write/flush outcome after that boundary.
@@ -1395,13 +1700,14 @@ import (
     "encoding/json"
     "errors"
     "fmt"
+    "io"
     "net/http"
+    "sync"
     "time"
 
     "github.com/truvaagents/truva-g3/core"
     "github.com/truvaagents/truva-g3/orchestration"
     "github.com/truvaagents/truva-g3/telemetry"
-    "go.opentelemetry.io/otel/attribute"
 )
 
 // StreamCallback defines the interface for SSE event delivery.
@@ -1413,6 +1719,7 @@ type StreamCallback interface {
     SendError(code, message string, retryable bool)
     SendUsage(promptTokens, completionTokens, totalTokens int)
     SendFinish(reason string)
+    Err() error // First local encoding, write or flush failure.
 }
 ```
 
@@ -1421,12 +1728,19 @@ type StreamCallback interface {
 ```go
 // SSECallback implements StreamCallback for HTTP SSE responses.
 type SSECallback struct {
-    w       http.ResponseWriter
-    flusher http.Flusher
+    w   http.ResponseWriter
+    mu  sync.Mutex
+    err error
 }
 
-func NewSSECallback(w http.ResponseWriter, flusher http.Flusher) *SSECallback {
-    return &SSECallback{w: w, flusher: flusher}
+func NewSSECallback(w http.ResponseWriter) *SSECallback {
+    return &SSECallback{w: w}
+}
+
+func (c *SSECallback) Err() error {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    return c.err
 }
 
 func (c *SSECallback) SendStatus(step, message string) {
@@ -1470,12 +1784,19 @@ func (c *SSECallback) SendFinish(reason string) {
 }
 
 func (c *SSECallback) sendEvent(eventType string, data interface{}) {
-    jsonData, err := json.Marshal(data)
-    if err != nil {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    if c.err != nil {
         return
     }
-    fmt.Fprintf(c.w, "event: %s\ndata: %s\n\n", eventType, jsonData)
-    c.flusher.Flush()
+    jsonData, err := json.Marshal(data)
+    if err == nil {
+        _, err = fmt.Fprintf(c.w, "event: %s\ndata: %s\n\n", eventType, jsonData)
+    }
+    if err == nil {
+        err = http.NewResponseController(c.w).Flush()
+    }
+    c.err = err
 }
 ```
 
@@ -1497,48 +1818,53 @@ type ChatRequest struct {
 }
 
 func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    // 1. CORS headers
-    w.Header().Set("Access-Control-Allow-Origin", "*")
-    w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-Requested-With, X-User-ID")
-    w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-    w.Header().Set("Access-Control-Max-Age", "86400")
-    if r.Method == http.MethodOptions {
-        w.WriteHeader(http.StatusOK)
+    ctx, started := r.Context(), time.Now()
+    callback := NewSSECallback(w)
+    outcome, errorType := "failure", "invalid_request"
+    defer func() {
+        if callback.Err() != nil {
+            outcome, errorType = "failure", "response_write"
+        }
+        if ctx.Err() != nil && outcome == "failure" {
+            outcome, errorType = "cancelled", "cancelled"
+        }
+        recordChatOutcome(started, outcome) // §12: one owner for this metric pair.
+        fields := map[string]interface{}{
+            "operation": "chat_stream", "status": outcome,
+            "request_id": core.GetRequestID(ctx), "duration_ms": time.Since(started).Milliseconds(),
+        }
+        if outcome == "failure" || outcome == "cancelled" {
+            fields["error_type"], fields["error"] = errorType, errorType
+            telemetry.RecordSpanError(ctx, fmt.Errorf("%s", errorType))
+            h.agent.Logger.ErrorWithContext(ctx, "Chat request failed", fields)
+        } else {
+            h.agent.Logger.InfoWithContext(ctx, "Chat request completed", fields)
+        }
+    }()
+    // Framework CORS middleware owns preflights and origin policy.
+    if r.Method != http.MethodPost {
+        w.Header().Set("Allow", http.MethodPost)
+        if err := writeError(w, http.StatusMethodNotAllowed, "Only POST supported"); err != nil {
+            errorType = "response_write"
+        }
         return
     }
-
-    // 2. Verify SSE support
-    flusher, ok := w.(http.Flusher)
-    if !ok {
-        http.Error(w, "SSE not supported", http.StatusInternalServerError)
-        return
-    }
-
     // 3. Set SSE headers
     w.Header().Set("Content-Type", "text/event-stream")
     w.Header().Set("Cache-Control", "no-cache")
     w.Header().Set("Connection", "keep-alive")
     w.Header().Set("X-Accel-Buffering", "no") // Disable Nginx buffering
 
-    // 4. Only accept POST
-    if r.Method != http.MethodPost {
-        callback := NewSSECallback(w, flusher)
-        callback.SendError("method_not_allowed", "Only POST supported", false)
-        return
-    }
-
-    // 5. Parse request
+    // 4. Bound and decode exactly one JSON value.
+    r.Body = http.MaxBytesReader(w, r.Body, h.agent.maxRequestBytes)
+    body, err := io.ReadAll(r.Body)
     var req ChatRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        callback := NewSSECallback(w, flusher)
-        callback.SendError("invalid_request", "Invalid JSON", false)
+    if err != nil || json.Unmarshal(body, &req) != nil {
+        callback.SendError("invalid_request", "Invalid or oversized JSON request", false)
         return
     }
 
     if req.Message == "" {
-        callback := NewSSECallback(w, flusher)
         callback.SendError("validation_error", "Message is required", false)
         return
     }
@@ -1550,7 +1876,6 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         session := h.agent.sessionStore.Create(userID, nil)
         sessionID = session.ID
 
-        callback := NewSSECallback(w, flusher)
         callback.sendEvent("session", map[string]interface{}{"id": sessionID})
     }
 
@@ -1559,7 +1884,6 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         session := h.agent.sessionStore.Create(userID, nil)
         sessionID = session.ID
 
-        callback := NewSSECallback(w, flusher)
         callback.sendEvent("session", map[string]interface{}{"id": sessionID})
     }
 
@@ -1572,44 +1896,26 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
     // 8. Check orchestrator
     if h.agent.GetOrchestrator() == nil {
-        callback := NewSSECallback(w, flusher)
+        errorType = "initializing"
         callback.SendError("service_unavailable", "Orchestrator initializing", true)
         return
     }
 
-    // 9. Process with streaming
-    callback := NewSSECallback(w, flusher)
+    // 9. Process with streaming; never offer automatic replay after effects.
+    errorType = "processing_failed"
     if err := h.agent.ProcessWithStreaming(ctx, sessionID, req.Message, callback); err != nil {
+        if callback.Err() != nil {
+            return
+        } // Broken transport: no second error frame.
         if errors.Is(err, core.ErrStreamPartiallyCompleted) {
-            // Partial history/execution evidence is retained. Replay could repeat effects.
-            callback.SendError("stream_incomplete", err.Error(), false)
-            return
+            callback.SendError("stream_incomplete", "Stream ended with partial results", false)
+        } else {
+            callback.SendError("processing_failed", "Chat processing failed", false)
         }
-        // Extract core.ProviderError to surface the real error code and retryability.
-        // Provider 4xx errors (bad request, rate limit) are NOT retryable by the client.
-        // Server errors and transient proxy errors ARE retryable.
-        var pe core.ProviderError
-        if errors.As(err, &pe) {
-            retryable := pe.StatusCode() >= 500 || pe.IsTransient()
-            h.agent.Logger.WarnWithContext(ctx, "Stream processing: provider error", map[string]interface{}{
-                "operation":   "chat_stream",
-                "session_id":  sessionID,
-                "error":       pe.Error(),
-                "status_code": pe.StatusCode(),
-                "provider":    pe.Provider(),
-                "retryable":   retryable,
-            })
-            callback.SendError(fmt.Sprintf("provider_%d", pe.StatusCode()), pe.Error(), retryable)
-            return
-        }
-
-        h.agent.Logger.ErrorWithContext(ctx, "Stream processing failed", map[string]interface{}{
-            "operation":  "chat_stream",
-            "session_id": sessionID,
-            "error":      err.Error(),
-        })
-        callback.SendError("processing_failed", err.Error(), true)
+        return
     }
+    // ProcessWithStreaming sent its final frame; the defer checks its delivery.
+    outcome = "success"
 }
 ```
 
@@ -1706,7 +2012,7 @@ The `main.go` follows a precise initialization order that's critical for telemet
 
 ### Complete main.go
 
-The numbered comments below show the **critical initialization order** — telemetry must come before agent creation (for AI spans), and the orchestrator must init in background (after `framework.Run()` enables Discovery).
+The numbered comments below show the **critical initialization order** — telemetry must come before agent creation (for AI spans), and discovery-dependent initialization belongs to a registered Runnable (after `framework.Run()` enables Discovery).
 
 ```go
 package main
@@ -1738,16 +2044,20 @@ func main() {
 }
 
 func run() error {
-    // 1. Validate configuration (fail fast)
-    if err := validateConfig(); err != nil {
-        return fmt.Errorf("configuration: %w", err)
+    // 1. Validate the application port. Agent-owned request limits are loaded
+    // in NewYourAgent; provider construction validates provider configuration.
+    port, err := positiveIntEnv("PORT", 8080)
+    if err != nil || port > 65535 {
+        return fmt.Errorf("PORT must be an integer from 1 to 65535")
     }
 
     // 2. Set component type for telemetry service_type labels
     core.SetCurrentComponentType(core.ComponentTypeAgent)
 
     // 3. Initialize telemetry BEFORE creating agent (critical for AI spans)
-    initTelemetry("your-agent")
+    if err := initTelemetry("your-agent"); err != nil {
+        return fmt.Errorf("initialize telemetry: %w", err)
+    }
     defer func() {
         ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
         defer cancel()
@@ -1760,18 +2070,26 @@ func run() error {
         return fmt.Errorf("create agent: %w", err)
     }
 
-    // 5. Create framework
+    defer agent.httpClient.CloseIdleConnections()
+
+    redisResolution, err := core.ResolveRedisConnectionConfig(nil, os.LookupEnv)
+    if err != nil {
+        return fmt.Errorf("resolve Redis topology: %w", err)
+    }
+
+    // 5. Create framework and install the configured component logger.
     middlewareConfig := &telemetry.TracingMiddlewareConfig{
-        ExcludedPaths: []string{"/health", "/metrics", "/ready", "/live"},
+        ExcludedPaths: []string{"/health", "/metrics", "/ready", "/live", "/api/capabilities"},
     }
 
     framework, err := core.NewFramework(agent,
         core.WithName("your-agent"),
-        core.WithPort(getPort()),
+        core.WithPort(port),
         core.WithNamespace(os.Getenv("NAMESPACE")),
-        core.WithRedisURL(os.Getenv("REDIS_URL")),
+        core.WithRedisConnection(redisResolution),
         core.WithDiscovery(true, "redis"),
         core.WithCORSDefaults(),
+        core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
         core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("your-agent", middlewareConfig)),
     )
     if err != nil {
@@ -1779,7 +2097,6 @@ func run() error {
     }
 
     // 6. Register the application's discovery-dependent initializer.
-    // See agent-with-orchestration for the runnable and synchronized accessors.
     framework.RegisterRunnable(&orchestratorInitializer{agent: agent})
     defer agent.stopOrchestrator() // after HTTP and runnable draining
 
@@ -1788,7 +2105,9 @@ func run() error {
     defer cancel()
 
     // 8. Run framework (blocking)
-    log.Printf("Starting agent on port %d", getPort())
+    agent.Logger.Info("Starting agent", map[string]interface{}{
+        "operation": "agent_start", "port": port,
+    })
     if err := framework.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
         return fmt.Errorf("run framework: %w", err)
     }
@@ -1797,19 +2116,98 @@ func run() error {
     return nil
 }
 
-// validateConfig(), initTelemetry(), getPort() — standard helpers.
+func positiveIntEnv(key string, fallback int) (int, error) {
+    value, set := os.LookupEnv(key)
+    if !set {
+        return fallback, nil
+    }
+    n, err := strconv.Atoi(value)
+    if err != nil || n <= 0 {
+        return 0, fmt.Errorf("%s must be a positive integer", key)
+    }
+    return n, nil
+}
+
+func initTelemetry(serviceName string) error {
+    profile := telemetry.ProfileDevelopment
+    switch os.Getenv("APP_ENV") {
+    case "production", "prod":
+        profile = telemetry.ProfileProduction
+    case "staging":
+        profile = telemetry.ProfileStaging
+    }
+    config := telemetry.UseProfile(profile)
+    config.ServiceName = serviceName // match pod app and framework logger name
+    if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); endpoint != "" {
+        config.Endpoint = endpoint
+    }
+    if err := telemetry.Initialize(config); err != nil {
+        return err
+    }
+    telemetry.EnableFrameworkIntegration(nil)
+    return nil
+}
+
 // See examples/travel-chat-agent/main.go for configuration helpers, and
 // examples/agent-with-orchestration for the managed initializer and lifecycle.
 ```
 
+For the streaming variant, use `NewYourChatAgent`, the `your-chat-agent` service
+identity and the same initializer on that concrete type. Create its session store
+**after** `core.NewFramework` installs the logger and **before** `Run` serves requests:
+
+```go
+// Inside the streaming run(), with agent and redisResolution already created.
+keyspace, err := core.NewRedisKeyspace(os.Getenv("TRUVAG3_REDIS_NAMESPACE"))
+if err != nil {
+    return err
+}
+agent.sessionStore, err = NewSessionStore(redisResolution, keyspace, 48*time.Hour, 50, agent.Logger)
+if err != nil {
+    return err
+}
+defer agent.sessionStore.client.Close() // after Run drains request handlers
+```
+
+The retention/window above are example defaults. Expose your selected budgets
+in application configuration; the session-store implementation remains owned by
+the example (see Step 6).
+
 When discovery retry is enabled, `BaseAgent.Initialize` can return before Redis
-becomes available. A one-shot `InitializeOrchestrator(agent.Discovery)` therefore
-cannot provide recovery. The application initializer implements `core.Runnable`:
-it checks `ctx.Err()`, reads `agent.GetDiscovery()`, and waits cancellably using
-`Config.Discovery.RetryInterval` until discovery is available. It initializes the
-orchestrator with that context and publishes the successfully started instance
-through a synchronized accessor used by handlers. While waiting, orchestration
-execution endpoints return unavailable and health checks remain accessible.
+becomes available. This initializer waits without blocking health endpoints;
+request handlers return 503 until the orchestrator is published.
+
+```go
+// Add to main.go; InitializeOrchestrator and stopOrchestrator are in Step 2.
+type orchestratorInitializer struct{ agent *YourAgent }
+
+func (r *orchestratorInitializer) Start(ctx context.Context) error {
+    interval := r.agent.Config.Discovery.RetryInterval
+    if interval <= 0 {
+        interval = core.DefaultConfig().Discovery.RetryInterval
+    }
+    ticker := time.NewTicker(interval)
+    defer ticker.Stop()
+    for {
+        if err := ctx.Err(); err != nil {
+            return err
+        }
+        if discovery := r.agent.GetDiscovery(); discovery != nil {
+            return r.agent.InitializeOrchestrator(ctx, discovery)
+        }
+        select {
+        case <-ctx.Done():
+            return ctx.Err()
+        case <-ticker.C:
+        }
+    }
+}
+```
+
+`PORT` and `TRUVAG3_YOUR_AGENT_REQUEST_BYTES` are application settings in this
+tutorial (defaults: 8080 and 65,536 bytes). Document them in your `.env.example`;
+they are not additional framework settings. Choose request limits for your
+capability's payload and keep streamed endpoints bounded as well.
 
 Use `GetDiscovery()` for runtime reads; direct `Discovery` assignment is for
 configuration before initialization. Stop the application-owned orchestrator
@@ -1879,7 +2277,7 @@ framework.RegisterRunnable(job)
 // framework.Run now starts the HTTP server AND the runnable in parallel,
 // and drains the runnable on ctx cancel.
 if err := framework.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-    log.Fatalf("Framework error: %v", err)
+    return fmt.Errorf("run framework: %w", err)
 }
 ```
 
@@ -1893,7 +2291,7 @@ That's the entire wiring. **Three lines instead of the goroutine + waitgroup + d
 
 **The contract you must honour:**
 
-1. **`Start(ctx)` blocks until ctx is cancelled.** This is the entire interface — no `Stop()`, no `Cancel()`, no companion methods. ctx cancellation drives shutdown.
+1. **Long-running `Start(ctx)` methods block until cancellation.** A one-shot initializer may return after setup. The interface has no `Stop()` method; cancellation drives shutdown of ongoing work.
 2. **You must respond to `ctx.Done()` within `TRUVAG3_FRAMEWORK_RUNNABLE_DRAIN_TIMEOUT`** (default `10s`, raise via env var if your job needs a longer grace period). Buggy runnables that ignore ctx will leak goroutines until process exit — Go provides no mechanism for forcibly terminating them.
 3. **Return `nil` on graceful shutdown, return an error on startup or runtime failure.** `context.Canceled` is treated as clean exit.
 4. **Don't call `Start` yourself.** The framework calls it exactly once per registered runnable when `Run(ctx)` is invoked.
@@ -1913,8 +2311,8 @@ That's the entire wiring. **Three lines instead of the goroutine + waitgroup + d
 **Use cases that should NOT be a Runnable:**
 
 - Per-request work — use a handler
-- Async work spawned by a request — use a goroutine inside the handler with `context.Background()` if it must outlive the request
-- One-shot startup tasks — call them synchronously before `framework.Run`
+- Short request-local concurrency — join it before returning. Work that must outlive a request needs an application-owned, bounded lifecycle (for example, the async task queue with a registered consumer); do not detach untracked work with `context.Background()`
+- One-shot startup tasks that do not depend on framework discovery — call them synchronously before `framework.Run`. Discovery-dependent orchestrator startup uses the registered initializer
 - One-shot shutdown tasks — defer them in `main.go`
 
 ### Receiving Scheduled Tasks
@@ -1929,7 +2327,7 @@ if err := orchestration.RegisterScheduledEndpoint(agent.BaseAgent, func() orches
     }
     return nil
 }); err != nil {
-    agent.Logger.Warn("Failed to register scheduled endpoint", map[string]interface{}{"error": err.Error()})
+    agent.Logger.Warn("Failed to register scheduled endpoint", map[string]interface{}{"operation": "scheduled_endpoint_register", "error": err.Error()})
 }
 ```
 
@@ -1948,39 +2346,36 @@ For the full story on scheduling -- architecture, delivery semantics, observabil
 The basic orchestration agent in this guide directly depends on four framework
 modules: `ai`, `core`, `orchestration`, and `telemetry`.
 
-```go
+```gomod
 module github.com/truvaagents/truva-g3/examples/your-agent
 
 go 1.27.3
 
 require (
     github.com/google/uuid v1.6.0
-    github.com/truvaagents/truva-g3/ai v0.6.0
-    github.com/truvaagents/truva-g3/core v0.6.0
-    github.com/truvaagents/truva-g3/orchestration v0.6.0
-    github.com/truvaagents/truva-g3/telemetry v0.6.0
+    github.com/truvaagents/truva-g3/ai v0.6.2
+    github.com/truvaagents/truva-g3/core v0.6.2
+    github.com/truvaagents/truva-g3/orchestration v0.6.2
+    github.com/truvaagents/truva-g3/telemetry v0.6.2
     go.opentelemetry.io/otel v1.47.0
 )
 
-// Use local workspace modules for development
-replace (
-    github.com/truvaagents/truva-g3/ai => ../../ai
-    github.com/truvaagents/truva-g3/core => ../../core
-    github.com/truvaagents/truva-g3/orchestration => ../../orchestration
-    github.com/truvaagents/truva-g3/resilience => ../../resilience
-    github.com/truvaagents/truva-g3/telemetry => ../../telemetry
-)
+// Use an explicit local workspace for source builds; keep release modules portable.
 ```
 
 Those are the minimum framework modules for this orchestration example.
 `memory` is optional, but an agent that directly uses memory APIs or registers
-`memory.ReflectionJob` must add the matching module and local replacement:
+`memory.ReflectionJob` must add the matching module:
 
-```go
-require github.com/truvaagents/truva-g3/memory v0.5.0
-
-replace github.com/truvaagents/truva-g3/memory => ../../memory
+```gomod
+require github.com/truvaagents/truva-g3/memory v0.6.2
 ```
+
+These are example release pins, not a promise that an older framework version
+contains every API described here. Verify the selected matching release against
+the actual generated code. Use an explicit temporary workspace or the setup
+workspace Dockerfile to select local modules; do not commit local `replace`
+paths that break a copied standalone example.
 
 ### .env
 
@@ -1990,6 +2385,9 @@ REDIS_URL=redis://localhost:6379
 
 # Required: HTTP server port (see examples/README.md for port allocation)
 PORT=8357
+
+# Application-owned HTTP JSON body limit (bytes)
+TRUVAG3_YOUR_AGENT_REQUEST_BYTES=65536
 
 # AI Provider (auto-detected — set at least one)
 OPENAI_API_KEY=sk-...
@@ -2018,10 +2416,10 @@ Streaming chat agents that serve a frontend (e.g., `chat-ui`) require additional
 
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
-| `REDIS_URL` | Yes | — | Service discovery and session storage |
+| `REDIS_URL` or structured `TRUVAG3_REDIS_*` | One topology | — | Resolve discovery/session/backend topology consistently; do not combine URL shorthand with structured cluster/Sentinel settings |
 | `PORT` | Yes | — | HTTP server port ([port allocation](https://github.com/truvaagents/truva-g3/blob/main/examples/README.md)) |
 | AI provider key(s) | Yes (at least one) | — | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, etc. |
-| `TRUVAG3_CORS_HEADERS` | **Yes** (chat agents) | `Content-Type,Authorization` | Must include `X-User-ID` for chat-ui: `Content-Type,Authorization,X-User-ID,X-Requested-With` |
+| `TRUVAG3_CORS_HEADERS` | Only for a custom header policy | `WithCORSDefaults()` allows all headers | Used only when an explicit option does not overwrite it; preserve the headers actually used by the UI, including `Accept` and `X-User-ID` |
 | `TRUVAG3_SYNTHESIS_MAX_TOKENS` | Recommended | `30000` | Max output tokens for LLM synthesis. Reasoning and visible text share this cap |
 | `TRUVAG3_EXECUTION_DEBUG_STORE_ENABLED` | Recommended | `false` | Stores orchestration DAGs in the versioned DB 0 execution-debug subspace for [Registry Viewer](https://github.com/truvaagents/truva-g3/tree/main/examples/registry-viewer-app) inspection |
 | `TRUVAG3_LLM_DEBUG_ENABLED` | Recommended | `false` | Stores LLM request/response payloads for debugging |
@@ -2033,9 +2431,18 @@ Streaming chat agents that serve a frontend (e.g., `chat-ui`) require additional
 | `TRUVAG3_{PROVIDER}_MODEL_{ALIAS}` | No | Provider default | Model alias overrides (e.g., `TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-5.6-terra`) |
 
 **Common mistakes:**
-- Missing `TRUVAG3_CORS_HEADERS` — the chat-ui frontend sends `X-User-ID` via a custom header; without this setting, CORS blocks the request silently
+- Restrictive custom CORS headers — `WithCORSDefaults()` already allows the local UI headers. An explicit override must still allow `Content-Type`, `Accept`, `X-User-ID` and any other headers the UI sends
 - Low `TRUVAG3_SYNTHESIS_MAX_TOKENS` — the default is 30000 shared output tokens; explicit smaller budgets can truncate complex responses
 - Missing `TRUVAG3_EXECUTION_DEBUG_STORE_ENABLED` — without this, the Registry Viewer's "Execution DAG" tab shows no data, making orchestration debugging harder
+
+Core applies environment settings before functional options. Consequently,
+`TRUVAG3_CORS_HEADERS` does **not** override `WithCORSDefaults()` in the entry
+point above. For a restricted policy, deliberately replace those permissive
+defaults with the intended origin, header and method settings (or apply an
+explicit option afterward). `WithCORS(...)` alone sets origins and credentials;
+it does not supply the browser header/method policy. Validate the actual UI
+preflight against the effective configuration. See
+[Core configuration precedence](../reference/ENVIRONMENT_VARIABLES_GUIDE.md#configuration-priority).
 
 ### Dockerfile.workspace, k8-deployment.yaml, setup.sh
 
@@ -2133,7 +2540,7 @@ a.Logger.Info("message", fields)                   // Startup/shutdown only (no 
 
 | Level | When | Example |
 |-------|------|---------|
-| `Debug` | Detailed internal state, request payloads | `"Request payload"`, `"Streaming stats"` |
+| `Debug` | Bounded internal state and classifications | `"Streaming stats"`, `"Capability selection"` |
 | `Info` | Normal operations, request lifecycle | `"Processing request"`, `"Request completed"` |
 | `Warn` | Recoverable issues, degraded operation | `"Discovery not available"`, `"AI fallback activated"` |
 | `Error` | Failures requiring attention | `"Orchestration failed"`, `"Redis unavailable"` |
@@ -2172,6 +2579,58 @@ a.Logger.Info("Processing request", map[string]interface{}{
 
 When logs include trace context, you can search in your log aggregator (Loki, CloudWatch) by `trace_id` and jump directly to the corresponding Jaeger trace.
 
+### Metrics and debug evidence
+
+Custom domain metrics are optional; reuse framework instrumentation for the
+boundaries it owns. When adding metrics, declare them in package `init()` before
+`telemetry.Initialize`, then create AI clients after initialization. The current emission API routes instrument types by
+metric-name prefix/suffix; `Type` declaration metadata alone does not control
+emission. For counters, use an application prefix that does not match a timing
+pattern and end the name in `.total` or `_total`. Timing matches take precedence:
+`duration.total` still emits a histogram. Retain explicit duration units in names
+(for example `_ms`) and verify the exported types and deltas. See the exact
+[metric type mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping).
+Use counters for request outcomes and
+histograms for duration with explicit units in their names and bounded labels such as `status`,
+`operation` or a configured capability name. Do not label metrics with request,
+session, conversation, trace, user or checkpoint IDs, raw errors or arbitrary
+input. Put correlation IDs in logs/spans and preserve the framework's
+metric-ineligible conversation baggage. Explicit metric labels remain the
+application's responsibility, even when a framework enrichment boundary filters
+reserved names.
+
+For the declared chat counter/histogram, an adapter can use:
+
+```go
+func recordChatOutcome(start time.Time, outcome string) {
+    switch outcome {
+    case "success", "failure", "cancelled", "clarification", "awaiting_approval":
+    default:
+        outcome = "failure"
+    }
+    telemetry.Counter("chat.requests.total", "status", outcome)
+    telemetry.Histogram("chat.request.duration_ms", float64(time.Since(start).Milliseconds()), "status", outcome)
+}
+```
+
+At the owning handler initialize `outcome := "failure"` and defer a closure that
+calls `recordChatOutcome(start, outcome)`. Set the final outcome from actual
+execution **and** delivery; set success only after the terminal write/flush
+succeeds. Put this accounting at one layer, not in both the agent and adapter.
+
+Record application success/failure at its actual boundary, including SSE
+write/flush failure; framework execution success does not prove successful client
+delivery. Keep application metrics distinct from automatic framework measurements.
+The example manifests export via OTLP to the collector, which forwards metrics
+to Prometheus; do not assume a pod `/metrics` endpoint exists. Verify actual
+metric deltas and collector routing during live checks.
+
+Execution DAG storage and body-bearing LLM debug storage are separate opt-ins.
+Canonical resolved construction needs injected enabled backends, as shown in
+Step 2. Enablement without persistence is not verification. Keep ordinary
+logs/spans free of full prompts, conversation/source bodies and credentials;
+LLM debug capture, access control and retention are deliberate operator choices.
+
 ### Environment Configuration
 
 | Variable | Default | Description |
@@ -2186,8 +2645,8 @@ When logs include trace context, you can search in your log aggregator (Loki, Cl
 2. **Always include `operation` field** — your primary filter key
 3. **Never log API keys** — use `"has_key": apiKey != ""` instead
 4. **Log both success and failure** with `duration_ms`
-5. **Init telemetry before agent** — otherwise AI calls produce silent logs
-6. **`log.Fatalf` only before framework** — use `agent.Logger` after `core.NewFramework()`
+5. **Init telemetry before AI clients** — clients capture the telemetry provider at construction; initializing it later does not instrument an already-created client
+6. **Keep `log.Fatalf` in the outer `main` after `run` returns** so deferred cleanup executes. Use the configured `agent.Logger` after framework construction; handlers/jobs return or record errors instead of terminating the process
 
 Logs auto-include a `component` field (`agent/<name>`, `framework/orchestration`, `framework/ai`) for filtering. With telemetry enabled, logs auto-emit Prometheus metrics using `operation`, `status`, `error_type` as labels.
 
@@ -2224,46 +2683,43 @@ telemetry.RecordRequest(telemetry.ModuleOrchestration, "natural_request", durati
 
 ## 14. Testing Your Agent
 
-### Prerequisites
+Execute the applicable checks recorded in the
+[before implementation checklist](#before-implementation-checklist) and retain
+their results in `plan.md`. The request examples below supplement those checks.
+
+### Prerequisites and deployment
+
+Prepare the example's `.env` from `.env.example` when needed and configure a
+supported AI provider. Follow [Getting Started](https://github.com/truvaagents/truva-g3/blob/main/GETTING_STARTED.md) for
+container-runtime and cluster prerequisites. Deploy examples through their
+`setup.sh`; do not assume a generic `run` command exists.
 
 ```bash
-# 1. Start Redis
-docker run -d -p 6379:6379 redis:alpine
-
-# 2. Start Jaeger (optional, for tracing)
-docker run -d --name jaeger \
-  -p 16686:16686 -p 4318:4318 \
-  -e COLLECTOR_OTLP_ENABLED=true \
-  jaegertracing/all-in-one:latest
-
-# 3. Deploy tools your agent will orchestrate
-# (e.g., weather-tool, currency-tool, devops-tool)
-```
-
-### Build and Run
-
-```bash
-# Using setup.sh (recommended)
-./setup.sh run
-
-# Or manually
 cd examples/your-agent
-set -a && source .env && set +a
-GOWORK=off go build -o your-agent .
-./your-agent
+./setup.sh help
 ```
+
+Use `./setup.sh full-deploy` for a cold start, or `./setup.sh deploy` when the
+cluster and shared infrastructure already exist. Deploy required tools through
+their own setup scripts. After code/assets change, use `./setup.sh rebuild`;
+for configuration-only changes use `./setup.sh rollout`, where those verbs are
+supported. The setup scripts own image loading, manifests and rollout waits.
+
+The requests below use the illustrative ingress `your-agent.localhost`;
+substitute the chosen example's actual ingress and registered routes. Offline
+builds and fixture checks do not require deployment or a provider call.
 
 ### Test Non-Streaming Agent
 
 ```bash
 # Health check
-curl http://localhost:8357/health | jq .
+curl http://your-agent.localhost/health | jq .
 
 # Discover tools
-curl http://localhost:8357/discover | jq .
+curl http://your-agent.localhost/discover | jq .
 
 # Natural language orchestration
-curl -X POST http://localhost:8357/orchestrate/natural \
+curl -X POST http://your-agent.localhost/orchestrate/natural \
   -H "Content-Type: application/json" \
   -d '{"request": "What is the cluster status?"}'
 ```
@@ -2272,18 +2728,18 @@ curl -X POST http://localhost:8357/orchestrate/natural \
 
 ```bash
 # Create session
-curl -X POST http://localhost:8357/chat/session \
+curl -X POST http://your-agent.localhost/chat/session \
   -H "Content-Type: application/json" \
   -H "X-User-ID: test-user" | jq .
 
 # SSE streaming chat
-curl -N -X POST http://localhost:8357/chat/stream \
+curl -N -X POST http://your-agent.localhost/chat/stream \
   -H "Content-Type: application/json" \
   -H "X-User-ID: test-user" \
   -d '{"message": "What pods are running in the default namespace?"}'
 
 # Get conversation history
-curl http://localhost:8357/chat/session/{session_id}/history | jq .
+curl http://your-agent.localhost/chat/session/{session_id}/history | jq .
 ```
 
 ### Test Agent Skills
@@ -2314,7 +2770,9 @@ trace. The full evidence setup and expected fields are documented in
 
 ### Viewing Traces
 
-Open Jaeger at `http://localhost:16686`, select your agent's service name, and search by operation (e.g., `POST /chat/stream`) or `request_id` from the API response.
+In the local example cluster, open Jaeger at `http://jaeger.localhost`, select
+your agent's service name, and search by operation (e.g., `POST /chat/stream`)
+or `request_id` from the API response.
 
 ---
 
@@ -2462,7 +2920,7 @@ This is a **context drift** problem: as the framework grows the resume contract 
 | Problem | Symptoms | Check |
 |---------|----------|-------|
 | **Orchestrator not initializing** | Health shows `"orchestrator": "initializing"` | Redis connectivity (`redis-cli ping`), `REDIS_URL` format, AI provider key |
-| **Recursive self-calls** | Agent calling its own endpoints | All orchestration capabilities must be `Internal: true` |
+| **Recursive self-calls** | Agent calling its own endpoints | Keep generic orchestration/chat endpoints internal and exclude self-delegation; public domain capabilities remain the explicit agent-as-tool exception |
 | **AI 4xx errors returned as 500** | Client sees 500 for provider bad-request/rate-limit | Add `core.ProviderError` check with `errors.As()` before generic 500 — see [Step 4](#7-step-4-implement-handlers) |
 | **No AI providers** | `"no providers detected"` on startup | API key env vars set, blank import present (`_ ".../ai/providers/openai"`) |
 | **Wrong model** | Logs show unexpected model name | Check `env \| grep TRUVAG3_` for alias overrides |
@@ -2513,7 +2971,7 @@ and shutdown consistent with the lifecycle described in Step 7.
 | `PORT` | Yes | HTTP server port |
 | `OPENAI_API_KEY` | One AI key required | OpenAI API key |
 | `ANTHROPIC_API_KEY` | One AI key required | Anthropic API key |
-| `TRUVAG3_CORS_HEADERS` | Streaming agents | Allowed CORS headers (include `X-User-ID` for chat-ui) |
+| `TRUVAG3_CORS_HEADERS` | Custom CORS policy only | Applied before functional options; `WithCORSDefaults()` overwrites it with `*`. Preserve the UI headers when configuring a restricted policy |
 | `TRUVAG3_SYNTHESIS_MAX_TOKENS` | No | Max tokens for synthesis (default: 30000; reasoning and final output share the cap) |
 | `TRUVAG3_EXECUTION_DEBUG_STORE_ENABLED` | No | Store orchestration DAGs in the versioned DB 0 execution-debug subspace for Registry Viewer |
 | `TRUVAG3_LLM_DEBUG_ENABLED` | No | Store LLM request/response payloads for debugging |
@@ -2554,6 +3012,21 @@ For additional AI provider keys (`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API
 - [telemetry/README.md](https://github.com/truvaagents/truva-g3/blob/main/telemetry/README.md) - Telemetry module API reference
 
 ### Reference Implementations
+
+Reference code can lag the contracts above. In particular, travel-chat-agent's
+current startup still contains an unmanaged discovery initializer and its chat
+metric declaration includes a session-ID label. Use its SSE/session protocol
+patterns, but use Step 7's managed Runnable lifecycle and Step 12's bounded
+metric-label rules when generating a new agent. Report such drift in the new
+agent's conformance ledger; it does not override this guide.
+
+The DevOps chat example now uses managed initialization in
+[lifecycle.go](../../examples/devops-chat-agent/lifecycle.go), bounded probes and
+package-initialized metric declarations with matching adapter emitters. Its
+[main.go](../../examples/devops-chat-agent/main.go) installs configured logging
+before the debug and memory helpers capture it. Its fixtures exercise startup
+cancellation and actual metric exports. Assess the specific copied path; these
+checks do not certify every legacy adapter in the example.
 
 | Agent | Type | Key Features |
 |-------|------|--------------|

@@ -72,7 +72,7 @@ That's exactly what this k8-deployment setup provides for your TruvaG3 applicati
 | **OTEL Collector** | `otel/opentelemetry-collector-contrib:latest` | Telemetry routing (traces, metrics, logs) | `otel-collector:4318` | None |
 | **OTEL Collector Logs** | `otel/opentelemetry-collector-contrib:latest` | Pod log collection (DaemonSet) | N/A (node-level) | None |
 | **Prometheus** | `prom/prometheus:latest` | Metrics storage and querying | `prometheus:9090` | 5Gi PVC |
-| **Jaeger** | `jaegertracing/jaeger:2.15.1` | Distributed tracing (v2, OTLP-native) | `jaeger-query:16686` | In-memory (50k traces) |
+| **Jaeger** | `jaegertracing/jaeger:2.15.1` | Distributed tracing (v2, OTLP-native) | `jaeger-query:16686` | In-memory (30,000 traces) |
 | **Grafana** | `grafana/grafana:latest` | Visualization (Prometheus + Jaeger + Loki) | `grafana:80` | 2Gi PVC |
 
 ### Pod Label Requirement for Observability
@@ -724,7 +724,7 @@ Jaeger v2 collects and visualizes distributed traces. Unlike Jaeger v1 (which re
 
 **Key Features:**
 - Built on OpenTelemetry Collector — accepts OTLP natively (gRPC + HTTP)
-- In-memory storage (50,000 traces max — suitable for local dev/Kind)
+- In-memory storage for up to 30,000 traces in local Kind clusters
 - YAML-based configuration via ConfigMap
 - Prometheus metrics endpoint for self-monitoring
 - Health check v2 endpoint
@@ -741,7 +741,7 @@ extensions:
     backends:
       mem_store:
         memory:
-          max_traces: 50000       # Adjust for your needs
+          max_traces: 30000
   healthcheckv2:
     use_v2: true
     http:
@@ -1253,7 +1253,7 @@ This infrastructure provides the foundation for running TruvaG3 applications at 
 ### What's Next?
 
 1. Deploy TruvaG3 applications using this infrastructure
-2. Explore the [Monitoring Guide](../monitoring/README.md) for advanced observability
+2. Explore the [Observability Stack](OBSERVABILITY.md) for monitoring and tracing setup
 3. Check out example applications in other folders
 4. Set up custom dashboards and alerts
 

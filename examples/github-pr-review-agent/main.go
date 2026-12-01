@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	_ "github.com/truvaagents/truva-g3/ai/providers/anthropic"
+	_ "github.com/truvaagents/truva-g3/ai/providers/gemini"
+	_ "github.com/truvaagents/truva-g3/ai/providers/openai"
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/memory"
 	"github.com/truvaagents/truva-g3/orchestration"
@@ -20,11 +23,17 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("PR review agent failed: %v", err)
+	}
+}
+
+func run() error {
 	startupStart := time.Now()
 
 	cfg, err := LoadReviewConfig()
 	if err != nil {
-		log.Fatalf("configuration error: %v", err)
+		return fmt.Errorf("configuration: %w", err)
 	}
 
 	// Set component type BEFORE telemetry init so service_type labels are correct.
@@ -34,7 +43,9 @@ func main() {
 	if cfg.Mode != "" {
 		serviceName = fmt.Sprintf("github-pr-review-agent-%s", cfg.Mode)
 	}
-	initTelemetry(serviceName)
+	if err := initTelemetry(serviceName); err != nil {
+		return fmt.Errorf("initialize telemetry: %w", err)
+	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -43,175 +54,172 @@ func main() {
 
 	redisClient, err := connectRedis(cfg.Redis)
 	if err != nil {
-		log.Fatalf("connect redis: %v", err)
+		return fmt.Errorf("connect redis: %w", err)
 	}
 	defer func() { _ = redisClient.Close() }()
 
 	taskQueueConfig := orchestration.DefaultRedisTaskQueueConfig()
 	taskQueueConfig.QueueKey = cfg.RedisKeyspace.Plain("tasks", "queue", "github-pr-review-agent")
 	taskQueueConfig.ProcessingKey = cfg.RedisKeyspace.Plain("tasks", "processing", "github-pr-review-agent")
-	taskQueue := orchestration.NewRedisTaskQueue(redisClient, &taskQueueConfig)
+	webhooks := &webhookTasks{client: redisClient, keys: cfg.RedisKeyspace, maxAttempts: cfg.WebhookMaxAttempts}
+	taskQueue := webhookTaskQueue{TaskQueue: orchestration.NewRedisTaskQueue(redisClient, &taskQueueConfig), webhooks: webhooks}
 	taskStoreConfig := orchestration.DefaultRedisTaskStoreConfig()
 	taskStoreConfig.KeyPrefix = cfg.RedisKeyspace.Plain("tasks")
-	taskStore := orchestration.NewRedisTaskStore(redisClient, &taskStoreConfig)
+	taskStore := webhookTaskStore{TaskStore: orchestration.NewRedisTaskStore(redisClient, &taskStoreConfig), webhooks: webhooks}
 
-	// Enable shared episodic memory but leave knowledge extraction disabled:
-	// this agent produces events, while devops-chat-agent's reflection job
-	// promotes them into shared knowledge on its own cadence.
-	//
-	// NoOpLogger here because agent.Logger isn't constructed yet at this
-	// point — memory setup failures surface via the returned error which we
-	// log explicitly; success path doesn't need verbose internal logging.
-	memBackends, memErr := memory.NewSharedBackends(redisClient, &core.NoOpLogger{},
-		memory.WithAgentName("github-pr-review-agent"),
-		memory.WithDomain("infrastructure"),
-		memory.WithRedisDeployment(cfg.RedisKeyspace.Deployment()),
-		memory.WithKnowledgeDisabled(),
-	)
-	if memErr != nil {
-		log.Printf("Warning: shared memory unavailable: %v", memErr)
-		// Continue anyway — review still works, just without cross-agent visibility.
-	}
-	if memBackends != nil {
-		defer memBackends.Close()
-	}
-
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	switch cfg.Mode {
 	case "api":
-		runAPIMode(cfg, redisClient, taskQueue, taskStore, memBackends, startupStart)
+		return runAPIMode(ctx, cfg, redisClient, taskQueue, taskStore, startupStart)
 	case "worker":
-		runWorkerMode(cfg, redisClient, taskQueue, taskStore, memBackends, startupStart)
+		return runWorkerMode(ctx, cfg, redisClient, taskQueue, taskStore, startupStart)
 	default:
-		runEmbeddedMode(cfg, redisClient, taskQueue, taskStore, memBackends, startupStart)
+		return runEmbeddedMode(ctx, cfg, redisClient, taskQueue, taskStore, startupStart)
 	}
 }
 
 func runAPIMode(
+	ctx context.Context,
 	cfg *ReviewConfig,
 	redisClient redis.UniversalClient,
 	taskQueue core.TaskQueue,
 	taskStore core.TaskStore,
-	memBackends *memory.SharedBackends,
 	startupStart time.Time,
-) {
-	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, memBackends)
+) error {
+	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, nil)
 	if err != nil {
-		log.Fatalf("create agent: %v", err)
+		return fmt.Errorf("create agent: %w", err)
 	}
 
-	wireTaskAPI(agent, taskQueue, taskStore)
+	fw, err := newFramework(agent, cfg, "github-pr-review-agent-api")
+	if err != nil {
+		return err
+	}
+	defer agent.HTTPClient.CloseIdleConnections()
+	if err := wireTaskAPI(agent, taskQueue, taskStore); err != nil {
+		return err
+	}
 
-	fw := mustNewFramework(agent, cfg, "github-pr-review-agent-api")
-
-	appCtx, appCancel := context.WithCancel(context.Background())
-	defer appCancel()
-	installSignalHandler(agent, appCancel, "API")
-
-	agent.Logger.Info("API ready", map[string]interface{}{
+	agent.Logger.Info("Starting review API", map[string]interface{}{
+		"operation":  "review_api_start",
 		"port":       cfg.Port,
 		"startup_ms": time.Since(startupStart).Milliseconds(),
 	})
 
-	if err := fw.Run(appCtx); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("Framework error: %v", err)
+	if err := fw.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("review framework: %w", err)
 	}
+	return nil
 }
 
 func runWorkerMode(
+	ctx context.Context,
 	cfg *ReviewConfig,
 	redisClient redis.UniversalClient,
 	taskQueue core.TaskQueue,
 	taskStore core.TaskStore,
-	memBackends *memory.SharedBackends,
 	startupStart time.Time,
-) {
-	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, memBackends)
+) error {
+	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, nil)
 	if err != nil {
-		log.Fatalf("create agent: %v", err)
+		return fmt.Errorf("create agent: %w", err)
+	}
+	defer agent.HTTPClient.CloseIdleConnections()
+
+	fw, err := newFramework(agent, cfg, "github-pr-review-agent-worker")
+	if err != nil {
+		return err
 	}
 
-	// Worker mode does not run the framework, so framework.Run() never wires
-	// agent.BaseAgent.Discovery. Without that, every github-tool call would
-	// fail at the discovery check in tool_client.go. Construct discovery
-	// directly (matches event-driven-agent's runWorkerMode pattern) so
-	// worker pods can resolve and call github-tool.
-	discovery, derr := core.NewRedisDiscoveryWithClient(redisClient, cfg.RedisKeyspace, 0)
-	if derr != nil {
-		log.Fatalf("worker mode: create discovery: %v", derr)
+	memBackends := agent.setupSharedMemory()
+	if memBackends != nil {
+		defer memBackends.Close()
 	}
-	agent.Discovery = discovery
 
-	workerPool := mustWorkerPool(agent, cfg, taskQueue, taskStore)
+	if err := agent.prepareOrchestration(); err != nil {
+		return err
+	}
+	defer func() { _ = agent.closeOrchestration() }()
+	fw.RegisterRunnable(&reviewWorkers{agent: agent})
 
-	workerCtx, workerCancel := context.WithCancel(context.Background())
-	defer workerCancel()
-
-	healthServer := startHealthServer(cfg.Port, cfg.WorkerCount)
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = healthServer.Shutdown(shutdownCtx)
-	}()
-
-	installSignalHandler(agent, workerCancel, "worker")
-
-	agent.Logger.Info("Worker ready", map[string]interface{}{
+	agent.Logger.Info("Starting review workers", map[string]interface{}{
+		"operation":  "review_workers_start",
 		"workers":    cfg.WorkerCount,
 		"startup_ms": time.Since(startupStart).Milliseconds(),
 	})
 
-	if err := workerPool.Start(workerCtx); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("Worker pool failed: %v", err)
+	if err := fw.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("review workers: %w", err)
 	}
+	return nil
 }
 
 func runEmbeddedMode(
+	ctx context.Context,
 	cfg *ReviewConfig,
 	redisClient redis.UniversalClient,
 	taskQueue core.TaskQueue,
 	taskStore core.TaskStore,
-	memBackends *memory.SharedBackends,
 	startupStart time.Time,
-) {
-	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, memBackends)
+) error {
+	agent, err := NewPRReviewAgent(redisClient, taskQueue, taskStore, cfg, nil)
 	if err != nil {
-		log.Fatalf("create agent: %v", err)
+		return fmt.Errorf("create agent: %w", err)
 	}
 
-	wireTaskAPI(agent, taskQueue, taskStore)
-	workerPool := mustWorkerPool(agent, cfg, taskQueue, taskStore)
+	fw, err := newFramework(agent, cfg, "github-pr-review-agent")
+	if err != nil {
+		return err
+	}
+	memBackends := agent.setupSharedMemory()
+	if memBackends != nil {
+		defer memBackends.Close()
+	}
+	defer agent.HTTPClient.CloseIdleConnections()
+	if err := agent.prepareOrchestration(); err != nil {
+		return err
+	}
+	defer func() { _ = agent.closeOrchestration() }()
+	if err := wireTaskAPI(agent, taskQueue, taskStore); err != nil {
+		return err
+	}
+	fw.RegisterRunnable(&reviewWorkers{agent: agent})
 
-	fw := mustNewFramework(agent, cfg, "github-pr-review-agent")
-
-	appCtx, appCancel := context.WithCancel(context.Background())
-	defer appCancel()
-	installSignalHandler(agent, appCancel, "embedded")
-
-	go func() {
-		if err := workerPool.Start(appCtx); err != nil && !errors.Is(err, context.Canceled) {
-			agent.Logger.Error("Worker pool failed", map[string]interface{}{"error": err.Error()})
-			appCancel()
-		}
-	}()
-
-	agent.Logger.Info("Embedded ready", map[string]interface{}{
+	agent.Logger.Info("Starting embedded reviewer", map[string]interface{}{
+		"operation":  "review_embedded_start",
 		"port":       cfg.Port,
 		"workers":    cfg.WorkerCount,
 		"startup_ms": time.Since(startupStart).Milliseconds(),
 	})
 
-	if err := fw.Run(appCtx); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("Framework error: %v", err)
+	if err := fw.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("review framework: %w", err)
 	}
+	return nil
+}
+
+// setupSharedMemory runs only after the host/worker installs the configured logger.
+// Optional memory fails open, but its internal runtime failures remain observable.
+func (a *PRReviewAgent) setupSharedMemory() *memory.SharedBackends {
+	backends, err := memory.NewSharedBackends(a.RedisClient, a.Logger,
+		memory.WithAgentName(reviewerPosterID), memory.WithDomain("infrastructure"),
+		memory.WithRedisDeployment(a.Config.RedisKeyspace.Deployment()), memory.WithKnowledgeDisabled())
+	if err != nil {
+		a.Logger.Warn("Shared memory unavailable", map[string]any{"operation": "shared_memory_setup", "status": "degraded", "error_type": "backend_startup"})
+		return nil
+	}
+	a.Episodic = backends.ToDeps().Episodic
+	return backends
 }
 
 // --- shared wiring helpers ---
 
-func wireTaskAPI(agent *PRReviewAgent, taskQueue core.TaskQueue, taskStore core.TaskStore) {
+func wireTaskAPI(agent *PRReviewAgent, taskQueue core.TaskQueue, taskStore core.TaskStore) error {
 	taskAPI := orchestration.NewTaskAPIHandler(taskQueue, taskStore, agent.Logger)
 
-	if err := agent.HandleFunc("/api/v1/tasks", taskAPI.HandleSubmit); err != nil {
-		log.Fatalf("register task submit: %v", err)
+	if err := agent.HandleFunc("/api/v1/tasks", agent.handleManualSubmit); err != nil {
+		return fmt.Errorf("register task submit: %w", err)
 	}
 	if err := agent.HandleFunc("/api/v1/tasks/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/cancel") && r.Method == http.MethodPost {
@@ -224,38 +232,45 @@ func wireTaskAPI(agent *PRReviewAgent, taskQueue core.TaskQueue, taskStore core.
 		}
 		http.NotFound(w, r)
 	}); err != nil {
-		log.Fatalf("register task handler: %v", err)
+		return fmt.Errorf("register task handler: %w", err)
 	}
+	return nil
 }
 
-func mustWorkerPool(
+func newWorkerPool(
+	lifecycle context.Context,
 	agent *PRReviewAgent,
 	cfg *ReviewConfig,
 	taskQueue core.TaskQueue,
 	taskStore core.TaskStore,
-) *orchestration.TaskWorkerPool {
+) (*orchestration.TaskWorkerPool, error) {
 	workerConfig := &orchestration.TaskWorkerConfig{
-		WorkerCount:        cfg.WorkerCount,
-		DequeueTimeout:     30 * time.Second,
+		WorkerCount: cfg.WorkerCount,
+		// Redis blocking reads need a short poll even when the client does not
+		// interrupt an in-progress socket read on context cancellation.
+		DequeueTimeout:     cfg.DequeueTimeout,
 		ShutdownTimeout:    60 * time.Second,
 		DefaultTaskTimeout: cfg.TaskTimeout,
 	}
 	pool := orchestration.NewTaskWorkerPool(taskQueue, taskStore, workerConfig)
-	if err := pool.RegisterHandler("review_pr", agent.HandlePullRequestReview); err != nil {
-		log.Fatalf("register review_pr handler: %v", err)
+	if err := pool.RegisterHandler(commentTaskType, withReviewLifecycle(lifecycle, agent.withWebhookLease(lifecycle, agent.HandleCommentResponse))); err != nil {
+		return nil, fmt.Errorf("register comment response handler: %w", err)
+	}
+	if err := pool.RegisterHandler("review_pr", withReviewLifecycle(lifecycle, agent.withWebhookLease(lifecycle, agent.HandlePullRequestReview))); err != nil {
+		return nil, fmt.Errorf("register review_pr handler: %w", err)
 	}
 	pool.SetLogger(agent.Logger)
-	return pool
+	return pool, nil
 }
 
-func mustNewFramework(agent *PRReviewAgent, cfg *ReviewConfig, name string) *core.Framework {
+func newFramework(agent *PRReviewAgent, cfg *ReviewConfig, name string) (*core.Framework, error) {
 	fw, err := core.NewFramework(agent.BaseAgent,
 		core.WithName(name),
 		core.WithPort(cfg.Port),
 		core.WithNamespace(cfg.Namespace),
 		core.WithRedisConnection(cfg.Redis),
 		core.WithDiscovery(true, "redis"),
-		core.WithCORS([]string{"*"}, true),
+		core.WithCORSDefaults(),
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("github-pr-review-agent",
 			&telemetry.TracingMiddlewareConfig{
@@ -264,24 +279,66 @@ func mustNewFramework(agent *PRReviewAgent, cfg *ReviewConfig, name string) *cor
 		)),
 	)
 	if err != nil {
-		log.Fatalf("create framework: %v", err)
+		return nil, fmt.Errorf("create framework: %w", err)
 	}
-	return fw
+	agent.reportAIInitialization()
+	return fw, nil
 }
 
-func installSignalHandler(agent *PRReviewAgent, cancel context.CancelFunc, label string) {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		agent.Logger.Info(fmt.Sprintf("Shutting down %s gracefully", label), nil)
-		cancel()
-	}()
+// reviewWorkers waits for discovery recovery before consuming queued reviews.
+type reviewWorkers struct {
+	agent *PRReviewAgent
+}
+
+func (w *reviewWorkers) Start(ctx context.Context) error {
+	interval := w.agent.BaseAgent.Config.Discovery.RetryInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for w.agent.GetDiscovery() == nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := w.agent.initializeOrchestrator(ctx, w.agent.GetDiscovery()); err != nil {
+		return err
+	}
+	pool, err := newWorkerPool(ctx, w.agent, w.agent.Config, w.agent.TaskQueue, w.agent.TaskStore)
+	if err != nil {
+		return err
+	}
+	return pool.Start(ctx)
+}
+
+// The shared task runtime creates a fresh linked trace for a dequeued task.
+// Bridge only lifecycle cancellation into that task context: its timeout,
+// trace, retained caller and conversation remain owned by the task/request.
+func withReviewLifecycle(lifecycle context.Context, handler core.TaskHandler) core.TaskHandler {
+	return func(ctx context.Context, task *core.Task, reporter core.ProgressReporter) error {
+		ctx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(lifecycle, cancel)
+		defer stop()
+		defer cancel()
+		if lifecycle.Err() != nil {
+			cancel()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return queuedReviewError(handler(ctx, task, reporter))
+	}
 }
 
 // --- bootstrap helpers ---
 
-func initTelemetry(serviceName string) {
+func initTelemetry(serviceName string) error {
 	env := os.Getenv("APP_ENV")
 	if env == "" {
 		env = "development"
@@ -295,43 +352,30 @@ func initTelemetry(serviceName string) {
 	default:
 		profile = telemetry.ProfileDevelopment
 	}
+	if err := configureReviewTracePrivacy(); err != nil {
+		return err
+	}
 	config := telemetry.UseProfile(profile)
 	config.ServiceName = serviceName
 	if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); endpoint != "" {
 		config.Endpoint = endpoint
 	}
 	if err := telemetry.Initialize(config); err != nil {
-		log.Printf("Warning: telemetry init failed: %v", err)
-		return
+		return err
 	}
 	telemetry.EnableFrameworkIntegration(nil)
+	return nil
 }
 
 func connectRedis(connection core.RedisConnectionConfig) (redis.UniversalClient, error) {
 	return core.NewRedisUniversalClient(connection)
 }
 
-// startHealthServer provides a minimal /health and /ready for K8s probes
-// when running in worker mode (where no core.Framework HTTP server exists).
-func startHealthServer(port, workers int) *http.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"status":"healthy","mode":"worker","workers":%d}`, workers)
-	})
-	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+// Standalone reviewers suppress event attributes by default. The bundled
+// manifests explicitly enable them for the Collector's review privacy policy.
+func configureReviewTracePrivacy() error {
+	if os.Getenv("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT") != "" {
+		return nil
 	}
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("health server error: %v", err)
-		}
-	}()
-	return srv
+	return os.Setenv("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "0")
 }

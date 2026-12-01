@@ -340,7 +340,7 @@
           "limit": 20
         }
       ],
-      "description": "Recent traces for the selected Trace Service (Jaeger search needs a single service). Jaeger keeps only the most recent 15,000 traces in memory.",
+      "description": "Recent traces for the selected service. Jaeger retains up to 30,000 traces across all services.",
       "options": {
         "showHeader": true
       }

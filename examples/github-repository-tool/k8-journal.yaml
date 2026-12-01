@@ -1,0 +1,107 @@
+# Publication business state. Normal setup.sh clean deliberately preserves these.
+apiVersion: v1
+kind: Service
+metadata:
+  name: github-repository-journal
+  namespace: truvag3-examples
+  labels:
+    app: github-repository-journal
+    part-of: repository-content
+spec:
+  clusterIP: None
+  selector:
+    app: github-repository-journal
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: redis
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: github-repository-journal-data
+  namespace: truvag3-examples
+  labels:
+    app: github-repository-journal
+    part-of: repository-content
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: github-repository-journal
+  namespace: truvag3-examples
+  labels:
+    app: github-repository-journal
+    part-of: repository-content
+spec:
+  serviceName: github-repository-journal
+  replicas: 1
+  selector:
+    matchLabels:
+      app: github-repository-journal
+  template:
+    metadata:
+      labels:
+        app: github-repository-journal
+        part-of: repository-content
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 999
+      containers:
+      - name: redis
+        image: redis:8.2.8-alpine
+        args:
+        - redis-server
+        - --dir
+        - /data
+        - --appendonly
+        - "yes"
+        - --appendfsync
+        - always
+        - --maxmemory-policy
+        - noeviction
+        - --maxmemory
+        - 128mb
+        - --save
+        - ""
+        ports:
+        - name: redis
+          containerPort: 6379
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        startupProbe:
+          exec:
+            command: [redis-cli, ping]
+          failureThreshold: 30
+          periodSeconds: 2
+        readinessProbe:
+          exec:
+            command: [redis-cli, ping]
+          periodSeconds: 5
+        livenessProbe:
+          exec:
+            command: [redis-cli, ping]
+          periodSeconds: 20
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+            add: [CHOWN, SETUID, SETGID]
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: github-repository-journal-data

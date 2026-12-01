@@ -891,9 +891,9 @@ HITL and LLM Debug show API failures explicitly and clear inaccessible data.
 Sample data is available through the backend's explicit mock mode. GET caching
 honors `no-store`; denial invalidates cached access, and late responses cannot
 restore invalidated data. Body ETags save transfer bytes while handlers still
-construct their responses. Skills revision ETags are semantic concurrency tokens:
-`X-TruvaG3-Skill-ETag` mirrors the exact token for proxies that omit `ETag`, and
-browser/setup consumers prefer the standard header when available.
+construct their responses. Skills revision ETags support concurrency checks.
+The `X-TruvaG3-Skill-ETag` response header mirrors the exact token for proxies that
+omit `ETag`; browser/setup consumers prefer the standard header when available.
 
 ## Port Allocation
 
@@ -934,6 +934,12 @@ export TRUVAG3_LLM_DEBUG_TTL=48h
 ```
 
 ### Human-in-the-Loop (HITL) Configuration
+
+Registry Viewer uses the registered `/hitl/checkpoints` and
+`/hitl/checkpoints/{id}` capability endpoints to find agents that serve
+checkpoint reads. Advertise these routes as internal capabilities when adding
+a HITL-enabled agent. Execution detail can also query the recorded owner when
+an older execution already contains checkpoint evidence.
 
 Configure HITL checkpoints for human oversight of AI-generated plans:
 

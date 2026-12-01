@@ -1717,6 +1717,12 @@ cleanup, and fail-open memory coordination—log a bounded WARN without changing
 the authoritative result. Raw Redis errors, stored payloads, and full Redis
 keys are not ordinary log fields.
 
+These adapter diagnostics do not authorize callers to replace errors returned
+by injected backends. For example, the scheduler keeps the original lock/store
+error in its log's `error` field and in the failure span, alongside a bounded
+`failure_class`. Applications can supply a filtering logger or exporter when
+needed.
+
 `TaskIndexReconciler` is application-lifecycle maintenance rather than a user
 request. It uses the non-context logger, emits only a bounded failure record,
 and keeps successful periodic passes silent. This avoids inventing request

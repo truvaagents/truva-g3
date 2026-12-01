@@ -1,432 +1,379 @@
 # PROMPT — Build a TruvaG3 Streaming Agent (step-by-step)
 
-This guide walks you through building a streaming chat agent (SSE-based)
-with a coding agent. Each step is a **self-contained prompt** — paste it
-to your coding agent, wait for the work to complete, review it, then move
-to the next.
+This is an authoring scaffold, not a runnable agent. Implement the domain-specific
+Go files before building or deploying it. Each step below is a self-contained
+prompt; review the result before moving to the next step.
 
-The agent accumulates findings in `plan.md` (created in Step 2) and
-source files as it progresses. You stay in the loop between steps so you
-can course-correct early.
+## Authority and references
 
-**Reference examples:**
+**[AGENT_DEVELOPMENT_GUIDE.md](../../docs/building/AGENT_DEVELOPMENT_GUIDE.md)
+supersedes this prompt and reference-example code.** Follow the current guide's
+patterns and the specialist guides it references. If an example or snippet is
+stale or conflicts with those contracts, identify the exact location in `plan.md`,
+follow the documented current pattern, and report the discrepancy. Never copy a
+known stale pattern merely to match a reference.
 
-- Canonical streaming chat agent: [`examples/travel-chat-agent/`](../travel-chat-agent/) — multi-tool orchestration over SSE, internal-only capabilities, chat-ui front-end.
-- Streaming + public capability (agent-as-tool): [`examples/devops-chat-agent/`](../devops-chat-agent/) — same pattern PLUS exposes `devops_operations` as a public `Internal:false` capability so other agents can delegate to it.
+Read the nearest `AGENTS.md`. In addition to the Agent Development Guide, consult:
 
-If your agent should also be callable by other agents (an *agent-as-tool*),
-read both. Otherwise, travel-chat-agent is enough.
+- [Framework Design Principles](../../FRAMEWORK_DESIGN_PRINCIPLES.md) and affected
+  `core/`, `ai/`, `orchestration/` and `telemetry/ARCHITECTURE.md` contracts.
+- [Distributed Tracing Guide](../../docs/observability/DISTRIBUTED_TRACING_GUIDE.md),
+  [Logging Guide](../../docs/observability/LOGGING_IMPLEMENTATION_GUIDE.md) and
+  telemetry architecture for metrics, profiles, exporters and bounded labels.
+- [Effective Prompts](../../docs/building/EFFECTIVE_PROMPTS_GUIDE.md),
+  [Tool Schema Discovery](../../docs/building/TOOL_SCHEMA_DISCOVERY_GUIDE.md),
+  [environment configuration](../../docs/reference/ENVIRONMENT_VARIABLES_GUIDE.md)
+  and [limits](../../docs/reference/LIMITS_CHEATSHEET.md).
+- [Agent Skills](../../docs/orchestration/AGENT_SKILLS_GUIDE.md) when adding skills;
+  [HITL](../../docs/orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md) and
+  [async orchestration](../../docs/orchestration/ASYNC_ORCHESTRATION_GUIDE.md) when used.
 
----
+Reference implementations have different responsibilities:
 
-## Step 1 — Define the agent's domain and tool dependencies
+- `examples/travel-chat-agent/`: streaming adapter, sessions and chat UI protocol.
+- `examples/agent-with-orchestration/`: managed discovery initialization,
+  synchronized orchestrator access, cancellation and shutdown.
+- `examples/devops-chat-agent/`: public agent-as-tool capability, structured
+  clarification and approval/resume integration when those features are needed.
 
-Before pasting: replace `<DOMAIN>` with what this chat agent helps users
-do, list the existing tools in the cluster it will orchestrate, and
-declare whether it needs to be callable by other agents.
-
-```
-We're going to build a TruvaG3 streaming chat agent. Domain: <DOMAIN>.
-
-Step 1 of 12: define the agent's responsibilities and dependencies.
-
-- What problem does this agent solve for an end user? Describe the
-  conversation patterns it should support (greeting, follow-ups,
-  clarification, structured queries).
-- Which tools in the existing cluster will this agent orchestrate?
-  Run `curl -s http://travel-chat-agent.localhost/discover | jq '.tools[].name'`
-  to see what's deployed. Pick the ones relevant to <DOMAIN>; if a needed
-  tool doesn't exist, note it as "must be built first" — building tools
-  is a separate workflow (see examples/my-tool/PROMPT.md).
-- Does this agent need to be callable by OTHER agents (agent-as-tool)?
-  - If yes: study examples/devops-chat-agent/'s `devops_operations`
-    capability (Internal:false, Type:CapabilityOrchestrator). One public
-    capability per agent is the convention.
-  - If no: all capabilities are Internal:true (they're for the chat-ui only).
-
-Do not write any Go code yet. Summarize what you found and pause for my
-review.
-```
-
-**What to expect:** a clear scope — the user-facing problem, the tools
-this agent will discover and call, and the public-vs-internal capability
-decision.
+The generated example must be portable: no imports or runtime file reads from
+sibling examples. The shared `examples/k8-deployment/` helper is the exception.
+Keep the design, actual-code conformance review and verification evidence in
+`plan.md`. Documentation changes require human sign-off before commit.
 
 ---
 
-## Step 2 — Capture findings in `plan.md`
+## Step 1 — Define the domain and tool dependencies
 
+Replace `<DOMAIN>` before using this prompt.
+
+```text
+Step 1 of 12: define a streaming chat agent for <DOMAIN>.
+
+Describe its user problem, conversation patterns, supported actions and limits.
+Identify the tools/capabilities it must discover at runtime. Inspect the current
+registry/discovery API when available; distinguish deployed tools from missing
+ones. Missing tools need their own my-tool/PROMPT.md workflow and must be deployed
+before live verification; fixtures can support independent offline work.
+
+Decide whether other agents must invoke this agent. Keep chat/session/health
+endpoints Internal:true. If delegation is needed, expose a small domain-specific
+CapabilityOrchestrator interface with complete input/output contracts. One public
+entry point is the usual starting point, not an unconditional framework limit.
+
+Do not write Go code. Summarize scope, dependencies and open decisions for review.
 ```
-Step 2 of 12: write everything from Step 1 to a new file `plan.md` in
-this folder.
-
-Structure:
-
-# Plan: <agent-name>
-
-## Overview
-- One paragraph: what this agent helps users do, and the conversation flow.
-
-## Tool dependencies
-| Tool | Capability used | What we get from it |
-|------|-----------------|---------------------|
-| weather-tool-v2 | get_current_weather | current temp + conditions for a location |
-| ...
-
-For any tool that does NOT yet exist in the cluster, mark it as
-"REQUIRED — must be built first" and stop the workflow until it's
-deployed.
-
-## Public capability (agent-as-tool)?
-- [ ] Yes — exposes <capability_name> with Internal:false
-- [x] No — all capabilities Internal:true (humans-only via chat-ui)
-
-If yes:
-- Capability name: <name>
-- Description (this is what other agents' orchestrators see):
-- Endpoint: /<path>
-- Type: core.CapabilityOrchestrator
-- InputSummary: required + optional fields
-- OutputSummary: response shape
-
-## Session lifecycle
-- TTL: <e.g., 24h>
-- What's stored per session (user_id, conversation history, scratch state)
-
-## SSE event protocol
-The canonical reference (travel-chat-agent/sse_handler.go) emits these
-events:
-
-- `event: session`  data: {session_id, ...}        # session created (one-shot)
-- `event: status`   data: {message, ...}           # high-level status, e.g. "Analyzing your request..."
-- `event: step`     data: {name, status, ...}      # orchestration step lifecycle
-- `event: chunk`    data: {text}                   # streaming text token (most frequent)
-- `event: usage`    data: {prompt_tokens, ...}     # token accounting
-- `event: finish`   data: {reason, ...}            # finish reason from the LLM
-- `event: done`     data: {}                       # stream complete (always last)
-- `event: error`    data: {error}                  # something failed (terminal)
-
-If your UI needs a different protocol, declare your event set here
-explicitly so the implementation matches and the chat-ui can be wired up
-to it. Stick to the canonical set above unless you have a reason not to.
-
-## Service identity
-- Agent name (used in core.NewBaseAgent, k8 image, ConfigMap, OTEL_SERVICE_NAME): <name>
-- Required env vars: REDIS_URL, NAMESPACE, PORT, OPENAI_API_KEY (or other provider), …
-
-Pause for my review before writing any Go code.
-```
-
-**What to expect:** a concrete `plan.md` describing tool dependencies,
-session model, SSE event contract, and public-capability decision. The
-implementation flows directly from this file.
 
 ---
 
-## Step 3 — Read the Agent Development Guide
+## Step 2 — Write the implementation and verification plan
 
+```text
+Step 2 of 12: create plan.md in this example folder.
+
+Record:
+- Domain, user flows, tool/capability dependencies and offline fixtures.
+- Public vs internal capabilities, paths, input/output/schema contracts.
+- Session persistence, history bounds, TTL and explicit mapping to conversation_id.
+- Separate meanings of request_id, original_request_id, parent_request_id,
+  parent_step_id, trace_id and conversation_id. Queued jobs must retain validated
+  caller/conversation identity and supported trace links across the queue.
+- Native AIOrchestrator planning/execution/continuation/synthesis; provider/model
+  selection, phase options, timeouts and context/output/history limits.
+- Optional skills: package identities, bindings, activation/required policy,
+  provider ownership and setup publication. Publishing grants no authority.
+- Optional HITL/async behavior, approval scope, resume and uncertain effects.
+- A consistent identity across BaseAgent, framework logger name, pod app label,
+  explicitly initialized telemetry ServiceName and OTEL_SERVICE_NAME.
+- Health vs readiness, resources, configuration/secret ownership and deployment.
+- Metrics to declare and emit: request count, duration and failures/outcomes with
+  bounded dimensions. IDs, user text and repository paths are not metric labels.
+- A conformance ledger: document/section, actual code location, finding, resolution,
+  offline check and live evidence. Plan approval is not implementation approval.
+
+Define the exact SSE contract using the current guide and intended UI. The travel
+adapter currently uses session {id}, status {step,message}, step
+{step_id,tool,success,duration_ms}, chunk {text}, usage, finish and done containing
+request_id/tools_used/total_duration_ms. Error events carry code/message/retryable.
+Copy actual field names, not this list's shorthand, and preserve structured
+clarification in final SSE/JSON/history. Checkpoint events apply only with HITL.
+A terminal error, approval suspension and successful completion are distinct;
+'done' is not automatically proof of business success or publication.
+
+Record configuration requirements and the planned failure/cancellation/lineage
+checks. Review the plan before implementing.
 ```
-Step 3 of 12: read `docs/building/AGENT_DEVELOPMENT_GUIDE.md` end-to-end, focused
-on the Streaming Agent path.
-
-Pay particular attention to:
-- §1 Understanding Agents in TruvaG3 — agent vs tool distinction
-- §3 Project Structure (focus on the "Streaming Agent (Chat)" subsection)
-- §4 Step 1: Create the Agent Struct (focus on the "Streaming Chat Agent"
-  subsection)
-- §5 Step 2: Configure the Orchestrator (InitializeOrchestrator method
-  and PromptConfig — this is where the AI orchestrator is wired in)
-- §6 Step 3: Register Capabilities — especially "Why `Internal: true` is
-  Critical" and "When to Use `Internal: false` (Agent-as-Tool)" if
-  plan.md said we expose a public capability
-- §8 Step 5: Add SSE Streaming — StreamCallback, SSECallback, SSE
-  handler, SSE event protocol
-- §9 Step 6: Add Session Management — Session/Message types, SessionStore
-- §10 Step 7: Create the Main Entry Point
-- §12 Logging and Observability
-- §13 Distributed Tracing
-
-Summarize in 8–12 bullets the patterns from this guide that apply to our
-agent given plan.md. Do not write code yet.
-```
-
-**What to expect:** a concrete summary that names the patterns the agent
-will use (StreamCallback wiring, session store, orchestrator init, SSE
-event emission). If the summary is generic, push back and ask for
-guide-specific call-outs.
 
 ---
 
-## Step 4 — Study the reference example(s)
+## Step 3 — Read the governing guide and its dependencies
 
-Adapt this prompt based on whether your agent exposes a public capability
-(plan.md decision):
+```text
+Step 3 of 12: read AGENT_DEVELOPMENT_GUIDE.md end-to-end for the streaming path.
+Read the applicable specialist documents listed in this prompt and follow the
+nearest AGENTS.md. The Agent Development Guide supersedes this prompt.
 
+Summarize the concrete patterns from §§4–7 (struct, orchestrator, capabilities,
+handlers), §§8–9 (SSE/sessions), §10 (managed lifecycle), §11 (deployment/skills),
+§§12–14 (logging/tracing/metrics/testing), and §15 when approval is needed.
+
+Identify conflicting or stale snippets explicitly. The managed Runnable lifecycle,
+validated correlation, bounded metrics and current specialist contracts take
+precedence over older illustrative snippets. Record remaining ambiguities rather
+than silently copying them. Do not write code yet.
 ```
-Step 4 of 12: read examples/travel-chat-agent/ end-to-end.
-
-Files to read in order: main.go, chat_agent.go, sse_handler.go,
-session.go, handlers.go, setup.sh, k8-deployment.yaml,
-Dockerfile.workspace, .env.example, README.md.
-
-[ONLY IF plan.md said this agent exposes a public capability:]
-ALSO read examples/devops-chat-agent/ — specifically how the
-devops_operations capability is registered (chat_agent.go around line
-807, with the comment "Internal: false (omitted) so other agents'
-orchestrators can discover and call this"). The key idea: ONE public
-orchestrator capability + several Internal:true endpoints for the
-chat-ui only.
-
-After reading, list:
-- File layout we'll mirror
-- Where the orchestrator is initialized
-- How the SSE handler is structured (parsing request, emitting events,
-  closing on completion or error)
-- How session state is loaded, mutated, persisted
-- How the agent registers its capabilities (which Internal:true, which
-  Internal:false)
-- Anything specific to travel-chat-agent (or devops-chat-agent) that's
-  domain-specific and we'll replace
-
-Do not write code yet.
-```
-
-**What to expect:** a concrete mapping from the reference's structure to
-the new agent. The agent should commit to a file layout now.
 
 ---
 
-## Step 5 — Implement
+## Step 4 — Study the applicable reference patterns
 
+```text
+Step 4 of 12: study travel-chat-agent main/agent/SSE/session/handler files,
+setup.sh, manifests, Dockerfiles, .env.example and README.
+Also study agent-with-orchestration's managed initializer, synchronized getter,
+stop guard and shutdown order. If delegated or HITL-enabled, study the relevant
+DevOps capabilities and approval/resume delivery code by symbol, not line number.
+
+Map each planned file and feature to its guide section and reference symbol.
+Call out stale reference behavior: do not copy an unjoined discovery goroutine,
+context.Background for managed startup, or session/request IDs as metric labels.
+Explain domain-specific replacements. Do not add cross-example dependencies.
 ```
-Step 5 of 12: implement the agent.
-
-- Mirror examples/travel-chat-agent/ file layout: main.go, chat_agent.go
-  (or <domain>_agent.go), sse_handler.go, session.go, handlers.go.
-- Use the deployment skeleton already in this folder (setup.sh,
-  k8-deployment.yaml, Dockerfile.workspace, Dockerfile, .env.example,
-  go.mod, README.md). Rename "my-streaming-agent" everywhere to the
-  actual agent name from plan.md. Keep port 8391 for now — Step 10 will
-  replace it with the registry-allocated port.
-- Use core.WithCORSDefaults() (NOT WithCORS) so the browser chat-ui can
-  call /chat/stream — see GETTING_STARTED.md §5 "CORS choice".
-- Capability registration follows plan.md exactly:
-  - chat_stream / create_session / get_history etc. → Internal:true
-  - The public agent-as-tool capability (if any) → Internal omitted
-    (false), Type:core.CapabilityOrchestrator
-- The orchestrator must use the AI client; tool discovery is via
-  agent.Discovery.Discover().
-- After writing all files, run:
-  GOWORK=off go build ./...
-  go build ./...
-
-Stop and report when both builds pass. Do not deploy yet.
-```
-
-**What to expect:** clean compiles in both modes. If errors, debug with
-the agent before moving on.
 
 ---
 
-## Step 6 — Review against `AGENT_DEVELOPMENT_GUIDE.md`
+## Step 5 — Implement the agent and lifecycle
 
+```text
+Step 5 of 12: implement main.go, the agent, SSE adapter, sessions and handlers.
+Use the deployment skeleton here and rename my-streaming-agent consistently.
+Keep placeholder port 8391 until Step 10. Select matching framework module pins
+from the current working reference, generate go.sum with go mod tidy, and verify
+both release and local-source builds; do not bake local replace paths into the
+portable release module.
+
+Follow the guide's actual lifecycle and framework interfaces:
+- Embed BaseAgent and create the AI chain/provider through framework factories.
+  Import the intended provider adapters. Native AIOrchestrator owns planning,
+  tool execution, continuation and synthesis; it must actually invoke the AI
+  client and runtime-discovered capabilities.
+- Initialize in order: component type -> telemetry -> agent/AI -> framework and
+  configured logger -> owned runtime backends -> registered Runnable -> Run(ctx).
+  Set the telemetry config's ServiceName and collector endpoint explicitly, call
+  telemetry.Initialize and telemetry.EnableFrameworkIntegration, then construct AI.
+  Set config.Name to the canonical agent name, enable config.MetricsEnabled and
+  config.EnableTelemetry, and inject the configured
+  logger/telemetry into AI/orchestration/backends. Propagate configuration failures.
+- The Runnable waits cancellably for GetDiscovery(), follows the configured retry
+  interval and starts the orchestrator with its lifecycle context. Publish only a
+  successfully started instance through a mutex-protected accessor. Guard against
+  late initialization after shutdown. Return 503 for execution/readiness while
+  unavailable; keep liveness available.
+- After Framework.Run drains HTTP and Runnables, stop the orchestrator and close
+  application-owned clients/backends. Flush telemetry with a bounded context.
+  Meaningful background jobs use Runnable, not unmanaged startup goroutines.
+- Use ResolveOrchestratorConfig with strict environment resolution and
+  CreateResolvedOrchestrator. Compose enabled execution/LLM debug storage through
+  provider-neutral backends (the included redisprovider.NewDefaultBackends plus
+  WireOrchestratorBackends, or a custom provider), retaining client ownership.
+  Resolve typed configuration through supported interfaces. Keep numeric tuning
+  in documented environment settings; use PromptConfig for identity/universal
+  behavior and explicitly bound skills for reusable procedures.
+- Use WithCORSDefaults for the local browser example and explicit tracing
+  middleware. Reuse traced HTTP clients with bounded transport/timeouts; close
+  idle connections. Do not replace framework headers or cancellation contexts.
+- Map a validated application session to conversation_id intentionally. Pass
+  r.Context() to managed orchestration, preserving IncomingCall. A child creates
+  its own request ID and retains parent/step/root facts. If adding a queue, retain
+  validated identity and trace links and clear stale worker context on restore.
+  Do not invent parent edges from shared trace/root IDs. Use supported HITL
+  coordinator/BuildResumeContext lifecycle if implementing approval/resume.
+- Register chat/session/health/readiness endpoints Internal:true. Public domain
+  orchestration capabilities use CapabilityOrchestrator and complete schemas.
+  Exclude the agent's own public capabilities from its investigation catalog so
+  public delegation remains available to peers without recursive self-calls.
+- Declare metrics in package init before telemetry.Initialize. Use counter names
+  ending in .total or _total with the current name-routed emitter, and verify
+  their exported instrument types. Record bounded request outcomes and
+  durations, including failures, exactly once at their owning boundary. Keep
+  request/session/conversation/trace/user IDs and raw errors out of labels.
+- Use context-aware structured logging in handlers and jobs. Emit operation,
+  duration_ms and truthful status/error_type; put IDs in logs/spans, not metrics.
+  Normal logs must not contain credentials or whole source/conversation bodies.
+- The SSE adapter validates before writing 200, handles Flusher/write/flush errors,
+  cancels downstream work on disconnect, joins heartbeats and preserves framework
+  clarification/outcome evidence. Delivery failure must not be reported as success.
+- For skills, author complete skills/packages/<namespace>/<name>.json packages,
+  bind them explicitly, inject a provider-neutral registry and own its clients.
+  Use the setup helpers already wired here; replicas do not publish at startup.
+
+Run goimports and applicable example build/vet/test/lint/vulnerability checks.
+Use GOWORK=off for the portable build. For local-source verification, use an
+explicit temporary workspace containing this generated module and required
+framework modules; do not assume the repository workspace includes a new agent.
+Record exact commands/results and unresolved gates in plan.md. Do not deploy.
 ```
-Step 6 of 12: review the implementation against docs/building/AGENT_DEVELOPMENT_GUIDE.md.
-
-Go through each numbered section that applies to streaming agents (§1, 3,
-4, 5, 6, 8, 9, 10, 12, 13) and check:
-- Does our implementation follow the guide?
-- Are there deviations? If so, are they justified?
-- Are we missing anything the guide treats as required?
-
-Report findings as a checklist:
-  ✓ §3 Project Structure: <how we comply>
-  ⚠ §6 Capability registration: <deviation + reason or fix>
-  ...
-
-Fix any non-justified deviations before proceeding.
-```
-
-**What to expect:** a section-by-section pass. If everything is ✓, ask
-the agent to push back on its own work.
 
 ---
 
-## Step 7 — Vet against `TOOL_SCHEMA_DISCOVERY_GUIDE.md` (only if exposing a public capability)
+## Step 6 — Review actual code against the Agent Development Guide
 
+```text
+Step 6 of 12: audit the actual changed code, not only plan.md, against every
+applicable Agent Development Guide section and affected ARCHITECTURE.md files.
+Check lifecycle, native orchestration, configured dependency injection, schema,
+SSE delivery/cancellation, session/conversation identity, logging, metrics,
+configuration/limits, skills and optional approval/async contracts.
+
+For each item record document/section, code location, finding and fix/evidence.
+Report stale guidance or example discrepancies. Resolve violations before live
+deployment. A successful compile alone is not conformance evidence.
 ```
-Step 7 of 12: vet the public capability against
-docs/building/TOOL_SCHEMA_DISCOVERY_GUIDE.md.
-
-[Only if plan.md decided this agent exposes a public capability for
-other agents to call.]
-
-Verify the public capability adheres to the 3-Phase Progressive
-Enhancement model (the guide's actual framing):
-- Phase 1: clear Description that other agents' AI orchestrators can
-  understand at first glance
-- Phase 2: complete InputSummary with FieldHint examples + OutputSummary
-- Phase 3: SchemaEndpoint resolves and returns valid JSON Schema
-
-Report any gaps and fix them.
-
-[If your agent has no public capability, skip this step — say so and
-move to Step 8.]
-```
-
-**What to expect:** capability-level schema audit (or a clean skip if
-the agent is humans-only via chat-ui).
 
 ---
 
-## Step 8 — Vet against `DISTRIBUTED_TRACING_GUIDE.md`
+## Step 7 — Vet capability and schema contracts
 
+```text
+Step 7 of 12: apply TOOL_SCHEMA_DISCOVERY_GUIDE.md.
+Verify runtime-discovered tool descriptions, field hints and typed response paths
+used by the agent. Keep schema/executor validation rather than inventing fields
+or treating synthesized text as a write receipt.
+
+For each public agent capability, verify its concise Description/Summary,
+complete InputSummary and OutputSummary and resolvable JSON Schema. Automatic
+schema generation is supported; a custom SchemaEndpoint is not mandatory.
+If there is no public capability, record that the public-interface audit does
+not apply; tool consumption and internal HTTP validation still apply.
 ```
-Step 8 of 12: vet the implementation against docs/observability/DISTRIBUTED_TRACING_GUIDE.md.
-
-Verify:
-- Inbound HTTP requests have a trace context (auto-injected by the
-  framework's TracingMiddleware)
-- The orchestrator's tool calls propagate context — every outbound
-  HTTP call uses otelhttp.NewTransport
-- Span names follow the convention in the guide
-- Span attributes include capability, service, session_id, request_id
-- The SSE stream's lifecycle is captured as a span (start when the
-  request arrives, end when the stream closes)
-- No orphan spans (every span ends; defer span.End() where appropriate)
-
-Report findings and fix gaps. Test by deploying briefly and inspecting
-Jaeger after a /chat/stream request.
-```
-
-**What to expect:** trace propagation correctness; span tree shows
-inbound → orchestrator → each tool call → response.
 
 ---
 
-## Step 9 — Vet against `LOGGING_IMPLEMENTATION_GUIDE.md`
+## Step 8 — Vet distributed tracing and execution identity
 
+```text
+Step 8 of 12: apply DISTRIBUTED_TRACING_GUIDE.md and telemetry architecture.
+Verify explicit server tracing middleware, traced outbound transports, injected
+AI/orchestrator telemetry and complete span lifetimes. Exclude routine probes.
+Use guide-defined request/step/phase/parent/root fields and structured error events.
+SSE spans last through actual delivery; cancellation propagates to tool/model work.
+
+Verify same-session turns share the intentionally mapped conversation ID while
+managed requests retain their own IDs. Test delegated parent/step/root identity;
+when queue/HITL is used, test the supported restoration path. Sync calls propagate
+W3C trace context; async/resumed work may have separate linked traces. Do not force
+one trace ID across those boundaries or fabricate lineage.
+
+Use appropriate offline recording/fixture checks now. Live Jaeger and Registry
+Viewer verification belongs to Step 12, after code review and port allocation.
 ```
-Step 9 of 12: vet the implementation against docs/observability/LOGGING_IMPLEMENTATION_GUIDE.md.
-
-Verify:
-- Logs use the framework's logger (not standard log/fmt.Println)
-- JSON format in production
-- Standard fields: request_id, trace_id, session_id, capability, service
-- Log levels used correctly (debug for verbose, info for significant
-  events like session create / tool call, warn for recoverable issues,
-  error for failures)
-- No sensitive data (API keys, full conversation bodies if PII risk)
-
-Report findings and fix gaps.
-```
-
-**What to expect:** structured logs that join Jaeger spans in Grafana
-via the trace_id field.
 
 ---
 
-## Step 10 — Allocate a port from the registry
+## Step 9 — Vet logging, metrics and stored debug evidence
 
+```text
+Step 9 of 12: apply LOGGING_IMPLEMENTATION_GUIDE.md and telemetry architecture.
+Check context-aware JSON logs, operation/status/duration/error_type conventions,
+configured component loggers, severity, success/failure coverage and safe payload
+handling. Loki service_name derives from the pod app label; align it with the
+framework/telemetry identity. Do not assume metric/trace exporters sanitize data.
+
+Verify declared request/duration/failure metrics are emitted, carry units and
+bounded dimensions, and do not double-count native framework measurements as
+application success. Never attach session/request/trace/conversation IDs, raw
+errors or user-controlled text as labels, even if an older example does so.
+This example pushes telemetry over OTLP to the collector; Prometheus scraping
+is disabled on the pod. Verify the collector-to-Prometheus path, not an assumed
+/metrics endpoint.
+
+Execution DAG storage and body-bearing LLM debug recording are distinct opt-ins.
+Document and wire the configured backends, namespace, retention and cleanup.
+Enabling telemetry is not proof that an execution/debug record was persisted.
+Keep normal logs/spans body-free; LLM payload recording needs deliberate opt-in.
+Record findings and fixes in plan.md before deployment.
 ```
-Step 10 of 12: allocate a port for this agent.
-
-1. Open examples/README.md and find the port-allocation table.
-2. Find the HIGHEST port currently allocated to any tool/agent/UI.
-3. Pick the next port number (highest + 1) — NOT the lowest free port.
-   NodePort follows the pattern 3<lastfourdigits>.
-4. Add a new row to the table for this agent with the chosen port and
-   NodePort and "agent" type.
-5. Update every place in this folder that references the placeholder
-   port 8391:
-   - setup.sh
-   - k8-deployment.yaml (containerPort, env PORT, service targetPort)
-   - Dockerfile and Dockerfile.workspace (ENV PORT)
-   - .env.example (PORT=)
-   - README.md if it references the port
-
-Report the chosen port + NodePort so I can confirm.
-```
-
-**What to expect:** sequential, registry-tracked allocation.
 
 ---
 
-## Step 11 — Final review against the reference for deviations
+## Step 10 — Allocate and align the service port
 
+```text
+Step 10 of 12: consult examples/README.md's current allocation table and choose
+the next allocated port after the highest value. Add the new agent's row.
+Replace placeholder 8391 consistently in setup.sh, both Dockerfiles, manifest,
+.env.example and README. Align names, service target port and readiness path.
+
+The scaffold uses ClusterIP plus *.localhost ingress. Do not invent a NodePort
+or a registry column that does not exist. If NodePort is specifically required,
+choose and validate a free value in Kubernetes' configured NodePort range.
+Report the chosen port and any explicit exposure decision.
 ```
-Step 11 of 12: do a final side-by-side review against the reference.
-
-For EACH file we wrote, compare to its equivalent in
-examples/travel-chat-agent/ (or examples/devops-chat-agent/ if we have a
-public capability) and list every deliberate or accidental deviation.
-
-For each deviation, decide: keep it (with a one-line justification) or
-revert to the reference pattern.
-
-Aim for "as similar as possible to the reference, except where the
-domain forces a difference."
-```
-
-**What to expect:** drift from the canonical reference is named and
-justified. If lots of deviations are unjustified, revert and retry.
 
 ---
 
-## Step 12 — Deploy and verify
+## Step 11 — Final conformance and failure-path review
 
-```
-Step 12 of 12: deploy into the local Kind cluster and verify.
+```text
+Step 11 of 12: compare actual implementation with the governing guide and the
+applicable reference patterns. Resolve accidental differences and justify
+intentional domain differences in plan.md. Guide contracts supersede copying a
+reference file verbatim.
 
-1. Cluster + infra must be up. If they aren't, run an example's full-deploy
-   first (e.g., examples/travel-chat-agent/setup.sh full-deploy).
-2. From this folder: `./setup.sh full-deploy` (cold-start) or
-   `./setup.sh deploy` (cluster + infra already up).
-3. Wait for rollout to complete.
-4. Pod is Running 1/1:
-     kubectl get pod -n truvag3-examples -l app=<agent-name>
-5. Agent registered in Redis — open http://registry.localhost and
-   confirm <agent-name> appears with all capabilities. If we exposed a
-   public capability, it should be discoverable from other agents:
-     curl -s http://travel-chat-agent.localhost/discover | jq '.agents[] | select(.name=="<agent-name>")'
-6. CORS preflight allows the browser:
-     curl -i -X OPTIONS http://<agent-name>.localhost/chat/stream \
-       -H "Origin: http://chat.localhost" \
-       -H "Access-Control-Request-Method: POST" \
-       -H "Access-Control-Request-Headers: Content-Type, Accept, X-User-ID"
-   Expect: Access-Control-Allow-Headers: *
-7. Streaming end-to-end (curl):
-     SESSION=$(curl -sS -X POST http://<agent-name>.localhost/chat/session | jq -r .session_id)
-     curl -N -X POST http://<agent-name>.localhost/chat/stream \
-       -H "Content-Type: application/json" \
-       -d "{\"session_id\":\"$SESSION\",\"message\":\"<a representative test query>\"}"
-   Expect: HTTP 200, text/event-stream, a sequence of `event: status`,
-   `event: chunk`, `event: done` lines.
-8. Browser flow:
-   - Open http://chat.localhost
-   - Click your agent's card on the dashboard (you may need to add a card
-     to examples/chat-ui/dashboard.html — see how travel-chat-agent's
-     card is wired)
-   - Send a query, watch the stream render
-9. Jaeger trace at http://jaeger.localhost shows:
-   inbound → orchestrator → tool calls → response. All sharing one trace_id.
-10. Logs at http://grafana.localhost (admin/admin) → Explore → Loki:
-    {app="<agent-name>"} returns JSON logs with request_id, trace_id,
-    session_id, capability, service.
-
-Report what you saw at each step. If anything is missing or broken,
-fix it and re-deploy with `./setup.sh rollout` (config-only changes) or
-`./setup.sh rebuild` (code changes).
+Close the conformance ledger for all affected architecture and specialist guides.
+Include meaningful checks for initialization/unavailability, provider/tool errors,
+SSE disconnect/write failure, shutdown/drain, schema, identity and configured
+limits. Include skills, delegation, queues and HITL only when implemented.
+Review source/debug fidelity and approval/write receipts wherever relevant.
+Run the required checks appropriate to the changed modules and report any open
+checks explicitly. Do not deploy until actual-code conformance has been reviewed.
 ```
 
-**What to expect:** clean end-to-end verification — pod running,
-registry shows it, CORS works, SSE stream responds with real data,
-traces present, logs structured. If any step fails, iterate before
-declaring the agent done.
+---
+
+## Step 12 — Deploy and verify the real behavior
+
+```text
+Step 12 of 12: verify the implemented agent through its setup.sh.
+
+1. Use full-deploy only for a cold cluster; use deploy when cluster/infra already
+   exist. Never hand-run container build, Kind image loading or kubectl apply.
+   Confirm setup.sh help first. After changes use rollout for config only and
+   rebuild for code/assets. Preserve unrelated workloads.
+2. Check rollout, /health and /ready, registry identity, discovered dependencies
+   and public capability schemas. Run ./setup.sh test for non-model smoke checks.
+3. If skills are authored, run skills-sync then skills-check. Confirm runtime
+   selection, exact revision/hash verification and projection in execution data.
+4. Check CORS preflight for Content-Type, Accept and X-User-ID from chat.localhost;
+   the effective allowed-header set must include them (it need not be '*').
+5. Explicitly run a representative /chat/stream request with a real provider key
+   and relevant deployed tools. Match the declared SSE fields with the intended
+   UI; verify usage, terminal outcome, structured clarification when applicable,
+   history reload and disconnect/error behavior. This is a paid/model test,
+   separate from deployment and ./setup.sh test. Add chat UI integration explicitly
+   if required; full-deploy here does not provision a domain-specific chat page.
+6. Inspect actual Jaeger traces, declared metric deltas and correlated JSON logs.
+   In Loki use {service_name="<agent-name>"}; IDs are log/span fields, not labels.
+   Inspect actual exported metric names and collector routing rather than guessing
+   /metrics availability or assuming telemetry configuration proves delivery.
+7. With execution debug enabled, verify real managed execution/step/phase records
+   in Registry Viewer. If delegated, verify parent/step/root metadata and Root/L1
+   labels where ancestry is recorded. For same-session turns verify conversation
+   grouping; for queue/HITL verify preserved identity and supported trace links.
+   Missing historical evidence must stay explicit, not be backfilled by a UI guess.
+8. With explicit LLM debug opt-in, inspect actual provider/model/options and exact
+   recorded prompts/responses. Keep that payload surface separate from normal logs.
+9. Record successful and failed checks, concrete request/trace/execution IDs and
+   remaining limitations in plan.md. Fix defects and rerun only relevant checks.
+
+A healthy pod, a synthesized answer or a transport 'done' event alone does not
+prove tool success, complete coverage, publication or guide conformance.
+```
 
 ---
 
 ## Done
 
-Your streaming agent is ready. Drop the agent's `plan.md` into source
-control if you want a record of the design decisions, or delete it.
+Keep `plan.md` as the implementation, conformance and verification record.
+Report the implemented behavior, checks performed, stale guidance encountered
+and outstanding limitations. Do not automatically commit documentation.

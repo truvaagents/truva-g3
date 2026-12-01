@@ -228,8 +228,11 @@ type StepResult struct {
 	// ToolError preserves the structured component error, including whether
 	// retryable was omitted, without interpreting domain-owned details.
 	ToolError json.RawMessage `json:"tool_error,omitempty"`
-	StartTime time.Time       `json:"start_time"`
-	EndTime   time.Time       `json:"end_time"`
+	// RetryNotBefore records a failed dispatch's server hint in UTC. It does
+	// not authorize retrying that operation.
+	RetryNotBefore time.Time `json:"retry_not_before,omitzero"`
+	StartTime      time.Time `json:"start_time"`
+	EndTime        time.Time `json:"end_time"`
 	// Metadata holds optional step-level data (e.g., HITL checkpoint info, resolution metadata)
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
 	// Skipped indicates that this step was not dispatched. Success distinguishes
@@ -409,12 +412,14 @@ type ExecutionOptions struct {
 	// Default: 15m | Env: TRUVAG3_EXECUTION_STEP_TIMEOUT
 	StepTimeout time.Duration `json:"step_timeout"`
 	// Default: 20m | Env: TRUVAG3_ORCHESTRATION_TIMEOUT
-	TotalTimeout     time.Duration `json:"total_timeout"`
-	RetryAttempts    int           `json:"retry_attempts"`
-	RetryDelay       time.Duration `json:"retry_delay"`
-	CircuitBreaker   bool          `json:"circuit_breaker"`
-	FailureThreshold int           `json:"failure_threshold"`
-	RecoveryTimeout  time.Duration `json:"recovery_timeout"`
+	TotalTimeout  time.Duration `json:"total_timeout"`
+	RetryAttempts int           `json:"retry_attempts"`
+	RetryDelay    time.Duration `json:"retry_delay"`
+	// Default: 30s | Env: TRUVAG3_STEP_RETRY_MAX_HINT_WAIT
+	StepRetryMaxHintWait time.Duration `json:"step_retry_max_hint_wait,omitzero"`
+	CircuitBreaker       bool          `json:"circuit_breaker"`
+	FailureThreshold     int           `json:"failure_threshold"`
+	RecoveryTimeout      time.Duration `json:"recovery_timeout"`
 
 	// Layer 3: Validation Feedback configuration
 	// When enabled, type errors trigger LLM-based parameter correction

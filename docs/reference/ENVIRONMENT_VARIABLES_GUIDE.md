@@ -1125,6 +1125,7 @@ budget does not bypass refusal, immutable inputs or the delegated-call limit.
 | `TRUVAG3_CONVERSATION_SUMMARY_CACHE_SIZE` | `256` | **Implemented** | LRU capacity for the optional Tier 2 recursive conversation-summary cache. Only used when the application injects a compaction-enabled conversation-history preparer. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_STEP_RETRY_INITIAL_DELAY` | `500ms` | **Implemented** | Initial step-retry backoff, with 2× growth and jitter. Canonical construction requires a positive Go duration: strict mode rejects invalid values; compatible mode diagnoses ignored overrides. Direct `NewSmartExecutor` retains compatibility with zero/negative delays. | [orchestration/config_resolution.go](../../orchestration/config_resolution.go), [orchestration/executor.go](../../orchestration/executor.go) |
 | `TRUVAG3_STEP_RETRY_MAX_DELAY` | `10s` | **Implemented** | Maximum step-retry backoff. Canonical construction requires a positive Go duration: strict mode rejects invalid values; compatible mode diagnoses ignored overrides. Direct `NewSmartExecutor` retains compatibility with zero/negative delays. | [orchestration/config_resolution.go](../../orchestration/config_resolution.go), [orchestration/executor.go](../../orchestration/executor.go) |
+| `TRUVAG3_STEP_RETRY_MAX_HINT_WAIT` | `30s` | **Implemented** | Positive Go duration. Caps the actual inline delay for an eligible retry with a future HTTP 429 or 503 hint. A wait that exceeds the cap or reaches the caller deadline returns the original failure without waiting; it does not schedule a retry. | [orchestration/config_resolution.go](../../orchestration/config_resolution.go), [orchestration/step_retry_hint.go](../../orchestration/step_retry_hint.go) |
 | `TRUVAG3_OAUTH_TOKEN` | (empty) | **Implemented** | OAuth Bearer token for outbound HTTP calls to tool/agent endpoints. Per-request tokens via `WithOAuthToken()` take priority. When set, executor requests include `Authorization: Bearer <token>`. | [orchestration/executor.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/executor.go) |
 | `TRUVAG3_TIERED_RESOLUTION_ENABLED` | `true` | **Implemented** | Enable tiered capability resolution for LLM token optimization. Uses 2-phase approach to reduce tokens by 50-75%. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_TIERED_MIN_TOOLS` | `20` | **Implemented** | Minimum tool count to trigger tiered resolution. Below this threshold, all tools are sent directly. Research-backed default. | [orchestration/tiered_capability_provider.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/tiered_capability_provider.go) |
@@ -2478,6 +2479,16 @@ To use these variables, you would need to either:
 3. Submit a PR to add explicit loading for these variables
 
 ---
+
+## PR review follow-up examples
+
+Example-owned settings are documented with the component that reads them:
+
+| Component | Settings and setup |
+| --- | --- |
+| [PR reviewer](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/README.md#evidence-and-budgets) | Model calls, evidence, replies and webhook workers |
+| [Repository tool](https://github.com/truvaagents/truva-g3/blob/main/examples/github-repository-tool/README.md#review-publication-and-discussion-limits) | Review publication and discussion pagination/bytes |
+| [DevOps Chat](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/README.md) | Chat orchestration and deployment |
 
 ## See Also
 

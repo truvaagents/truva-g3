@@ -95,6 +95,18 @@ func main() {
 	}
 }
 
+// Advertise checkpoint reads so Registry Viewer can find HITL-enabled replicas.
+func registerCheckpointReads(agent *core.BaseAgent, handler *orchestration.HITLHandler) {
+	agent.RegisterCapability(core.Capability{
+		Name: "hitl_checkpoints", Description: "List pending checkpoints",
+		Endpoint: "/hitl/checkpoints", Internal: true, Handler: handler.HandleListCheckpoints,
+	})
+	agent.RegisterCapability(core.Capability{
+		Name: "hitl_checkpoint", Description: "Get checkpoint by ID",
+		Endpoint: "/hitl/checkpoints/{id}", Internal: true, Handler: handler.HandleGetCheckpoint,
+	})
+}
+
 // runAPIMode runs HTTP API server only (no workers)
 // Workers are deployed separately with TRUVAG3_MODE=worker
 func runAPIMode(redisConnection core.RedisConnectionConfig, redisKeyspace core.RedisKeyspace, redisClient redis.UniversalClient, taskQueue *orchestration.RedisTaskQueue, taskStore *orchestration.RedisTaskStore, port int, startupStart time.Time) {
@@ -166,12 +178,7 @@ func runAPIMode(redisConnection core.RedisConnectionConfig, redisKeyspace core.R
 		}
 
 		// Query endpoints (UI polling)
-		if err := agent.HandleFunc("/hitl/checkpoints", hitlHandler.HandleListCheckpoints); err != nil {
-			log.Fatalf("Failed to register HITL checkpoints handler: %v", err)
-		}
-		if err := agent.HandleFunc("/hitl/checkpoints/", hitlHandler.HandleGetCheckpoint); err != nil {
-			log.Fatalf("Failed to register HITL checkpoint detail handler: %v", err)
-		}
+		registerCheckpointReads(agent.BaseAgent, hitlHandler)
 		// Approval/rejection commands (publishes to Redis Pub/Sub → worker's WaitForCommand)
 		if err := agent.HandleFunc("/hitl/command", hitlHandler.HandleCommand); err != nil {
 			log.Fatalf("Failed to register HITL command handler: %v", err)
@@ -604,12 +611,7 @@ func runEmbeddedMode(redisConnection core.RedisConnectionConfig, redisKeyspace c
 		if err := agent.HandleFunc("/hitl/command", hitlHandler.HandleCommand); err != nil {
 			log.Fatalf("Failed to register HITL command handler: %v", err)
 		}
-		if err := agent.HandleFunc("/hitl/checkpoints", hitlHandler.HandleListCheckpoints); err != nil {
-			log.Fatalf("Failed to register HITL checkpoints handler: %v", err)
-		}
-		if err := agent.HandleFunc("/hitl/checkpoints/", hitlHandler.HandleGetCheckpoint); err != nil {
-			log.Fatalf("Failed to register HITL checkpoint detail handler: %v", err)
-		}
+		registerCheckpointReads(agent.BaseAgent, hitlHandler)
 		if err := agent.HandleFunc("/hitl/resume/", agent.HandleHITLResume); err != nil {
 			log.Fatalf("Failed to register HITL resume handler: %v", err)
 		}

@@ -56,6 +56,7 @@ spec:
       annotations:
         prometheus.io/scrape: "false"
     spec:
+      terminationGracePeriodSeconds: 60
       serviceAccountName: default
       securityContext:
         runAsNonRoot: true
@@ -113,8 +114,17 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
+        - name: OTEL_SERVICE_NAME
+          value: "github-pr-review-agent-api"
+        - name: TRUVAG3_K8S_POD_APP_LABEL
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['app']
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "http://otel-collector.truvag3-examples:4318"
+        # The bundled Collector filters review span and event content before export.
+        - name: OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT
+          value: "128"
         resources:
           requests:
             cpu: "15m"
@@ -133,7 +143,7 @@ spec:
           failureThreshold: 3
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: http
           initialDelaySeconds: 5
           periodSeconds: 10

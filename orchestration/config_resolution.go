@@ -120,6 +120,7 @@ func NewDefaultOrchestratorConfig() *OrchestratorConfig {
 			TotalTimeout:              defaultOutboundHTTPTimeout,
 			RetryAttempts:             3,
 			RetryDelay:                2 * time.Second,
+			StepRetryMaxHintWait:      defaultStepRetryMaxHintWait,
 			CircuitBreaker:            true,
 			FailureThreshold:          5,
 			RecoveryTimeout:           30 * time.Second,
@@ -304,6 +305,9 @@ func emitConfigFallbackMetrics(diagnostics []ConfigDiagnostic) {
 }
 
 func normalizeOrchestratorConfig(config *OrchestratorConfig) {
+	if config.ExecutionOptions.StepRetryMaxHintWait == 0 {
+		config.ExecutionOptions.StepRetryMaxHintWait = defaultStepRetryMaxHintWait
+	}
 	// Zero code values are unset; negative values remain invalid for validation.
 	if resolved, err := resolveFailedOperationView(config.FailedOperationView); err == nil {
 		config.FailedOperationView = resolved
@@ -343,6 +347,9 @@ func validateOrchestratorConstructionConfig(config *OrchestratorConfig) error {
 	}
 	if config.executionCleanupTimeout <= 0 {
 		return fmt.Errorf("%w: execution.cleanup_timeout must be greater than zero", ErrInvalidOrchestratorConfig)
+	}
+	if config.ExecutionOptions.StepRetryMaxHintWait <= 0 {
+		return fmt.Errorf("%w: execution.step_retry_max_hint_wait must be greater than zero", ErrInvalidOrchestratorConfig)
 	}
 	// Legacy partial configs keep zero-as-unset for the selector. Reject a
 	// negative correction budget before any factory bootstrap or resources.
@@ -522,6 +529,7 @@ func ResolveOrchestratorConfigIdentity(config *OrchestratorConfig) (Orchestrator
 	summary["private_runtime_policy"] = map[string]interface{}{
 		"step_retry_initial_delay_ms":  config.stepRetryBackoff.InitialDelay.Milliseconds(),
 		"step_retry_max_delay_ms":      config.stepRetryBackoff.MaxDelay.Milliseconds(),
+		"step_retry_max_hint_wait_ms":  config.ExecutionOptions.StepRetryMaxHintWait.Milliseconds(),
 		"execution_store_timeout_ms":   config.executionStoreWriteTimeout.Milliseconds(),
 		"execution_cleanup_timeout_ns": config.executionCleanupTimeout.Nanoseconds(),
 	}
@@ -1139,6 +1147,9 @@ func (r *configEnvResolver) apply(config *OrchestratorConfig, includePrompt bool
 		return err
 	}
 	if err := setPositiveDuration("TRUVAG3_STEP_RETRY_MAX_DELAY", &config.stepRetryBackoff.MaxDelay); err != nil {
+		return err
+	}
+	if err := setPositiveDuration("TRUVAG3_STEP_RETRY_MAX_HINT_WAIT", &config.ExecutionOptions.StepRetryMaxHintWait); err != nil {
 		return err
 	}
 	if err := setPositiveDuration("TRUVAG3_EXECUTION_STORE_WRITE_TIMEOUT", &config.executionStoreWriteTimeout); err != nil {

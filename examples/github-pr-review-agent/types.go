@@ -1,24 +1,52 @@
 package main
 
-// ReviewPRInput is the shape of the task.Input map for "review_pr" tasks.
+import "encoding/json"
+
 type ReviewPRInput struct {
 	Owner       string `json:"owner"`
 	Repo        string `json:"repo"`
 	PullNumber  int    `json:"pull_number"`
+	ProfileID   string `json:"profile_id,omitempty"`
 	HeadSHA     string `json:"head_sha,omitempty"`
 	PostReview  bool   `json:"post_review"`
 	ReviewDepth string `json:"review_depth,omitempty"`
+	ReviewFocus string `json:"review_focus,omitempty"`
+	RequestKey  string `json:"request_key,omitempty"`
 }
 
 type ReviewFinding struct {
-	Severity   string  `json:"severity"`
-	Path       string  `json:"path"`
-	Line       int     `json:"line"`
-	Side       string  `json:"side"`
-	Claim      string  `json:"claim"`
-	Evidence   string  `json:"evidence"`
-	Suggestion string  `json:"suggestion"`
-	Confidence float64 `json:"confidence"`
+	EvidenceStatus   string        `json:"evidence_status,omitempty"`
+	Origin           string        `json:"origin,omitempty"`
+	BaseEvidence     string        `json:"base_evidence,omitempty"`
+	Sensitive        bool          `json:"sensitive,omitempty"`
+	EvidenceLineHash string        `json:"evidence_line_sha256,omitempty"`
+	Severity         string        `json:"severity"`
+	Path             string        `json:"path"`
+	Line             int           `json:"line"`
+	Side             string        `json:"side"`
+	Claim            string        `json:"claim"`
+	Evidence         string        `json:"evidence"`
+	Suggestion       string        `json:"suggestion"`
+	Confidence       float64       `json:"confidence"`
+	Inline           bool          `json:"inline"`
+	RelatedAnchor    *ReviewAnchor `json:"related_anchor,omitempty"`
+}
+
+// ReviewAnchor identifies a related changed line without replacing the finding's location.
+type ReviewAnchor struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Side      string `json:"side"`
+	Evidence  string `json:"evidence"`
+	Rationale string `json:"rationale,omitempty"`
+}
+
+// FindingRejection identifies one rejected candidate. Accepted findings retain their verification status.
+type FindingRejection struct {
+	Path   string `json:"path"`
+	Line   int    `json:"line,omitempty"`
+	Side   string `json:"side,omitempty"`
+	Reason string `json:"reason"`
 }
 
 type SkippedFile struct {
@@ -26,64 +54,111 @@ type SkippedFile struct {
 	Reason string `json:"reason"`
 }
 
+// ReviewTaskResult describes review coverage and GitHub publication. The
+// enclosing task tracks execution. A completed task can have Status "partial"
+// and PostStatus "skipped". A PostStatus of "unknown" calls for publication
+// reconciliation.
 type ReviewTaskResult struct {
-	Status     string `json:"status"` // task lifecycle: "completed" | "stub" | error string
-	Owner      string `json:"owner"`
-	Repo       string `json:"repo"`
-	PullNumber int    `json:"pull_number"`
-	HeadSHA    string `json:"head_sha"`
-	Decision   string `json:"decision"` // COMMENT | REQUEST_CHANGES
-	Summary    string `json:"summary"`
-	// PostStatus distinguishes the three terminal posting outcomes so
-	// operators don't have to infer from an empty GitHubReviewURL whether
-	// posting was skipped by policy or attempted-and-failed:
-	//   "skipped" — gates blocked posting (dry-run, kill-switch, throttle,
-	//               policy mismatch, etc.); GitHub was not contacted.
-	//   "posted"  — review successfully created on GitHub; URL is set.
-	//   "failed"  — posting was attempted but failed; URL is empty.
-	PostStatus      string          `json:"post_status"`
-	Findings        []ReviewFinding `json:"findings"`
-	SkippedFiles    []SkippedFile   `json:"skipped_files,omitempty"`
-	GitHubReviewURL string          `json:"github_review_url,omitempty"`
+	SecurityReviewID           string             `json:"security_review_id,omitempty"`
+	OrchestrationIDs           []string           `json:"orchestration_ids,omitempty"`
+	ModelCalls                 int                `json:"model_calls,omitempty"`
+	Status                     string             `json:"status"`
+	Owner                      string             `json:"owner"`
+	Repo                       string             `json:"repo"`
+	PullNumber                 int                `json:"pull_number"`
+	HeadSHA                    string             `json:"head_sha"`
+	Decision                   string             `json:"decision"`
+	Summary                    string             `json:"summary"`
+	SummaryStatus              string             `json:"summary_status,omitempty"`
+	SummaryError               string             `json:"summary_error,omitempty"`
+	PostStatus                 string             `json:"post_status"`
+	PostError                  string             `json:"post_error,omitempty"`
+	Findings                   []ReviewFinding    `json:"findings"`
+	PreviouslyReportedFindings int                `json:"previously_reported_findings,omitempty"`
+	RejectedFindings           []FindingRejection `json:"rejected_findings,omitempty"`
+	SkippedFiles               []SkippedFile      `json:"skipped_files,omitempty"`
+	GitHubReviewURL            string             `json:"github_review_url,omitempty"`
+	ReviewID                   int64              `json:"review_id,omitempty"`
+	// Payload is rendered once, retained before sending, and reused unchanged on publish/reconcile.
+	Payload           CreatePRReviewRequest `json:"publication_payload"`
+	DependencyReports []DependencyReport    `json:"dependency_reports,omitempty"`
 }
 
-// PRBundleManifest mirrors the github-tool get_pr_bundle response.
+type RepositoryProfile struct {
+	RepositoryID  int64  `json:"repository_id"`
+	ID            string `json:"profile_id"`
+	Version       string `json:"profile_version"`
+	Repository    string `json:"repository"`
+	ReviewEnabled bool   `json:"pr_review_enabled"`
+}
+
 type PRBundleManifest struct {
-	BundleID     string             `json:"bundle_id"`
-	Owner        string             `json:"owner"`
-	Repo         string             `json:"repo"`
-	PullNumber   int                `json:"pull_number"`
-	BaseSHA      string             `json:"base_sha"`
-	HeadSHA      string             `json:"head_sha"`
-	Title        string             `json:"title"`
-	Author       string             `json:"author"`
-	ChangedFiles []ChangedFileEntry `json:"changed_files"`
-	Comments     []ExistingComment  `json:"comments,omitempty"`
+	InventoryIncomplete bool
+	ObservedSources     []observedSource
+	Profile             RepositoryProfile
+	Owner               string
+	Repo                string
+	PullNumber          int
+	BaseSHA             string
+	HeadSHA             string
+	MergeBaseSHA        string
+	Title               string
+	Body                string
+	State               string
+	ChangedFiles        []ChangedFileEntry
+	Comments            []ExistingComment
+	DirectHeadParent    string
+	ContextFiles        []ChangedFileEntry
+	Gaps                []SkippedFile
 }
 
 type ChangedFileEntry struct {
-	Path            string   `json:"path"`
-	Status          string   `json:"status"`
-	Additions       int      `json:"additions"`
-	Deletions       int      `json:"deletions"`
-	PatchArtifactID string   `json:"patch_artifact_id,omitempty"`
-	FileArtifactID  string   `json:"file_artifact_id,omitempty"`
-	IsGenerated     bool     `json:"is_generated"`
-	IsLockfile      bool     `json:"is_lockfile"`
-	RiskHints       []string `json:"risk_hints,omitempty"`
+	Path          string  `json:"path"`
+	PreviousPath  string  `json:"previous_path"`
+	Status        string  `json:"status"`
+	Additions     int     `json:"additions"`
+	Deletions     int     `json:"deletions"`
+	Patch         *string `json:"patch"`
+	PatchComplete bool    `json:"patch_complete"`
+	BlobSHA       string  `json:"blob_sha"`
+	IsGenerated   bool
+	IsLockfile    bool
+	RiskHints     []string
+	Source        string
+	Before        string
+	SourceRead    bool
+	BeforeRead    bool
 }
 
 type ExistingComment struct {
-	ID   int64  `json:"id"`
-	Path string `json:"path,omitempty"`
-	Line int    `json:"line,omitempty"`
-	Body string `json:"body"`
-	User string `json:"user"`
+	Path            string `json:"path"`
+	Line            int    `json:"line"`
+	Body            string `json:"body"`
+	ID              int64  `json:"id"`
+	ReviewID        int64  `json:"review_id"`
+	OriginalLine    int    `json:"original_line"`
+	OriginalCommit  string `json:"original_commit_sha"`
+	Commit          string `json:"commit_sha"`
+	Side            string `json:"side"`
+	ConfirmedPoster string `json:"confirmed_poster"`
 }
 
-// ReviewShard is a worker-local planning unit.
 type ReviewShard struct {
 	Description   string
 	Files         []ChangedFileEntry
 	TokenEstimate int
+	Context       string
+	StartLine     int
+	EndLine       int
+}
+
+type DependencyReport struct {
+	Path        string             `json:"path"`
+	Head        json.RawMessage    `json:"head,omitempty"`
+	Base        json.RawMessage    `json:"merge_base,omitempty"`
+	Limitations []string           `json:"limitations,omitempty"`
+	HeadScope   string             `json:"head_scope,omitempty"`
+	BaseScope   string             `json:"base_scope,omitempty"`
+	Changes     []DependencyChange `json:"changes,omitempty"`
+	Counts      map[string]int     `json:"counts,omitempty"`
 }

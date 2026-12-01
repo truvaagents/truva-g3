@@ -1,0 +1,17 @@
+**
+!core/go.mod
+!core/go.sum
+!core/**/*.go
+!resilience/go.mod
+!resilience/go.sum
+!resilience/**/*.go
+!telemetry/go.mod
+!telemetry/go.sum
+!telemetry/**/*.go
+!examples/github-repository-tool/go.mod
+!examples/github-repository-tool/go.sum
+!examples/github-repository-tool/*.go
+!examples/github-repository-tool/internal/reviewcontract/*.go
+!examples/github-repository-tool/profiles/read-only.json
+!examples/github-repository-tool/profiles/repositories.json
+!examples/github-repository-tool/profiles/retail-bot.json

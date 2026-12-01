@@ -551,8 +551,9 @@ context; it does not set current identity or add parent baggage. At managed
 orchestration entry, the child establishes its own request identity and clears
 inherited step/phase/plan context. The shared distributed trace remains intact.
 Parent IDs appear on the child request span and start log, not as metric labels
-or fields copied into each LLM interaction. Existing HTTP server span attributes
-continue describing transport correlation. Existing LLM fields and opt-in
+or fields copied into each LLM interaction. HTTP server span attributes
+describe transport correlation. The orchestrator leaves enclosing span
+attributes to the transport or application that created the span. Existing LLM fields and opt-in
 payload capture remain compatible; per-interaction `trace_id` is additive, and
 request-local ownership remains unchanged.
 
@@ -814,33 +815,55 @@ identity follows the resolution documented above. The built-in sampler remains
 
 ### Metric Type Mapping
 
-TruvaG3 automatically maps metric names to appropriate OpenTelemetry instrument types:
+The simple emission API routes through `RecordMetric`, which infers the
+instrument type from a metric-name **prefix or suffix**, not an arbitrary
+substring. Timing matches take precedence, and unmatched names become
+histograms. The helper name (`Counter` versus `Histogram`) and declaration
+`Type` metadata do not override this routing. For domain-prefixed counters,
+use a `.total` or `_total` suffix and verify the actual exported instrument.
 
 | TruvaG3 API | Naming Pattern | OTEL Instrument | Use Case |
 |------------|----------------|-----------------|----------|
-| `Counter()` | `*count*`, `*total*`, `*errors*` | Counter (monotonic) | Cumulative counts |
-| `Histogram()` | `*duration*`, `*latency*`, `*time*` | Histogram | Latency distributions |
-| `Gauge()` | `*gauge*`, `*current*`, `*active*` | Histogram (as proxy) | Current values |
+| `Counter()` | starts/ends with `count`, `total`, `errors` or `success` | Counter (monotonic) | Cumulative counts |
+| `Histogram()` | starts/ends with `duration`, `latency` or `time`; or unmatched | Histogram | Latency distributions |
+| `Gauge()` | starts/ends with `gauge`, `current`, `size` or `queue` | Histogram (as proxy) | Current values |
 
-**Implementation** (`telemetry/otel.go:132-158`):
+`Gauge()` first records an unlabeled histogram observation, then calls `Emit`
+with the supplied labels. With telemetry initialized:
 
-```go
-func (o *OTelProvider) RecordMetric(name string, value float64, labels map[string]string) {
-    // Heuristic-based routing
-    switch {
-    case contains(name, "duration", "latency", "time"):
-        o.metrics.RecordHistogram(ctx, name, value, attrs...)
-    case contains(name, "count", "total", "errors"):
-        o.metrics.RecordCounter(ctx, name, int64(value), attrs...)
-    case contains(name, "gauge", "current", "size"):
-        o.metrics.RecordHistogram(ctx, name, value, attrs...)
-    default:
-        o.metrics.RecordHistogram(ctx, name, value, attrs...)
-    }
-}
+| Name routes to | Result |
+| --- | --- |
+| Histogram, with labels | One unlabeled and one labeled observation |
+| Histogram, without labels | Two observations in the same series |
+| Counter | May create both histogram and counter instruments |
+
+Declare metrics in package `init()`, before `Initialize` processes them.
+Constructor-time declarations are too late for that pass. Processing a declaration
+records zero to create the instrument, including a zero sample for a histogram.
+
+Declaration metadata does not configure every SDK property. Keep units in names,
+such as `_duration_ms`, and check the exported type, values and histogram settings.
+
+**Routing outline** (see `OTelProvider.RecordMetric` in `telemetry/otel.go`):
+
+```text
+timing prefix/suffix -> histogram
+counter prefix/suffix -> monotonic counter
+gauge-like prefix/suffix -> histogram proxy
+otherwise -> histogram
 ```
 
-**Why Histograms for Gauges?**: OpenTelemetry Gauges require callback functions. Using Histograms for gauge-like metrics provides simpler API while maintaining semantic correctness for most use cases.
+```go
+// Names, not helper names, determine exported types.
+telemetry.Counter("review.findings.total", "severity", "high")      // Counter: +1
+telemetry.Histogram("review.duration_ms", 125, "status", "success") // Histogram
+telemetry.Counter("review.findings")                                // Histogram sample of 1; avoid for counts.
+```
+
+
+Gauge-like values in this implementation are histogram observations. They
+describe a distribution over the collection interval, so queries must not treat
+their sum or count as the current value.
 
 ---
 

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2045,19 +2046,27 @@ func handleHITLResume(w http.ResponseWriter, r *http.Request) {
 
 // getAgentAddress looks up an agent's HTTP address from the service discovery registry.
 func getAgentAddress(agentName string) (string, error) {
+	svc, err := getRegisteredAgent(agentName)
+	if err != nil {
+		return "", err
+	}
+	if svc.Address == "" || svc.Port == 0 {
+		return "", fmt.Errorf("agent %q found in registry but has no address/port", agentName)
+	}
+	return viewerProtection.agentOrigin(svc.Address, svc.Port)
+}
+
+func getRegisteredAgent(agentName string) (ServiceInfo, error) {
 	services, err := getRedisServices()
 	if err != nil {
-		return "", fmt.Errorf("failed to query service registry: %w", err)
+		return ServiceInfo{}, fmt.Errorf("failed to query service registry: %w", err)
 	}
 	for _, svc := range services {
-		if svc.Name == agentName {
-			if svc.Address == "" || svc.Port == 0 {
-				return "", fmt.Errorf("agent %q found in registry but has no address/port", agentName)
-			}
-			return viewerProtection.agentOrigin(svc.Address, svc.Port)
+		if svc.Type == string(core.ComponentTypeAgent) && svc.Name == agentName {
+			return svc, nil
 		}
 	}
-	return "", fmt.Errorf("agent %q not found in service registry — it may be offline or not yet registered", agentName)
+	return ServiceInfo{}, fmt.Errorf("agent %q not found in service registry — it may be offline or not yet registered", agentName)
 }
 
 // ============================================================================
@@ -3489,9 +3498,19 @@ func getMockExecution(requestID string) *StoredExecution {
 // Replace direct Redis access with HTTP delegation to each agent's /hitl/checkpoints endpoints.
 // ============================================================================
 
-// getAgentHITLCheckpointSummaries fans out GET /hitl/checkpoints to all registered
-// agents and merges the results. Unavailable agents are skipped gracefully.
-// Only agents (type="agent") are queried — tools do not have HITL endpoints.
+const (
+	hitlCheckpointCollection = "/hitl/checkpoints"
+	hitlCheckpointDetail     = "/hitl/checkpoints/{id}"
+)
+
+func advertisesHITLRead(svc ServiceInfo, endpoint string) bool {
+	return svc.Type == string(core.ComponentTypeAgent) && slices.ContainsFunc(svc.Capabilities, func(cap Capability) bool {
+		return cap.Endpoint == endpoint
+	})
+}
+
+// getAgentHITLCheckpointSummaries queries agents advertising the checkpoint
+// collection and merges the results. Unavailable agents are skipped.
 //
 // Results are deduplicated by CheckpointID — multiple agents can legitimately
 // return the same checkpoint when they share a Redis pending index (e.g.,
@@ -3506,16 +3525,20 @@ func getAgentHITLCheckpointSummaries(ctx context.Context) ([]HITLCheckpointSumma
 	var all []HITLCheckpointSummary
 	seen := make(map[string]bool)
 	for _, svc := range services {
-		if svc.Address == "" || svc.Port == 0 || svc.Type != "agent" {
+		if svc.Address == "" || svc.Port == 0 || !advertisesHITLRead(svc, hitlCheckpointCollection) {
 			continue
 		}
 		agentURL, err := viewerProtection.agentOrigin(svc.Address, svc.Port)
 		if err != nil {
 			continue
 		}
-		resp, err := doHITLGet(ctx, agentURL+"/hitl/checkpoints")
+		resp, err := doHITLGet(ctx, agentURL+hitlCheckpointCollection)
 		if err != nil {
 			log.Printf("Warning: could not reach agent %s for HITL checkpoints: %v", svc.Name, err)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			closeHTTPBody(resp.Body)
 			continue
 		}
 		var result struct {
@@ -3542,16 +3565,15 @@ func getAgentHITLCheckpointSummaries(ctx context.Context) ([]HITLCheckpointSumma
 	return all, nil
 }
 
-// getAgentHITLCheckpoint fans out GET /hitl/checkpoints/{id} to all registered agents
-// and returns the first successful response. Returns "not found" error if no agent has it.
-// Only agents (type="agent") are queried — tools do not have HITL endpoints.
+// getAgentHITLCheckpoint returns the first successful response from an agent
+// advertising the checkpoint detail endpoint.
 func getAgentHITLCheckpoint(ctx context.Context, checkpointID string) (*HITLCheckpoint, error) {
 	services, err := getRedisServices()
 	if err != nil {
 		return nil, err
 	}
 	for _, svc := range services {
-		if svc.Address == "" || svc.Port == 0 || svc.Type != "agent" {
+		if svc.Address == "" || svc.Port == 0 || !advertisesHITLRead(svc, hitlCheckpointDetail) {
 			continue
 		}
 		agentURL, err := viewerProtection.agentOrigin(svc.Address, svc.Port)
@@ -3581,9 +3603,8 @@ func getAgentHITLCheckpoint(ctx context.Context, checkpointID string) (*HITLChec
 	return nil, fmt.Errorf("checkpoint not found: %s", checkpointID)
 }
 
-// getAgentHITLCheckpointsByRequestID fans out GET /hitl/checkpoints?request_id={id}
-// to all registered agents and merges results, deduplicating by CheckpointID.
-// Only agents (type="agent") are queried — tools do not have HITL endpoints.
+// getAgentHITLCheckpointsByRequestID queries agents advertising the checkpoint
+// collection and merges results by CheckpointID.
 //
 // The fan-out is parallelized with errgroup + bounded concurrency (16) so
 // wall-clock latency is O(per-call × ceil(N/16)) instead of O(N × per-call).
@@ -3604,7 +3625,7 @@ func getAgentHITLCheckpointsByRequestID(ctx context.Context, requestID string) (
 	g.SetLimit(16) // Bounded concurrency — avoids saturating the viewer's socket pool at large agent counts.
 
 	for _, svc := range services {
-		if svc.Address == "" || svc.Port == 0 || svc.Type != "agent" {
+		if svc.Address == "" || svc.Port == 0 || !advertisesHITLRead(svc, hitlCheckpointCollection) {
 			continue
 		}
 		g.Go(func() error {
@@ -3612,7 +3633,7 @@ func getAgentHITLCheckpointsByRequestID(ctx context.Context, requestID string) (
 			if err != nil {
 				return nil
 			}
-			resp, err := doHITLGet(ctx, agentURL+"/hitl/checkpoints?request_id="+url.QueryEscape(requestID))
+			resp, err := doHITLGet(ctx, agentURL+hitlCheckpointCollection+"?request_id="+url.QueryEscape(requestID))
 			if err != nil {
 				return nil // swallow per-agent failures, same as the sequential implementation
 			}

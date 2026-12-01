@@ -42,7 +42,7 @@ Before running this example in your local machine, ensure you have the following
 
 > **Note:** This agent serves as the backend for the [chat-ui](../chat-ui/) example (the DevOps view is at `http://chat.localhost/devops.html`). The chat-ui provides a web interface that connects to this agent's SSE streaming API. While the agent can be used standalone via its REST API, the chat-ui offers a convenient way to interact with it.
 
-> **Important:** The devops-chat-agent requires [tools to be deployed](#required-tools-and-agents) (devops-tool, devops-observability-tool, prometheus-query-tool, jira-tool, slack-tool, etc.) to function. You can deploy tools before or after the agent, but the agent won't be able to answer queries until tools are running.
+> **Important:** Deploy the [tools](#required-tools-and-agents) needed for your task. Cluster operations use devops-tool and observability tools; Jira and Slack are needed only for their respective workflows. For PR reviews alone, follow the [PR review stack setup](../github-pr-review-agent/README.md#how-to-run-this-example); that workflow does not require Jira, Slack or cluster-management tools.
 
 ### Quick Start (Recommended)
 
@@ -91,7 +91,7 @@ cd ../system-utilities-tool && ./setup.sh deploy && cd ../devops-chat-agent
 4. Recreates or updates agent-owned skills, then deploys the agent (this script does **not** deploy `chat-ui`)
 5. Configures Ingress routes, verifies services, and prints their URLs
 
-> **Note:** All services are accessible via `*.localhost` hostnames through the NGINX Ingress Controller. No port-forwarding is needed. On macOS/Linux, `*.localhost` resolves to `127.0.0.1` automatically ([RFC 6761](https://tools.ietf.org/html/rfc6761)). This is the same pattern used in production with real DNS on EKS/GKE/AKS.
+> **Note:** The URLs below use `*.localhost` ingress names. On systems that do not resolve these names, add the required hostnames to the hosts file as described in [Getting Started](../../GETTING_STARTED.md#verify-your-setup). Tools without ingress use their own setup script's forwarding command.
 
 **What you need to do separately:**
 - Deploy tools using each tool's setup script (Step 3 above).
@@ -112,7 +112,8 @@ Once complete, access the application at:
 
 ### Step-by-Step Deployment
 
-If you prefer to understand each step or need more control:
+If you prefer to understand each step or need more control, start at the
+repository root. After Step 1, keep the terminal in `examples/devops-chat-agent`.
 
 #### Step 1: Create the Kubernetes Cluster
 
@@ -160,13 +161,14 @@ cd ../agentic-memory-tool && ./setup.sh deploy && cd ../devops-chat-agent       
 #### Step 4: Deploy the Chat Agent
 
 ```bash
-cd examples/devops-chat-agent
+# Continue in examples/devops-chat-agent; preserve existing configuration.
+if [ ! -f .env ]; then cp .env.example .env; fi
+```
 
-# Create .env from example and configure your API key
-cp .env.example .env
-# Edit .env and set your AI provider key(s) — the variables are already
-# uncommented in .env.example, just paste values after the `=`.
+Edit `.env` and set a provider key before continuing. Leave unused providers
+blank; remove the leading `#` when using a commented-out provider setting.
 
+```bash
 # Build the image and deploy in one step.
 # (`./setup.sh deploy` runs build_docker → load_to_kind → deploy_k8s;
 #  there is no separate "deploy only, skip build" subcommand.)
@@ -370,28 +372,32 @@ Stateless one-shot orchestration endpoint mounted by `orchestration.RegisterSche
 
 ### `GET /health`
 
-Health check endpoint.
+Process liveness only: returns `200` with `status`, `service`, and
+`orchestrator_initialized`. It performs no discovery, model, or session-store
+calls, so a failed dependency cannot trigger liveness restarts.
 
-**Response:**
-```json
-{
-  "status": "healthy",
-  "timestamp": 1716220800,
-  "service": "devops-chat-agent",
-  "redis": "healthy",
-  "ai_provider": "connected",
-  "orchestrator": {
-    "status": "active",
-    "total_requests": 10,
-    "successful_requests": 9,
-    "failed_requests": 1,
-    "average_latency_ms": 842
-  },
-  "active_sessions": 3
-}
-```
+### `GET /ready`
 
-The handler downgrades `status` to `degraded` and returns `503` when Redis discovery is unavailable. `orchestrator` is the string `"initializing"` (not an object) until the background goroutine in `main.go` finishes wiring Discovery → orchestrator. HITL state is **not** reported here; check `/hitl/checkpoints` if you need to see whether the controller has pending decisions.
+Returns `200` only after orchestration initializes and the session-store probe
+succeeds; otherwise returns `503`. `TRUVAG3_DEVOPS_CHAT_READINESS_TIMEOUT`
+(default `2s`, positive and at most `2s`) bounds the response below the manifest's
+three-second probe timeout. At most one underlying probe can remain in flight
+when a Redis command ignores cancellation. The framework owns CORS for both
+probe and chat routes.
+
+Discovery-dependent orchestration initializes through a registered
+`core.Runnable`. Shutdown cancels initialization, rejects late instances, drains
+orchestrator/debug recordings, and releases owned clients. HTTP/runnable drain
+timeouts report incomplete draining; they do not force active work to stop.
+`TRUVAG3_HTTP_SHUTDOWN_TIMEOUT` also budgets owned recording drains. The manifest
+allows 90 seconds for HTTP/runnable shutdown, recording drains and telemetry
+flush; keep that budget aligned when overriding the shutdown settings.
+
+Chat adapter metrics are `chat.requests.total` and `chat.request.duration_ms`,
+labelled only by bounded `operation` and `status`. Declarations run before
+telemetry initialization, and the owning HTTP/SSE adapter records each call once,
+including early failure and failed final delivery. The source includes an OTLP
+export fixture checking counter values and histogram observations.
 
 ### `GET /discover`
 
@@ -400,6 +406,13 @@ List available tools discovered by the orchestrator.
 ---
 
 ## Configuration
+
+`TRUVAG3_DEVOPS_MODEL_REVIEW_SUMMARIES=true` opts this deployment into
+model-written repository and dependency review reports. Each specialist's
+latest verified report uses its own synthesis slot, and chat holds the answer
+until validation completes. If a current check returns an unusable receipt or the required reports cannot fit, the live
+request returns a reporting error and its verified results remain in the
+execution record. The default uses the existing review renderer.
 
 ### Environment Variables
 
@@ -443,13 +456,17 @@ framework defaults. The supplied `.env.example` sets:
 | `TRUVAG3_ITERATIVE_PHASE_TIMEOUT` | `21m` | Phase budget covering selection/planning and execution |
 | `TRUVAG3_HTTP_WRITE_TIMEOUT` | `23m` | Server response-write budget |
 
-With these settings, a delegated orchestrator call receives up to **19 minutes**
-(`14m + 5m`). A 21-minute phase leaves two minutes of planning headroom before
-that full call allowance; slower planning leaves less time. Ordinary tools use
-the shared HTTP timeout and enclosing context rather than a separate step
-deadline. Earlier caller deadlines still win, and the server write budget
-is shared across the request's phases and response work. Socket write timeouts
-do not provide durable execution or guarantee that remote effects were undone.
+With these settings:
+
+| Boundary | Time available |
+| --- | --- |
+| Delegated orchestrator call | Up to **19 minutes**: `14m` execution + `5m` approval allowance |
+| Planning before a full delegated call | Two minutes within the 21-minute phase; slower planning reduces execution time |
+| Ordinary tool call | Shared HTTP timeout and the enclosing request deadline |
+| Full server response | Write budget shared by all phases and response work |
+
+An earlier caller deadline takes precedence. A socket write timeout does not
+make execution durable or prove that remote changes were undone.
 
 After a timeout-only configuration edit, use `./setup.sh rollout`. A code change
 requires `./setup.sh rebuild`. Check the agent's `Orchestrator initialized
@@ -461,7 +478,7 @@ that the downstream service is unhealthy.
 
 ### Agent Skills
 
-The agent code explicitly binds three reusable packages:
+The agent code explicitly binds five reusable packages:
 
 - `devops/kubernetes-safety` — `always` and required; reinforces evidence-first
   Kubernetes investigation and preserves HITL authority for mutations.
@@ -469,6 +486,18 @@ The agent code explicitly binds three reusable packages:
   correlation guidance only when the request needs it.
 - `devops/infrastructure-change-documentation` — `auto`; produce concise
   change records and include links returned by incident systems.
+- `security/dependency-vulnerability-report` — `auto`; guides vulnerability
+  reports through the independent `dependency-review-agent` for repositories,
+  manifests and revision comparisons. Named package/version queries can use
+  `dependency-advisory-tool` directly. Combined repository requests invoke both
+  security and dependency specialists; each owns its progress and coverage.
+  Chat renders only the latest cumulative report per scan and retains the owning
+  capability for continuation.
+- `code-review/pull-request-review` — `auto`; guides pull request reviews and
+  posts one grouped review only when the request asks to post. Needs
+  [`github-repository-tool`](../github-repository-tool/)
+  with `allow_pr_review` set on the profile. An explicit request to post invokes
+  the reviewer under repository policy without an additional PR approval gate.
 
 `setup.sh deploy`, `rebuild`, and `rollout` discover, validate, and
 conditionally publish the JSON packages under
@@ -488,16 +517,17 @@ agent:
 ./setup.sh skills-sync   # Create/update packages, then verify them
 ```
 
-`skills-sync` skips equivalent content and publishes changed behavior as the
-next immutable version. It never clears the shared skill store.
-If the management host uses another address, set the setup-only
-`TRUVAG3_SKILLS_API_URL` to the full `/api/v1/skills` base URL.
-Set `TRUVAG3_SKIP_SKILLS_SYNC=true` when the setup host intentionally cannot
-reach that API. This skips only automatic deployment synchronization;
-`skills-sync` and `skills-check` remain strict and return a non-zero status on
-failure or drift.
-Code owns the default bindings; `TRUVAG3_SKILL_BINDINGS_JSON` is an explicit complete
-deployment replacement, never a replica-local merge.
+`skills-sync` skips unchanged content and publishes changes as a new immutable
+version. It never clears the shared skill store.
+
+| Setting | Purpose |
+| --- | --- |
+| `TRUVAG3_SKILLS_API_URL` | Setup-only override for the full management API URL ending in `/api/v1/skills` |
+| `TRUVAG3_SKIP_SKILLS_SYNC=true` | Skip automatic deployment sync when the setup host cannot reach the API |
+| `TRUVAG3_SKILL_BINDINGS_JSON` | Replace the complete default binding list; does not merge per replica |
+
+Explicit `skills-sync` and `skills-check` commands remain strict. They return a
+non-zero exit status on failure or drift, even when automatic sync is skipped.
 
 Every request performs one batched binding resolution and pins exact versions.
 Later phases re-evaluate activation/resource relevance but never switch the
@@ -901,12 +931,42 @@ For infrastructure setup details, see [k8-deployment/README.md](../k8-deployment
 
 ### Streaming connection lifecycle
 
-Established SSE responses send an initial comment heartbeat and another every
-20 seconds during quiet work. Comments keep the transport active without adding
-chat events. Frame writes are serialized; a write/flush failure cancels the
-request, and request cleanup stops and joins the heartbeat worker. Heartbeats do
-not extend execution deadlines or guarantee recovery from a blocked network write.
-Resumed approval streams retain terminal notifications until durable
-finalization. A final delivery failure after completed effects does not make the
-approved work automatically executable again. Validation/claim rejection before
-stream establishment still returns its ordinary JSON HTTP error.
+| Streaming event | Behavior |
+| --- | --- |
+| Connection established | Send a comment heartbeat, then another every 20 seconds during quiet work. These are not chat events. |
+| Frame writes | Serialize writes so frames do not overlap. |
+| Write or flush fails | Cancel the request. Cleanup stops and waits for the heartbeat worker. |
+| Resumed approval completes | Keep final notifications until completion is saved durably. Failed delivery does not automatically permit the completed action to run again. |
+| Validation or claim fails before streaming | Return the normal JSON HTTP error. |
+
+Heartbeats do not extend execution deadlines or guarantee recovery from a blocked
+network write.
+
+### Dedicated PR reviewer
+
+Standalone source security scans use the public capabilities of
+`security-review-agent`. For example, ask “Scan src/your-file on main in
+your-org/your-repository for security issues” or “Run a security scan on PR 12 in
+your-org/your-repository.” Replace the target with one authorized by the
+repository tool. Both return findings and coverage in chat.
+
+General PR review and posting requests delegate to
+[GitHub PR Review Agent](../github-pr-review-agent/README.md). Deploy the reviewer
+and its required tools before using the review skill. Its
+[end-to-end setup](../github-pr-review-agent/README.md#first-review-and-publication)
+covers a first draft, publication and how to verify the result on GitHub.
+
+| Request | Capability selected by DevOps |
+| --- | --- |
+| Draft a review | `review_pull_request` |
+| Review and post | `review_and_comment_pull_request` |
+| Post a saved draft | `publish_pull_request_review` |
+
+Review and comment assessments finish in the same call or return an explicit
+error. The skill does not submit or poll asynchronous tasks. Raw
+`create_pull_request_review` is excluded from the planner so DevOps does not
+rewrite comments from shortened source context.
+
+Existing same-backend sequencing instructions remain in place. PR review and
+posting add no HITL-sensitive capabilities; other configured DevOps approval
+rules still apply.

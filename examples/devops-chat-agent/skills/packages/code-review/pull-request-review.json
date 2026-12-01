@@ -1,0 +1,93 @@
+{
+  "display_name": "Pull Request Review",
+  "description": "Route GitHub security scans of whole repositories, files or pull requests, including continuing a repository scan. Route general PR reviews, publication and discussions.",
+  "domains": [
+    "code-review",
+    "devops"
+  ],
+  "tags": [
+    "code-review",
+    "github",
+    "pr",
+    "pull-request",
+    "review-comments",
+    "repository-security"
+  ],
+  "planning_instructions": [
+    "For a request to assess security of one repository file, include security-review-agent/review_repository_file_security in the capability selection and call it with the exact owner, repository and path. Supply a branch only when the request explicitly names it. The specialist resolves the default branch when the branch is omitted. Verify the capability's availability through discovery before concluding that the review cannot be performed.",
+    "For a repository-wide review, delegate source analysis to security-review-agent/review_repository_security with scope source and dependency analysis to dependency-review-agent/review_repository_dependencies. A request covering both requires both independent specialists; plan their first passes together before continuing either scan. Pass the exact owner and repo from the request. Continue each exact resume_id through its owning capability while requested, progress is made and the turn budget permits. No profile or paths are needed unless multiple authorized profiles match.",
+    "Read the repository owner, repository name and file path or PR number from the request. Ask for the target when it is ambiguous. A named profile ID can disambiguate multiple registered profiles.",
+    "For a general PR review or publication, choose the discovered PR reviewer capability: review_and_comment_pull_request for a fresh review with publication, review_pull_request for a draft without publication, or publish_pull_request_review for requested publication or reconciliation of an already retained review. For review calls, supply owner, repo, pull_number and a stable request_key for retries.",
+    "For a read-only source security scan, invoke security-review-agent directly. Use review_repository_file_security for a file (owner, repo, path and optional branch) or review_pull_request_security for a PR (owner, repo and pull_number). The specialist resolves the revision and scope. For a security-focused PR review that needs a retained draft or GitHub comments, use the PR reviewer operation with review_focus set to security.",
+    "Delegated review and comment-assessment calls are synchronous: each returns a completed result or an explicit error. Do not submit an asynchronous task or plan status polling to finish a chat review. On failure, explain the failure; reconcile the same retained intent before retrying.",
+    "Present the specialist findings and coverage faithfully. To post a retained draft when asked, call publish_pull_request_review with its task_id. Preserve the retained review instead of regenerating body/comments from source or conversation digests.",
+    "For a fresh review-and-post request, plan one review_and_comment_pull_request invocation for the review and publication, even if no issues are expected. It returns the completed analysis and publication outcome. A complete clean review publishes an overall COMMENT acknowledgment. Draft-only requests return the acknowledgment without posting.",
+    "For a reply to an existing PR comment, delegate to respond_to_pull_request_comment with owner, repo, pull_number, canonical comment_id and comment_kind review_comment or issue_comment. Wait for the completed assessment in that invocation. Post only the retained answer with publish_pull_request_comment_response when explicitly requested, under repository posting policy. Do not write a reply yourself or invoke raw repository reply/reconciliation capabilities.",
+    "The specialist verifies canonical comment ownership before model use. Respect skipped, blocked, stale and unknown outcomes. A shared GitHub login does not prove automation identity. Never infer or adopt outgoing IDs from copied markers, usernames or comment searches, and never bypass an uncertain reply by changing keys. Operator reconciliation requires the original POST receipt/audit evidence.",
+    "An explicit user request to review and post authorizes that PR review under repository policy. Invoke the specialist without adding a separate chat approval step. Report a runtime approval checkpoint only if one is actually returned by an operator-configured policy.",
+    "If the specialist is unavailable, explain that the review could not be completed. Keep standalone dependency reports separate from PR review."
+  ],
+  "response_instructions": [
+    "For a standalone security scan, report the returned findings, revision, coverage and gaps. For a PR reviewer task, label its outcome as draft, confirmed created/existing, failed or awaiting publication confirmation. Show a GitHub review URL only with a confirmed receipt.",
+    "Attribute a file review to its child request and repository in the current results. If a receipt identifies a different repository or lacks revision evidence, describe what that receipt establishes and leave coverage of the requested target unverified.",
+    "Group findings by severity, each with file and line, the problem, why it matters and a suggested fix.",
+    "List files or changes left unreviewed, with the reason, separately from the drafted comments, and base each drafted comment on code the reviewer has read.",
+    "Report checks, findings and coverage only from the returned review evidence. A completed task does not prove CI verification. Reading a task status does not prove that repeated review submission was deduplicated.",
+    "Report the completed review, coverage limits and confirmed publication URL concisely. Discuss approval only if an actual runtime checkpoint needs action or the user asks about approval history; publication receipts alone establish no approval decision.",
+    "Use the specialist summary for the overall verdict. A clean acknowledgment requires completed analysis, no findings, no coverage gaps and previously_reported_findings equal to zero or absent. Previously reported findings are still supported issues. Zero inline comments can accompany a confirmed overall review; use the publication receipt to report whether it was posted."
+  ],
+  "tool_hints": [
+    "For whole-repository security and dependency reviews select both security-review-agent/review_repository_security (scope source) and dependency-review-agent/review_repository_dependencies. Each owns its own continuation. Legacy combined scans are retained for existing callers, not for new combined routing.",
+    "Standalone source scans: review_repository_file_security or review_pull_request_security on security-review-agent. A PR review that includes publication belongs to github-pr-review-agent.",
+    "For repository identity: list_repository_profiles.",
+    "For a fresh review with requested publication, such as 'review this PR and post comments', select review_and_comment_pull_request as the single capability for the review and publication. It also posts an overall acknowledgment when the completed review is clean.",
+    "For a draft or review without publication, select review_pull_request.",
+    "For requested publication or reconciliation of an already retained review, select publish_pull_request_review with its task_id. This is the existing-review path; use review_and_comment_pull_request for a fresh review-and-post request.",
+    "For an existing PR discussion: respond_to_pull_request_comment returns the completed assessment; use publish_pull_request_comment_response only for requested publication."
+  ],
+  "resources": [
+    {
+      "name": "review-checklist",
+      "description": "What to look for in changed code and how to write each review comment.",
+      "load_when": "Load when drafting review findings or comments for the changed code of a pull request.",
+      "applies_to": [
+        "planning",
+        "continuation",
+        "synthesis"
+      ],
+      "required_when_selected": false,
+      "content_type": "text/markdown",
+      "content": "Check the changed lines and the code they affect for:\n\n- **Correctness:** incorrect or inverted conditions, off-by-one errors, unhandled errors or null values, files, connections or goroutines left open, and broken edge cases.\n- **Security:** injection into SQL, shell commands or file paths; user input written into HTML without escaping; secrets or tokens in code or configuration; missing authentication or authorization checks; disabled TLS verification; unsafe deserialization.\n- **Concurrency:** shared state changed without synchronization, and blocking calls without timeouts.\n- **Compatibility:** changed public interfaces, configuration defaults, data formats or API responses that existing callers rely on.\n- **Tests:** changed behavior lacking a test, and tests lacking assertions.\n- **Dependencies:** new or upgraded packages, which get an advisory check.\n- **Documentation:** user-visible changes lacking matching documentation.\n\nLeave formatting and naming preferences to linters, and preserve the actual location of a problem outside the diff. The specialist can place it inline at a verified related changed line when its causal connection is explained; otherwise retain it in the review body.\n\nExample comment, one issue per comment, on `orders.go` line 31:\n> `strconv.Atoi` returns 0 with an error for a non-numeric `qty`, and the error is discarded, so the order is accepted with no items. Return 400 when the conversion fails."
+    },
+    {
+      "name": "posting-errors",
+      "description": "Handling specialist task and publication errors.",
+      "load_when": "Load when a PR review task or publication reports an error.",
+      "applies_to": [
+        "continuation",
+        "synthesis"
+      ],
+      "required_when_selected": false,
+      "content_type": "text/markdown",
+      "content": "For IDEMPOTENCY_CONFLICT, reconcile the existing retained review/task intent before deciding whether a separate new review was intended. Reuse the task ID and retained payload for uncertain publication outcomes. A new key identifies an explicitly intended new review; automatic numeric suffixes bypass the existing intent. For STALE_HEAD, request fresh analysis at the current head. Describe post_status unknown as awaiting publication confirmation. For REPLY_OUTCOME_UNKNOWN, the comment thread stays paused; reuse the retained task/payload and never change keys to bypass it. Operator recovery needs the outgoing ID from original POST receipt/audit evidence; do not select an ID from text or login matches. For STALE_COMMENT, read the changed discussion and request fresh analysis before publication. Treat COMMENT_NOT_ELIGIBLE as a refused/skipped response, never as permission to post through another tool."
+    }
+  ],
+  "activation_examples": {
+    "should_activate": [
+      "Review PR 12 in pizza-recipe",
+      "Review this PR and post the completed review to GitHub",
+      "Publish the review draft you prepared earlier using its task ID",
+      "Post review comments on the latest open pull request in retail-order-service",
+      "What does the open PR in pizza-recipe change, and is it safe to merge?",
+      "Check the author reply to our review comment on PR 32 and respond if appropriate",
+      "Run a security scan on pricing.go on the main branch of retail-order-service",
+      "Scan PR 40 in retail-order-service for source security issues"
+    ],
+    "should_not_activate": [
+      "Check lodash 4.17.20 for vulnerabilities",
+      "List pods in the payments namespace",
+      "Which repositories can you read?"
+    ]
+  },
+  "change_reason": "Route combined repository work to independent specialists without conflicting with the dependency review skill."
+}

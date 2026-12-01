@@ -17,9 +17,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/truvaagents/truva-g3/core"
-	"github.com/truvaagents/truva-g3/telemetry"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -251,6 +253,7 @@ type mockLock struct {
 	acquireErr   error
 	releaseErr   error
 	acquireCalls int
+	lastAcquire  time.Time
 	releaseCalls int
 }
 
@@ -258,6 +261,7 @@ func (m *mockLock) Acquire(_ context.Context, _ string, _ time.Duration) (bool, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.acquireCalls++
+	m.lastAcquire = time.Now()
 	if m.acquireErr != nil {
 		return false, m.acquireErr
 	}
@@ -468,7 +472,20 @@ func TestScheduler_Tick_Leader_PromotesOneShotSchedule(t *testing.T) {
 	assert.ErrorIs(t, err, core.ErrScheduleNotFound)
 }
 
-func TestScheduler_FireOnce_StampsTraceContext(t *testing.T) {
+func recordSchedulerSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	previous := otel.GetTracerProvider()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	return recorder
+}
+
+func TestScheduler_Tick_StampsTraceContext(t *testing.T) {
 	store := newMockScheduleStore()
 	taskStore := newSchedulerTestTaskStore()
 	dispatcher := &mockTaskDispatcher{}
@@ -485,22 +502,8 @@ func TestScheduler_FireOnce_StampsTraceContext(t *testing.T) {
 		Input:           map[string]interface{}{"instruction": "trace test"},
 	})
 
-	// Install a real tracer provider so StartLinkedSpan produces valid
-	// span contexts (the default no-op tracer returns all-zeros which
-	// GetTraceContext treats as invalid → empty strings).
-	tp := sdktrace.NewTracerProvider()
-	defer tp.Shutdown(context.Background())
-	otel.SetTracerProvider(tp)
-
-	// Wrap the tick in a root span, mirroring what Scheduler.Start does.
-	tickCtx, endTickSpan := telemetry.StartLinkedSpan(
-		context.Background(),
-		"scheduler.tick",
-		"", "",
-		map[string]string{"scheduler.instance_id": s.instanceID},
-	)
-	s.tick(tickCtx)
-	endTickSpan()
+	spans := recordSchedulerSpans(t)
+	s.tick(t.Context())
 
 	calls := dispatcher.calls()
 	require.Len(t, calls, 1)
@@ -509,12 +512,66 @@ func TestScheduler_FireOnce_StampsTraceContext(t *testing.T) {
 	assert.Equal(t, "target-agent", task.TargetAgent)
 	assert.Equal(t, "sch-traced", task.ScheduleID)
 
-	// The OTel SDK produces valid trace/span IDs even without an exporter.
-	// They should be non-empty 32-char (trace) and 16-char (span) hex strings.
-	assert.NotEmpty(t, task.TraceID, "task.TraceID should be stamped from the tick span")
-	assert.NotEmpty(t, task.ParentSpanID, "task.ParentSpanID should be stamped from the tick span")
-	assert.Len(t, task.TraceID, 32, "TraceID should be 32 hex chars")
-	assert.Len(t, task.ParentSpanID, 16, "ParentSpanID should be 16 hex chars")
+	ended := spans.Ended()
+	require.Len(t, ended, 1)
+	assert.Equal(t, "scheduler.tick", ended[0].Name())
+	assert.False(t, ended[0].Parent().IsValid(), "scheduler tick must start its own trace")
+	assert.False(t, ended[0].StartTime().After(lock.lastAcquire), "span must cover lock acquisition")
+	assert.Equal(t, ended[0].SpanContext().TraceID().String(), task.TraceID)
+	assert.Equal(t, ended[0].SpanContext().SpanID().String(), task.ParentSpanID)
+}
+
+func TestScheduler_Tick_TracesOnlyWorkAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lock         *mockLock
+		readErr      error
+		failureClass string
+	}{
+		{name: "standby", lock: &mockLock{}},
+		{name: "no work", lock: &mockLock{acquired: true}},
+		{name: "lock timeout", lock: &mockLock{acquireErr: fmt.Errorf("backend diagnostic: %w", context.DeadlineExceeded)}, failureClass: "timeout"},
+		{name: "read canceled", lock: &mockLock{acquired: true}, readErr: fmt.Errorf("backend diagnostic: %w", context.Canceled), failureClass: "canceled"},
+		{name: "read failed", lock: &mockLock{acquired: true}, readErr: errors.New("backend diagnostic"), failureClass: "backend_failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := recordSchedulerSpans(t)
+			store := newMockScheduleStore()
+			store.getDueErr = tc.readErr
+			s := newTestScheduler(t, store, newSchedulerTestTaskStore(), &mockTaskDispatcher{}, tc.lock)
+			logger := &TestLogger{}
+			s.deps.Logger = logger
+			s.tick(t.Context())
+			ended := spans.Ended()
+			if tc.failureClass == "" {
+				require.Empty(t, ended)
+				return
+			}
+			require.Len(t, ended, 1)
+			assert.Equal(t, "scheduler.tick", ended[0].Name())
+			assert.Equal(t, codes.Error, ended[0].Status().Code)
+			assert.False(t, ended[0].StartTime().After(tc.lock.lastAcquire), "failure span must cover the poll")
+			assert.Contains(t, ended[0].Attributes(), attribute.String("failure_class", tc.failureClass))
+			originalErr := tc.readErr
+			if tc.lock.acquireErr != nil {
+				originalErr = tc.lock.acquireErr
+			}
+			require.NotNil(t, originalErr)
+			assert.Equal(t, originalErr.Error(), ended[0].Status().Description)
+			var exceptions int
+			for _, event := range ended[0].Events() {
+				if event.Name == "exception" {
+					exceptions++
+					assert.Contains(t, event.Attributes, attribute.String("exception.message", originalErr.Error()))
+				}
+			}
+			assert.Equal(t, 1, exceptions)
+			logs := logger.GetLogs()
+			require.Len(t, logs, 1)
+			assert.Equal(t, tc.failureClass, logs[0].Fields["failure_class"])
+			assert.Equal(t, originalErr.Error(), logs[0].Fields["error"])
+		})
+	}
 }
 
 func TestScheduler_Tick_Leader_AdvancesRecurringSchedule(t *testing.T) {

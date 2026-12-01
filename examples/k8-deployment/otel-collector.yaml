@@ -25,6 +25,91 @@ data:
             - targets: ['localhost:8888']
 
     processors:
+      # These services handle review material. Keep an explicit allowlist of
+      # operational fields even when the SDK records full event attributes.
+      transform/review_privacy:
+        error_mode: propagate
+        trace_statements:
+          # A model can copy prompt text into its plan ID. Strip forwarded
+          # plan IDs from tool spans as well as spans emitted by these agents.
+          - context: span
+            statements:
+              - >-
+                delete_key(span.attributes, "plan_id")
+                where span.attributes["caller_agent_name"] != nil and
+                IsMatch(span.attributes["caller_agent_name"],
+                "^(devops-chat-agent|github-pr-review-agent(-api|-worker)?|security-review-agent|dependency-review-agent)$")
+          - context: span
+            conditions:
+              - &review_services >-
+                resource.attributes["service.name"] == "github-pr-review-agent"
+                or resource.attributes["service.name"] == "github-pr-review-agent-api"
+                or resource.attributes["service.name"] == "github-pr-review-agent-worker"
+                or resource.attributes["service.name"] == "security-review-agent"
+                or resource.attributes["service.name"] == "dependency-review-agent"
+                or resource.attributes["service.name"] == "devops-chat-agent"
+            statements:
+              - >-
+                keep_keys(span.attributes, ["request_id", "conversation_id", "original_request_id",
+                "parent_request_id", "parent_step_id", "step_id", "phase_number",
+                "agent_name", "caller_agent_name", "capability", "phase", "step_count",
+                "http.request.method", "http.response.status_code", "http.status_code", "http.route",
+                "synthesis.model", "synthesis.provider", "synthesis.prompt_length", "synthesis.response_length",
+                "synthesis.prompt_tokens", "synthesis.completion_tokens", "synthesis.total_tokens",
+                "synthesis.llm_duration_ms", "synthesis.partial", "synthesis.interruption_reason",
+                "ai.model", "ai.provider", "ai.surface", "ai.purpose", "ai.prompt_tokens", "ai.completion_tokens",
+                "ai.total_tokens", "ai.reasoning_tokens", "ai.cached_input_tokens", "ai.response.model",
+                "ai.response.content_source", "ai.response.finish_reported", "ai.response.token_limit_reached",
+                "ai.response.content_bytes", "ai.response.reasoning_bytes", "ai.error_type",
+                "ai.chain.status", "ai.chain.attempt", "ai.attempt", "ai.max_retries", "ai.is_retry",
+                "ai.attempt_status", "ai.attempt_duration_ms", "ai.semantic_status_code", "ai.retryable",
+                "ai.attempt_usage_available", "ai.attempt_prompt_tokens", "ai.attempt_completion_tokens",
+                "ai.attempt_total_tokens", "pipeline.hook.failure_policy", "pipeline.hook.action",
+                "pipeline.hook.reason"])
+              - set(span.status.message, "")
+          - context: spanevent
+            conditions:
+              - *review_services
+            statements:
+              - >-
+                keep_keys(spanevent.attributes, ["request_id", "boundary", "phase_number", "skill_count",
+                "resource_count", "total_tokens", "outcome"]) where spanevent.name == "orchestrator.skills.projection"
+              - >-
+                keep_keys(spanevent.attributes, ["request_id", "ai.purpose", "ai.requested_model", "ai.model",
+                "ai.provider", "ai.surface", "ai.request.operation", "ai.request.reported",
+                "ai.request.adjustment_count", "ai.request.policy_stable", "ai.request.policy_fingerprint"])
+                where spanevent.name == "ai.request.prepared"
+              - >-
+                keep_keys(spanevent.attributes, ["request_id", "state"]) where spanevent.name == "orchestrator.execution.lifecycle"
+              - >-
+                keep_keys(spanevent.attributes, ["review.mode", "review.prompt_bytes", "review.system_prompt_bytes",
+                "review.completion_allowance", "review.headroom_bytes"]) where spanevent.name == "review.model_context_budget"
+              - >-
+                keep_keys(spanevent.attributes, ["request_id", "model", "provider", "prompt_length",
+                "response_length", "duration_ms", "prompt_tokens", "completion_tokens", "total_tokens",
+                "step_count", "exception.type"])
+                where spanevent.name != "orchestrator.skills.projection" and spanevent.name != "ai.request.prepared"
+                and spanevent.name != "orchestrator.execution.lifecycle"
+                and spanevent.name != "review.model_context_budget"
+      # Prometheus derives service_type and service_name from resource attributes.
+      # Keep a differing measurement label separately so it can still identify the service measured.
+      transform/prometheus_service_labels:
+        error_mode: propagate
+        metric_statements:
+          - context: datapoint
+            statements:
+              - >-
+                set(datapoint.attributes["reported_service_type"], datapoint.attributes["service_type"])
+                where resource.attributes["service.type"] != nil and datapoint.attributes["service_type"] != nil
+                and datapoint.attributes["service_type"] != resource.attributes["service.type"]
+              - >-
+                delete_key(datapoint.attributes, "service_type") where resource.attributes["service.type"] != nil
+              - >-
+                set(datapoint.attributes["reported_service_name"], datapoint.attributes["service_name"])
+                where resource.attributes["service.name"] != nil and datapoint.attributes["service_name"] != nil
+                and datapoint.attributes["service_name"] != resource.attributes["service.name"]
+              - >-
+                delete_key(datapoint.attributes, "service_name") where resource.attributes["service.name"] != nil
       batch:
         timeout: 1s
         send_batch_size: 1024
@@ -72,12 +157,12 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, transform/review_privacy, batch]
           exporters: [otlp/jaeger]
 
         metrics:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, transform/prometheus_service_labels, batch]
           exporters: [prometheus]
 
         logs:
@@ -117,7 +202,8 @@ spec:
     spec:
       containers:
       - name: otel-collector
-        image: otel/opentelemetry-collector-contrib:latest
+        # This release supports the Prometheus resource labels configured above.
+        image: otel/opentelemetry-collector-contrib:0.165.0
         ports:
         - containerPort: 4317
           name: otlp-grpc

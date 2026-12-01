@@ -44,14 +44,12 @@ func (t *DevOpsChatAgent) recordFinalSSEDeliveryFailure(ctx context.Context, err
 	telemetry.SetSpanAttributes(ctx,
 		attribute.String("request_id", err.requestID),
 		attribute.String("operation", operation))
-	telemetry.RecordSpanError(ctx, err)
+	telemetry.RecordSpanError(ctx, errors.New("final SSE delivery failed"))
 	t.Logger.ErrorWithContext(ctx, "Final SSE delivery failed", map[string]interface{}{
 		"operation": operation, "request_id": err.requestID, "session_id": sessionID,
 		"status": "failure", "delivery_status": "failed", "error_type": "callback",
-		"error": err.Error(), "duration_ms": elapsed.Milliseconds(),
+		"error": "could not write final SSE event", "duration_ms": elapsed.Milliseconds(),
 	})
-	telemetry.Counter("chat.requests", "status", "failure", "module", "devops-chat-agent")
-	telemetry.RecordRequest("devops-chat-agent", operation, float64(elapsed.Milliseconds()), "failure")
 }
 
 // forwardStreamChunk keeps phase progress out of response text and propagates
@@ -413,19 +411,20 @@ func (c *SSECallback) Err() error {
 
 // ServeHTTP handles the SSE streaming endpoint.
 func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	startTime := time.Now()
-
-	// Handle CORS preflight FIRST (before any other processing)
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-Requested-With, X-User-ID, X-Truvag3-Original-Request-ID")
-	w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-	w.Header().Set("Access-Control-Max-Age", "86400")
-
+	// The framework owns CORS policy. A preflight is not a chat attempt.
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	ctx := r.Context()
+	startTime := time.Now()
+	outcome := "failure"
+	defer func() {
+		if outcome == "failure" {
+			outcome = chatFailureType(ctx.Err(), outcome)
+		}
+		recordChatOutcome(startTime, "chat_stream", outcome)
+	}()
 
 	// Add span event for request received
 	telemetry.AddSpanEvent(ctx, "request_received",
@@ -549,6 +548,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := h.agent.ProcessWithStreaming(streamCtx, sessionID, req.Message, callback); err != nil {
 		// Check for HITL interrupt — checkpoint already sent via callback.SendCheckpoint()
 		if orchestration.IsInterrupted(err) {
+			outcome = "awaiting_approval"
 			h.agent.Logger.InfoWithContext(ctx, "Execution paused for HITL approval", map[string]interface{}{
 				"operation":  "chat_stream",
 				"session_id": sessionID,
@@ -556,43 +556,42 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		durationMs := float64(time.Since(startTime).Milliseconds())
+		outcome = chatFailureType(err, "failure")
 		var deliveryErr *finalSSEDeliveryError
 		if errors.As(err, &deliveryErr) {
 			h.agent.recordFinalSSEDeliveryFailure(ctx, deliveryErr, "chat_stream", sessionID, time.Since(startTime))
 			return
 		}
-		fields := map[string]interface{}{
+		failureType := chatFailureType(err, "orchestration_failed")
+		telemetry.RecordSpanError(ctx, errors.New(failureType))
+		fields := map[string]any{
 			"operation":   "chat_stream",
-			"status":      "failure",
+			"status":      outcome,
 			"session_id":  sessionID,
-			"error":       err.Error(),
-			"duration_ms": int64(durationMs),
+			"error_type":  failureType,
+			"error":       "chat orchestration did not complete",
+			"duration_ms": time.Since(startTime).Milliseconds(),
 		}
 		h.agent.Logger.ErrorWithContext(ctx, "Stream processing failed", fields)
-		telemetry.Counter("chat.requests", "status", "failure", "module", "devops-chat-agent")
-		telemetry.RecordRequest("devops-chat-agent", "chat_stream", durationMs, "failure")
 		if callback.Err() == nil {
 			callback.SendError("processing_failed", err.Error(), true)
 		}
 		return
 	}
 
-	// Record success metrics
-	durationMs := float64(time.Since(startTime).Milliseconds())
-	telemetry.Counter("chat.requests", "status", "success", "module", "devops-chat-agent")
-	telemetry.RecordRequest("devops-chat-agent", "chat_stream", durationMs, "success")
+	durationMs := time.Since(startTime).Milliseconds()
+	outcome = "success"
 
 	// Add completion span event
 	telemetry.AddSpanEvent(ctx, "stream_completed",
 		attribute.String("session_id", sessionID),
-		attribute.Float64("duration_ms", durationMs),
+		attribute.Int64("duration_ms", durationMs),
 	)
 
 	h.agent.Logger.InfoWithContext(ctx, "SSE stream completed", map[string]interface{}{
 		"operation":   "chat_stream",
 		"session_id":  sessionID,
-		"duration_ms": int64(durationMs),
+		"duration_ms": durationMs,
 		"status":      "success",
 	})
 }

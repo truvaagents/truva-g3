@@ -10,6 +10,7 @@ import (
 
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/telemetry"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
@@ -123,6 +124,7 @@ func TestProcessRequestEntryPoints_PromoteConversationID(t *testing.T) {
 			ctx, parentSpan := provider.Tracer("conversation-entry-test").Start(
 				context.Background(),
 				"parent-request",
+				trace.WithAttributes(attribute.String(MetadataConversationID, "outer-conversation")),
 			)
 
 			var (
@@ -189,10 +191,52 @@ func TestProcessRequestEntryPoints_PromoteConversationID(t *testing.T) {
 			if got, ok := readOnlySpanStringAttribute(
 				ended[0],
 				MetadataConversationID,
-			); !ok || got != conversationID {
+			); !ok || got != "outer-conversation" {
 				t.Fatalf("parent span conversation ID = %q, %v", got, ok)
 			}
 		})
+	}
+}
+
+func TestSequentialRequestsPreserveEnclosingSpanIdentity(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	parentID, rootID := "caller-request", "root-request"
+	ctx, parent := provider.Tracer("sequential-requests").Start(t.Context(), "review-handler",
+		trace.WithAttributes(attribute.String("request_id", parentID), attribute.String("original_request_id", rootID)))
+	ctx, err := core.WithIncomingCall(ctx, core.IncomingCall{
+		RequestID: parentID, OriginalRequestID: rootID, StepID: "step-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := NewAIOrchestrator(DefaultConfig(), NewMockDiscovery(), NewMockAIClient())
+	t.Cleanup(func() { shutdownRequiredHookFixture(t, o) })
+	capture := &conversationCaptureTelemetry{}
+	o.SetTelemetry(capture)
+	o.pipelineHooks = []core.PipelineHook{&conversationShortCircuitHook{}}
+	ids := make(map[string]bool, 2)
+	for _, query := range []string{"investigate", "summarize"} {
+		result, _, err := o.ProcessRequestWithExecution(ctx, query, nil)
+		if err != nil || result == nil || result.RequestID == "" || ids[result.RequestID] {
+			t.Fatalf("%s did not establish a new request ID: %v, %v", query, result, err)
+		}
+		ids[result.RequestID] = true
+	}
+	parent.End()
+	for key, want := range map[string]string{"request_id": parentID, "original_request_id": rootID} {
+		if got, _ := readOnlySpanStringAttribute(recorder.Ended()[0], key); got != want {
+			t.Errorf("enclosing span %s = %q, want %q", key, got, want)
+		}
+	}
+	for _, span := range capture.spans {
+		if span.name != "orchestrator.process_request" {
+			continue
+		}
+		if span.attributes["parent_request_id"] != parentID || span.attributes["parent_step_id"] != "step-2" {
+			t.Errorf("execution %v lost caller correlation", span.attributes["request_id"])
+		}
 	}
 }
 

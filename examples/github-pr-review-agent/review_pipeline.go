@@ -3,707 +3,427 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strconv"
+	"math"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/telemetry"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
-// HandlePullRequestReview is the TaskHandler registered for "review_pr" tasks.
-// It runs a deterministic pipeline: fetch bundle -> plan shards -> review
-// shards (bounded parallelism, exact code) -> merge -> verify evidence ->
-// post if policy allows.
-func (a *PRReviewAgent) HandlePullRequestReview(
-	ctx context.Context,
-	task *core.Task,
-	reporter core.ProgressReporter,
-) (handlerErr error) {
-	taskStart := time.Now()
-	const op = "review_pr"
-
-	input, err := ParseReviewPRInput(task.Input)
-	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		telemetry.Counter("github_pr_review.tasks_processed", "status", "invalid_input", "decision", "")
-		return err
+func (a *PRReviewAgent) HandlePullRequestReview(ctx context.Context, task *core.Task, reporter core.ProgressReporter) (err error) {
+	startedAt := time.Now()
+	requestID, _ := task.Input["request_id"].(string)
+	if requestID == "" {
+		requestID = task.ID
 	}
-
-	// Pull request_id forward from the webhook's task.Input so worker logs
-	// stitch back to the originating HTTP request. Falls back to task.ID for
-	// purely-internal task submissions.
-	reqID, _ := task.Input["request_id"].(string)
-	if reqID == "" {
-		reqID = task.ID
-	}
-
-	// Restore the trace context that the webhook captured into the task so
-	// the worker's consumer span links back to the originating HTTP request.
-	ctx, endSpan := telemetry.StartLinkedSpanWithOptions(
-		ctx,
-		"review.pull_request",
-		task.TraceID,
-		task.ParentSpanID,
-		map[string]string{
-			"task.id":   task.ID,
-			"link.type": "github_pr_review_task",
-		},
-		trace.SpanKindConsumer,
-	)
-	defer endSpan()
-
-	// Enrich the consumer span with searchable business + framework attributes.
-	// Setting these via SetSpanAttributes (rather than the link's static map)
-	// lets Jaeger search by exact key like `github.repo:payments`.
-	telemetry.SetSpanAttributes(ctx,
-		attribute.String("truvag3.agent.name", "github-pr-review-agent"),
-		attribute.String("truvag3.capability", op),
-		attribute.String("request_id", reqID),
-		attribute.String("github.owner", input.Owner),
-		attribute.String("github.repo", input.Repo),
-		attribute.Int("github.pull_number", input.PullNumber),
-		attribute.String("github.head_sha", input.HeadSHA),
-	)
-
-	a.Logger.InfoWithContext(ctx, op+": starting", map[string]interface{}{
-		"operation":   op,
-		"task_id":     task.ID,
-		"owner":       input.Owner,
-		"repo":        input.Repo,
-		"pull_number": input.PullNumber,
-		"head_sha":    input.HeadSHA,
-		"request_id":  reqID,
-	})
-
-	// Emit task duration on every exit path. Decision label is filled in via
-	// the result on success; left empty on early-error paths.
+	endSpan := func() {}
 	defer func() {
-		telemetry.Histogram("github_pr_review.task_duration_ms", float64(time.Since(taskStart).Milliseconds()))
-		if handlerErr != nil {
-			telemetry.Counter("github_pr_review.tasks_processed", "status", "failed", "decision", "")
+		defer endSpan()
+		telemetry.Histogram("github_pr_review.task_duration_ms", float64(time.Since(startedAt).Milliseconds()))
+		if err != nil {
+			a.recordTaskFailure(ctx, "review_pr", "PR review failed", err, map[string]any{
+				"task_id":     task.ID,
+				"request_id":  requestID,
+				"duration_ms": time.Since(startedAt).Milliseconds(),
+			})
+			telemetry.Counter("github_pr_review.tasks_processed_total", "status", reviewOutcome(err), "decision", "")
 		}
 	}()
-
-	report(reporter, 1, 8, 5, "Fetching PR bundle", "Loading pull request metadata and changed files")
-
-	bundle, err := a.ToolClient.GetPRBundle(ctx, GetPRBundleRequest{
-		Owner:                   input.Owner,
-		Repo:                    input.Repo,
-		PullNumber:              input.PullNumber,
-		IncludeExistingComments: true,
-		// REQUIRED for evidence verification to work correctly. Without this,
-		// github-tool stores only patch artifacts; verifyEvidence then asks
-		// for source-file lines but get_file_context falls back to extracting
-		// "lines" from the patch text, where line numbers don't match source
-		// line numbers. Findings then almost always fail grounding and get
-		// dropped as ungrounded_evidence — the review reports "no issues"
-		// with real findings discarded.
-		IncludeFileContents: true,
-	})
+	ctx, err = restoreTaskParent(ctx, task.Input)
 	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.ErrorWithContext(ctx, op+": get_pr_bundle failed", map[string]interface{}{
-			"operation":  op,
-			"error_type": "tool_call_error",
-			"error":      err.Error(),
-			"owner":      input.Owner,
-			"repo":       input.Repo,
-			"pr":         input.PullNumber,
-			"request_id": reqID,
-		})
-		return fmt.Errorf("get_pr_bundle: %w", err)
-	}
-
-	// Stale-task check: if the caller knew a specific head SHA and it has
-	// since moved, abort early — the findings would reference stale lines.
-	if input.HeadSHA != "" && input.HeadSHA != bundle.HeadSHA {
-		err := fmt.Errorf("stale task: input head_sha %s != current head_sha %s", input.HeadSHA, bundle.HeadSHA)
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.WarnWithContext(ctx, op+": stale head SHA; aborting", map[string]interface{}{
-			"operation":       op,
-			"error_type":      "stale_head_sha",
-			"input_head_sha":  input.HeadSHA,
-			"bundle_head_sha": bundle.HeadSHA,
-			"request_id":      reqID,
-		})
 		return err
 	}
-
-	report(reporter, 2, 8, 15, "Planning review shards", "Grouping changed files into token-bounded shards")
-	plan, skipped, err := a.PlanShards(ctx, bundle)
+	ctx, err = telemetry.WithBaggageExact(ctx, "request_id", requestID)
 	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.ErrorWithContext(ctx, op+": plan_shards failed", map[string]interface{}{
-			"operation":  op,
-			"error_type": "plan_error",
-			"error":      err.Error(),
-			"request_id": reqID,
-		})
-		return err
+		return fmt.Errorf("restore request correlation: %w", err)
 	}
-	for _, sf := range skipped {
-		telemetry.Counter("github_pr_review.skipped_files", "reason", sf.Reason)
-	}
-
-	report(reporter, 3, 8, 20, "Reviewing shards", fmt.Sprintf("Reviewing %d shard(s)", len(plan)))
-	shardFindings, shardSummary, err := a.reviewShards(ctx, bundle, plan, reporter, reqID)
+	ctx, endSpan = startReviewSpan(ctx, "review.pull_request", task)
+	input, err := ParseReviewPRInput(task.Input)
 	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.ErrorWithContext(ctx, op+": shard review aborted", map[string]interface{}{
-			"operation":  op,
-			"error_type": "shard_review_error",
-			"error":      err.Error(),
-			"request_id": reqID,
-		})
 		return err
 	}
-	// Total-failure guard: when every attempted shard failed (context fetch,
-	// AI call, etc.), the result would otherwise be an empty findings list
-	// indistinguishable from a clean review. Fail loudly instead so operators
-	// see a "failed" task in metrics + status, not a misleading "no issues".
-	// Empty plan (zero shards attempted) is fine — handled below as
-	// "no reviewable files".
-	if shardSummary.Total > 0 && shardSummary.Succeeded == 0 {
-		err := fmt.Errorf("all %d shard(s) failed to review (first error: %s)",
-			shardSummary.Total, firstError(shardSummary.Errors))
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.ErrorWithContext(ctx, op+": all shards failed; failing task", map[string]interface{}{
-			"operation":   op,
-			"error_type":  "shard_total_failure",
-			"shards":      shardSummary.Total,
-			"first_error": firstError(shardSummary.Errors),
-			"request_id":  reqID,
-		})
-		return err
+	if !a.Config.AllowedRepos.Contains(input.Owner + "/" + input.Repo) {
+		return fmt.Errorf("repository is not configured for review")
 	}
-
-	report(reporter, 6, 8, 88, "Merging findings", "Deduplicating across shards")
-	merged := MergeAndDedupeFindings(shardFindings)
-	for _, f := range merged {
-		telemetry.Counter("github_pr_review.findings", "severity", f.Severity, "stage", "merged")
+	repositoryID, _ := task.Input["webhook_repository_id"].(string)
+	if repositoryID != "" && task.Result != nil {
+		return a.resumeWebhookDraft(ctx, task, input, repositoryID)
 	}
-
-	report(reporter, 7, 8, 94, "Verifying evidence", "Re-fetching exact code for each finding")
-	verified, err := a.verifyEvidence(ctx, bundle, merged)
+	report(reporter, 1, 5, 5, "Reading PR", "Reading pinned changes and existing discussion")
+	bundle, err := a.ToolClient.GetPRBundle(ctx, input)
 	if err != nil {
-		telemetry.RecordSpanError(ctx, err)
-		a.Logger.ErrorWithContext(ctx, op+": evidence verification failed", map[string]interface{}{
-			"operation":  op,
-			"error_type": "verify_error",
-			"error":      err.Error(),
-			"request_id": reqID,
-		})
 		return err
 	}
-	for _, f := range verified {
-		telemetry.Counter("github_pr_review.findings", "severity", f.Severity, "stage", "verified")
+	if repositoryID != "" && fmt.Sprint(bundle.Profile.RepositoryID) != repositoryID {
+		return fmt.Errorf("webhook repository identity differs from the review profile")
+	}
+	skipped, err := a.readReviewSources(ctx, &bundle)
+	if err != nil {
+		return err
+	}
+	recordReviewCoverage("source", skipped)
+	report(reporter, 2, 5, 30, "Reviewing source", "Analyzing exact head and merge-base source")
+	plan, omitted, err := a.PlanShards(ctx, bundle)
+	if err != nil {
+		return err
+	}
+	skipped = append(skipped, omitted...)
+	recordReviewCoverage("planning", omitted)
+	analysis, err := a.analyzeReviewShards(ctx, bundle, plan, input.ReviewFocus)
+	if err != nil {
+		return err
+	}
+	skipped = append(skipped, analysis.gaps...)
+	if bundle.InventoryIncomplete {
+		skipped = append(skipped, SkippedFile{"(dependencies)", "Dependency applicability is unknown for omitted changed paths."})
 	}
 
-	result := a.buildResult(input, bundle, verified, skipped)
-
-	// Surface partial shard failure in the result. We don't fail the task
-	// (some findings did come back), but operators reading status need to see
-	// "this review only covered M/N shards" so they don't trust it as fully
-	// complete. The total-failure case (M=0) was already returned above.
-	if shardSummary.Failed > 0 {
-		result.Status = "partial"
-		result.Summary = fmt.Sprintf("PARTIAL: %d/%d shard(s) failed. %s",
-			shardSummary.Failed, shardSummary.Total, result.Summary)
-	}
-
-	// Default: posting was skipped by policy. Overwritten below when posting
-	// is attempted, regardless of the post outcome.
-	result.PostStatus = "skipped"
-	if a.ShouldPostReview(ctx, input, bundle, result) {
-		url, postErr := a.PostReview(ctx, input, bundle, result)
-		if postErr != nil {
-			// Release the throttle so a legitimate retry of this same head
-			// SHA isn't blocked for the full PostMinInterval. Successful
-			// posts (else branch) keep the slot consumed.
-			a.releasePostThrottle(ctx, input.Owner, input.Repo, bundle.HeadSHA)
-
-			telemetry.RecordSpanError(ctx, postErr)
-			telemetry.Counter("github_pr_review.posts_attempted", "outcome", "failed", "decision", result.Decision)
-			a.Logger.ErrorWithContext(ctx, op+": post_review failed", map[string]interface{}{
-				"operation":  op,
-				"error_type": "post_error",
-				"error":      postErr.Error(),
-				"owner":      input.Owner,
-				"repo":       input.Repo,
-				"pr":         input.PullNumber,
-				"request_id": reqID,
-			})
-			result.PostStatus = "failed"
-			// Don't fail the task — the review result is still useful.
-		} else {
-			result.GitHubReviewURL = url
-			result.PostStatus = "posted"
-			telemetry.Counter("github_pr_review.posts_attempted", "outcome", "posted", "decision", result.Decision)
-			a.Logger.InfoWithContext(ctx, op+": review posted", map[string]interface{}{
-				"operation":  op,
-				"url":        url,
-				"decision":   result.Decision,
-				"findings":   len(result.Findings),
-				"request_id": reqID,
-			})
+	executionIDs := []string{}
+	for _, run := range analysis.runs {
+		if run == nil {
+			continue
 		}
-	} else {
-		telemetry.Counter("github_pr_review.posts_attempted", "outcome", "skipped", "decision", result.Decision)
+		evidence := run.evidenceBundle()
+		bundle.ObservedSources = append(bundle.ObservedSources, evidence.ObservedSources...)
+		gaps := run.coverageGaps()
+		skipped = append(skipped, gaps...)
+		recordReviewCoverage("investigation", gaps)
+		if run.executionID != "" {
+			executionIDs = append(executionIDs, run.executionID)
+		}
 	}
-
+	reports := reportsFromInvestigations(bundle, analysis.runs)
+	for _, report := range reports {
+		if dependencyCoverageIncomplete(report) {
+			// The validated specialist report already carries graph and other
+			// coverage gaps. Add only distinct comparison limitations here.
+			if len(report.Limitations) == 0 && analysis.dependency != nil && slices.ContainsFunc(analysis.dependency.Gaps, func(gap SkippedFile) bool {
+				return gap.Path == report.Path
+			}) {
+				continue
+			}
+			reasons := report.Limitations
+			if len(reasons) == 0 {
+				reasons = []string{"the available receipts do not establish complete dependency coverage"}
+			}
+			for _, reason := range reasons {
+				if !slices.Contains(skipped, SkippedFile{report.Path, reason}) {
+					skipped = append(skipped, SkippedFile{report.Path, reason})
+				}
+			}
+			telemetry.Counter("github_pr_review.coverage_gaps_total", "stage", "dependencies")
+		}
+	}
+	findings := analysis.findings
+	var securityID string
+	if analysis.security != nil {
+		securityID = analysis.security.RequestID
+		specialist, gaps := a.verifySecurityFindings(ctx, &bundle, analysis.security.Findings)
+		skipped = append(skipped, gaps...)
+		findings = append(specialist, findings...)
+	}
+	a.readSupportingBaseEvidence(ctx, &bundle, findings)
+	verified, rejected := verifyEvidence(bundle, findings)
+	recordDroppedFindings("verification", len(findings)-len(verified))
+	for range rejected {
+		telemetry.Counter("github_pr_review.coverage_gaps_total", "stage", "verification")
+	}
+	for _, finding := range verified {
+		telemetry.Counter("github_pr_review.findings_total", "severity", finding.Severity, "stage", "verified")
+	}
+	verified, previouslyReported := a.matchPriorReviews(ctx, bundle, verified, &analysis)
+	if analysis.repeatMatchID != "" {
+		executionIDs = append(executionIDs, analysis.repeatMatchID)
+	}
+	recordDroppedFindings("prior_review_match", previouslyReported)
+	result := ReviewTaskResult{
+		SecurityReviewID:  securityID,
+		Status:            "completed",
+		Owner:             input.Owner,
+		Repo:              input.Repo,
+		PullNumber:        input.PullNumber,
+		HeadSHA:           bundle.HeadSHA,
+		Decision:          decideEvent(verified, a.Config),
+		Findings:          verified,
+		RejectedFindings:  rejected,
+		SkippedFiles:      skipped,
+		PostStatus:        "skipped",
+		DependencyReports: reports,
+	}
+	if len(skipped) > 0 || len(rejected) > 0 {
+		result.Status = "partial"
+		result.Decision = "COMMENT"
+	}
+	result.OrchestrationIDs = executionIDs
+	result.ModelCalls = analysis.modelCalls
+	result.PreviouslyReportedFindings = previouslyReported
+	a.summarizeReview(ctx, bundle, analysis, &result)
+	if result.SummaryStatus == "ready" {
+		result.Payload = renderPublication(bundle, result)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	task.Result = result
-	telemetry.Counter("github_pr_review.tasks_processed", "status", "completed", "decision", result.Decision)
-
-	// Emit a shared-domain episodic event so other agents in the same
-	// "infrastructure" domain (devops-chat-agent, event-driven-agent) and
-	// the registry viewer can see this review in their planning context
-	// without a custom history API. Best-effort: recording failures do not
-	// fail the review task.
+	// Save the exact draft before posting so a retry can reconcile the same
+	// publication. After this handler returns, the queue worker or the
+	// synchronous runner persists the task's final state.
+	if err := a.TaskStore.Update(ctx, task); err != nil {
+		return fmt.Errorf("retain draft: %w", err)
+	}
+	report(reporter, 4, 5, 90, "Publishing", "Applying configured posting policy")
+	if a.ShouldPostReview(ctx, input, bundle, result) {
+		if repositoryID != "" {
+			if err := a.webhookTasks.renew(ctx, task.ID); err != nil {
+				return err
+			}
+		}
+		a.publishResult(ctx, &result, false)
+	}
+	task.Result = result
+	telemetry.Counter("github_pr_review.tasks_processed_total", "status", result.Status, "decision", result.Decision)
+	logStatus := "success"
+	if result.Status == "partial" {
+		logStatus = "partial"
+	}
+	a.Logger.InfoWithContext(ctx, "PR review completed", map[string]any{
+		"operation":     "review_pr",
+		"task_id":       task.ID,
+		"request_id":    requestID,
+		"status":        logStatus,
+		"duration_ms":   time.Since(startedAt).Milliseconds(),
+		"head_sha":      bundle.HeadSHA,
+		"findings":      len(verified),
+		"coverage_gaps": len(skipped),
+		"post_status":   result.PostStatus,
+	})
 	if a.Episodic != nil {
-		summary := fmt.Sprintf("PR review %s on %s/%s#%d (%d findings)",
-			result.Decision, input.Owner, input.Repo, input.PullNumber,
-			len(result.Findings))
-		tc := telemetry.GetTraceContext(ctx)
-		evtErr := a.Episodic.RecordEvent(ctx, core.AgentEvent{
+		confidence := EventConfidence(result.Findings)
+		if result.Status == "partial" {
+			confidence = 0
+		}
+		if e := a.Episodic.RecordEvent(ctx, core.AgentEvent{
 			AgentName:   "github-pr-review-agent",
 			AgentDomain: "infrastructure",
 			ActionType:  "review_completed",
 			EntityType:  "pull_request",
 			EntityID:    fmt.Sprintf("%s/%s#%d", input.Owner, input.Repo, input.PullNumber),
-			Summary:     summary,
-			Outcome:     "success",
-			// EventConfidence (not MaxConfidence) so clean reviews report
-			// 1.0 ("high confidence in nothing-to-flag") instead of 0.0
-			// ("no high-confidence finding") in the registry / chat agent.
-			Confidence: EventConfidence(result.Findings),
-			TraceID:    tc.TraceID,
-			RequestID:  reqID,
-			Scope:      core.ScopeSharedDomain,
-			Metadata: map[string]string{
-				"decision":    result.Decision,   // COMMENT or REQUEST_CHANGES
-				"post_status": result.PostStatus, // posted | skipped | failed
-				"head_sha":    bundle.HeadSHA,
-				"findings":    strconv.Itoa(len(result.Findings)),
-				"skipped":     strconv.Itoa(len(result.SkippedFiles)),
-				"github_url":  result.GitHubReviewURL,
-				"task_id":     task.ID,
-			},
-		})
-		if evtErr != nil {
-			a.Logger.WarnWithContext(ctx, op+": episodic.RecordEvent failed; review still completed", map[string]interface{}{
-				"operation":  op,
-				"error_type": "memory_write_error",
-				"error":      evtErr.Error(),
-				"request_id": reqID,
+			Summary:     fmt.Sprintf("PR review: %d supported findings, publication %s", len(result.Findings), result.PostStatus),
+			Outcome:     result.Status,
+			Confidence:  confidence,
+			TraceID:     telemetry.GetTraceContext(ctx).TraceID,
+			RequestID:   task.ID,
+			Scope:       core.ScopeSharedDomain,
+			Metadata:    map[string]string{"task_id": task.ID, "head_sha": bundle.HeadSHA, "github_url": result.GitHubReviewURL},
+		}); e != nil {
+			a.Logger.WarnWithContext(ctx, "PR review memory event failed", map[string]any{
+				"operation": "review_pr", "request_id": requestID, "status": "failure",
+				"error_type": "memory_write_error", "error": "could not record review memory event",
 			})
 		}
 	}
-
-	a.Logger.InfoWithContext(ctx, op+": completed", map[string]interface{}{
-		"operation":   op,
-		"decision":    result.Decision,
-		"findings":    len(result.Findings),
-		"skipped":     len(result.SkippedFiles),
-		"duration_ms": time.Since(taskStart).Milliseconds(),
-		"request_id":  reqID,
-	})
-	report(reporter, 8, 8, 100, "Complete", "Pull request review complete")
+	report(reporter, 5, 5, 100, "Complete", "Review finished")
 	return nil
 }
 
-// shardReviewSummary is what reviewShards returns alongside the aggregate
-// findings. It's how the caller distinguishes "all shards reviewed cleanly,
-// no findings" from "every shard failed to even fetch context, no findings".
-// Total includes only shards we attempted (excludes upfront ctx-cancellation).
-type shardReviewSummary struct {
-	Total     int      // shards we attempted to review
-	Succeeded int      // shards that returned (possibly empty) findings
-	Failed    int      // shards whose goroutine returned an error
-	Errors    []string // first-line error message per failed shard, for surfacing in result.Summary
-}
-
-// firstError returns the first entry of errs or an empty string. Used to
-// embed a representative error in log fields and the failure error message
-// without dumping the whole list.
-func firstError(errs []string) string {
-	if len(errs) == 0 {
-		return ""
-	}
-	return errs[0]
-}
-
-func (a *PRReviewAgent) reviewShards(
-	ctx context.Context,
-	bundle PRBundleManifest,
-	plan []ReviewShard,
-	reporter core.ProgressReporter,
-	reqID string,
-) ([]ReviewFinding, shardReviewSummary, error) {
-	if len(plan) == 0 {
-		return nil, shardReviewSummary{}, nil
-	}
-
-	maxParallel := a.Config.MaxParallelShards
-	if maxParallel < 1 {
-		maxParallel = 1
-	}
-
-	sem := make(chan struct{}, maxParallel)
-	type shardResult struct {
-		findings []ReviewFinding
-		err      error
-	}
-	results := make([]shardResult, len(plan))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var completed int
-
-	for i, shard := range plan {
-		if err := ctx.Err(); err != nil {
-			return nil, shardReviewSummary{}, err
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, sh ReviewShard) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			// Re-check cancellation between every blocking step inside the
-			// goroutine — the outer loop's check only catches cancellation
-			// before the goroutine started.
-			if err := ctx.Err(); err != nil {
-				results[idx] = shardResult{err: err}
-				return
-			}
-			exact, err := a.ToolClient.GetShardContext(ctx, bundle.BundleID, sh)
-			if err != nil {
-				results[idx] = shardResult{err: fmt.Errorf("shard %d context: %w", idx, err)}
-				return
-			}
-			if err := ctx.Err(); err != nil {
-				results[idx] = shardResult{err: err}
-				return
-			}
-
-			prompt := BuildShardReviewPrompt(bundle, sh, exact)
-			findings, err := a.callReviewModel(ctx, prompt, reqID)
-			if err != nil {
-				results[idx] = shardResult{err: fmt.Errorf("shard %d model: %w", idx, err)}
-				return
-			}
-			results[idx] = shardResult{findings: findings}
-
-			mu.Lock()
-			completed++
-			percent := 20 + int(float64(completed)/float64(len(plan))*65)
-			mu.Unlock()
-			report(reporter, 3, 8, percent,
-				fmt.Sprintf("Reviewing shard %d/%d", completed, len(plan)),
-				sh.Description)
-		}(i, shard)
-	}
-	wg.Wait()
-
-	summary := shardReviewSummary{Total: len(results)}
-	var all []ReviewFinding
-	for _, r := range results {
-		if r.err != nil {
-			summary.Failed++
-			summary.Errors = append(summary.Errors, r.err.Error())
-			telemetry.Counter("github_pr_review.shards_reviewed", "status", "failed")
-			a.Logger.WarnWithContext(ctx, "review_pr: shard review failed", map[string]interface{}{
-				"operation":  "review_pr",
-				"error_type": "shard_error",
-				"error":      r.err.Error(),
-				"request_id": reqID,
-			})
-			continue
-		}
-		summary.Succeeded++
-		telemetry.Counter("github_pr_review.shards_reviewed", "status", "ok")
-		all = append(all, r.findings...)
-	}
-	return all, summary, nil
-}
-
-func (a *PRReviewAgent) callReviewModel(ctx context.Context, prompt, reqID string) ([]ReviewFinding, error) {
-	if a.AI == nil {
-		return nil, fmt.Errorf("AI client not configured")
-	}
-	resp, err := a.AI.GenerateResponse(ctx, prompt, &core.AIOptions{
-		Model:          a.Config.ShardModel,
-		Temperature:    0.2,
-		ResponseFormat: "json",
-	})
+func (a *PRReviewAgent) resumeWebhookDraft(ctx context.Context, task *core.Task, input ReviewPRInput, repositoryID string) error {
+	raw, err := json.Marshal(task.Result)
 	if err != nil {
-		// Surface provider failures (auth, rate limit, billing) distinctly so
-		// operators can alert on them separately from transient shard errors.
-		var pe core.ProviderError
-		if errors.As(err, &pe) {
-			telemetry.RecordSpanError(ctx, err)
-			telemetry.Counter("github_pr_review.provider_errors",
-				"provider", pe.Provider(),
-				"status", fmt.Sprintf("%d", pe.StatusCode()),
-				"transient", fmt.Sprintf("%t", pe.IsTransient()),
-			)
-			a.Logger.ErrorWithContext(ctx, "review_pr: AI provider error", map[string]interface{}{
-				"operation":   "review_pr",
-				"error_type":  "provider_error",
-				"provider":    pe.Provider(),
-				"model":       pe.Model(),
-				"status_code": pe.StatusCode(),
-				"transient":   pe.IsTransient(),
-				"retryable":   pe.IsRetryable(),
-				"error":       pe.Error(),
-				"request_id":  reqID,
-			})
-			return nil, fmt.Errorf("AI provider %s failed: %w", pe.Provider(), err)
-		}
-		// Non-provider errors (transport, deadline, parse) — record on span
-		// but don't log here (the shard-level loop logs the wrapped error).
-		telemetry.RecordSpanError(ctx, err)
-		return nil, err
+		return err
 	}
-	return parseFindings(resp.Content)
+	var draft ReviewTaskResult
+	if err := json.Unmarshal(raw, &draft); err != nil {
+		return err
+	}
+	if draft.Owner != input.Owner || draft.Repo != input.Repo || draft.PullNumber != input.PullNumber || draft.HeadSHA != input.HeadSHA {
+		return fmt.Errorf("retained review identity differs from webhook intent")
+	}
+	if draft.SummaryStatus != "ready" || draft.ReviewID > 0 || draft.PostStatus == "failed" || !input.PostReview {
+		return nil
+	}
+	profile, err := a.ToolClient.ResolveProfile(ctx, input)
+	if err != nil {
+		return err
+	}
+	if fmt.Sprint(profile.RepositoryID) != repositoryID ||
+		profile.ID != draft.Payload.ProfileID || profile.Version != draft.Payload.ProfileVersion ||
+		draft.Payload.PullNumber != input.PullNumber || draft.Payload.CommitID != input.HeadSHA || draft.Payload.ReviewKey == "" {
+		return fmt.Errorf("retained publication payload does not match the review profile")
+	}
+	// The repository tool reconciles this exact key before checking the live
+	// head for a new write. An already-posted review survives a subsequent push.
+	if a.ShouldPostReview(ctx, input, PRBundleManifest{Profile: profile, HeadSHA: input.HeadSHA}, draft) {
+		if err := a.webhookTasks.renew(ctx, task.ID); err != nil {
+			return err
+		}
+		// The retained draft may still say skipped if the first worker stopped
+		// before saving its receipt. Treat a failed lookup as inconclusive.
+		a.publishResult(ctx, &draft, true)
+		task.Result = draft
+	}
+	return nil
 }
 
-// parseFindings decodes the model response into []ReviewFinding. Strips common
-// code-fence wrappers and tolerates a top-level object wrapping a "findings"
-// array for providers that refuse bare arrays.
 func parseFindings(raw string) ([]ReviewFinding, error) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "```json")
-	s = strings.TrimPrefix(s, "```")
-	s = strings.TrimSuffix(s, "```")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil
+	content := strings.TrimSpace(raw)
+	if strings.HasPrefix(content, "```") {
+		content = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(content, "```json"), "```"), "```"))
 	}
-	// Try bare array first.
-	var arr []ReviewFinding
-	if err := json.Unmarshal([]byte(s), &arr); err == nil {
-		return arr, nil
-	}
-	// Fallback: {"findings": [...]}
-	var wrapper struct {
-		Findings []ReviewFinding `json:"findings"`
-	}
-	if err := json.Unmarshal([]byte(s), &wrapper); err == nil {
-		return wrapper.Findings, nil
-	}
-	return nil, fmt.Errorf("could not parse model response as findings JSON")
-}
-
-// verifyEvidence runs two filters per finding:
-//
-//  1. Diff-position check: the (Path, Line, Side) must correspond to a line
-//     GitHub will accept as the target of an inline review comment — i.e. it
-//     must appear in one of the file's diff hunks on the right side. The
-//     parser is in diff_positions.go; we cache one patch fetch per file so
-//     a 50-finding review against 5 files only fetches 5 patches.
-//
-//  2. Evidence-grounding check: the finding's quoted evidence must appear in
-//     the surrounding source. Catches "line doesn't exist" and "claim
-//     invented" failure modes. Independent of the position check (a finding
-//     can land on a real diff line but reference code that isn't there).
-//
-// Both filters drop the finding silently (with a metric); callers see only
-// findings that survive both gates.
-// patchCacheEntry holds the per-path data verifyEvidence builds lazily:
-// the raw patch text (for LEFT-side context extraction) and the parsed set
-// of valid (line, side) positions (for diff-position validation).
-//
-// A nil entry means a negative cache: the patch couldn't be fetched or the
-// path isn't in the bundle. Subsequent findings on that path skip without
-// re-trying.
-type patchCacheEntry struct {
-	text      string
-	positions map[validPosition]bool
-}
-
-func (a *PRReviewAgent) verifyEvidence(
-	ctx context.Context,
-	bundle PRBundleManifest,
-	findings []ReviewFinding,
-) ([]ReviewFinding, error) {
-	// Map path → PatchArtifactID, so we don't have to scan ChangedFiles per
-	// finding when fetching patches for the diff-position cache.
-	patchArtifactByPath := make(map[string]string, len(bundle.ChangedFiles))
-	// Track which paths have a usable file artifact. RIGHT-side findings need
-	// a head-file artifact to get accurate source-line context. LEFT-side
-	// findings verify against the patch instead (deleted code lives only
-	// there) — so they don't need this.
-	hasFileArtifact := make(map[string]bool, len(bundle.ChangedFiles))
-	for _, cf := range bundle.ChangedFiles {
-		if cf.PatchArtifactID != "" {
-			patchArtifactByPath[cf.Path] = cf.PatchArtifactID
+	var findings []ReviewFinding
+	if strings.HasPrefix(content, "{") {
+		var wrapper struct {
+			Findings json.RawMessage `json:"findings"`
 		}
-		if cf.FileArtifactID != "" {
-			hasFileArtifact[cf.Path] = true
-		}
-	}
-	// Per-path cache: patch text + parsed positions. Fetched lazily — empty
-	// review = no fetches; many findings on one file = single fetch.
-	cacheByPath := make(map[string]*patchCacheEntry)
-
-	verified := make([]ReviewFinding, 0, len(findings))
-	for _, f := range findings {
-		// Re-check cancellation each iteration — verification fans out one
-		// or two bounded HTTP calls per finding and the loop can run for a
-		// while on large reviews.
-		if err := ctx.Err(); err != nil {
+		if err := json.Unmarshal([]byte(content), &wrapper); err != nil {
 			return nil, err
 		}
-		if f.Path == "" || f.Line <= 0 {
-			telemetry.Counter("github_pr_review.findings_dropped", "reason", "missing_path_or_line")
-			continue
-		}
-
-		// Fetch + parse the file's patch on first encounter.
-		entry, cached := cacheByPath[f.Path]
-		if !cached {
-			artID := patchArtifactByPath[f.Path]
-			if artID == "" {
-				// Finding references a path the bundle doesn't have a patch
-				// for — model invented a path. Drop with a diagnostic metric.
-				telemetry.Counter("github_pr_review.findings_dropped", "reason", "unknown_path")
-				cacheByPath[f.Path] = nil // negative cache
-				continue
-			}
-			slice, err := a.ToolClient.GetArtifactSlice(ctx, GetArtifactSliceRequest{
-				BundleID:   bundle.BundleID,
-				ArtifactID: artID,
-				ByteStart:  0,
-				ByteLimit:  shardContextByteLimit,
-			})
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				telemetry.Counter("github_pr_review.findings_dropped", "reason", "patch_fetch_failed")
-				cacheByPath[f.Path] = nil // negative cache for this call
-				continue
-			}
-			entry = &patchCacheEntry{
-				text:      slice.Content,
-				positions: parseValidPositions(slice.Content),
-			}
-			cacheByPath[f.Path] = entry
-		}
-		if entry == nil {
-			// Negative-cached: previous fetch failed or path unknown.
-			telemetry.Counter("github_pr_review.findings_dropped", "reason", "no_positions_for_path")
-			continue
-		}
-		if !findingMappable(f, entry.positions) {
-			// Finding's (line, side) is not a commentable diff position.
-			// Posting it would either fail late at GitHub or land at the
-			// wrong line. Drop instead.
-			telemetry.Counter("github_pr_review.findings_dropped", "reason", "not_in_diff")
-			continue
-		}
-
-		// Side-branched evidence verification:
-		//   LEFT  → verify against the patch (deleted code lives only there;
-		//           the head-file artifact wouldn't contain it). Critical for
-		//           security regressions like "this PR removed an auth check."
-		//   RIGHT → verify against the head-file artifact for richer
-		//           surrounding context. Falls back to "drop" if the file
-		//           artifact wasn't captured (rate limit, oversize, deletion);
-		//           we don't fall back to the patch here because head-file
-		//           gives strictly better context for added code.
-		side := f.Side
-		if side == "" {
-			side = "RIGHT"
-		}
-
-		var contextText string
-		if side == "LEFT" {
-			contextText = extractPatchContext(entry.text, f.Line, "LEFT", 10)
-			if contextText == "" {
-				telemetry.Counter("github_pr_review.findings_dropped", "reason", "no_left_context")
-				continue
-			}
-		} else {
-			if !hasFileArtifact[f.Path] {
-				telemetry.Counter("github_pr_review.findings_dropped", "reason", "no_file_artifact")
-				continue
-			}
-			start := f.Line - 10
-			if start < 1 {
-				start = 1
-			}
-			resp, err := a.ToolClient.GetFileContext(ctx, GetFileContextRequest{
-				BundleID:  bundle.BundleID,
-				Path:      f.Path,
-				LineStart: start,
-				LineEnd:   f.Line + 10,
-			})
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				telemetry.Counter("github_pr_review.findings_dropped", "reason", "context_fetch_failed")
-				continue
-			}
-			contextText = resp.Content
-		}
-
-		if !claimGroundedInContext(f, contextText) {
-			telemetry.Counter("github_pr_review.findings_dropped", "reason", "ungrounded_evidence")
-			continue
-		}
-		f.Side = side // normalize empty → RIGHT
-		verified = append(verified, f)
+		content = string(wrapper.Findings)
 	}
-	return verified, nil
+	if !strings.HasPrefix(strings.TrimSpace(content), "[") {
+		return nil, fmt.Errorf("expected explicit findings array")
+	}
+	if err := json.Unmarshal([]byte(content), &findings); err != nil {
+		return nil, err
+	}
+	for _, finding := range findings {
+		validSeverity := finding.Severity == "blocking" || finding.Severity == "warning" || finding.Severity == "info"
+		validPosition := finding.Path != "" && finding.Line > 0 && (finding.Side == "LEFT" || finding.Side == "RIGHT")
+		validContent := strings.TrimSpace(finding.Claim) != "" && strings.TrimSpace(finding.Evidence) != "" && strings.TrimSpace(finding.Suggestion) != ""
+		validConfidence := !math.IsNaN(finding.Confidence) && !math.IsInf(finding.Confidence, 0) && finding.Confidence >= 0 && finding.Confidence <= 1
+		if !validSeverity || !validPosition || !validContent || !validConfidence {
+			return nil, fmt.Errorf("invalid structured finding")
+		}
+	}
+	return findings, nil
 }
 
-// claimGroundedInContext checks that the finding's evidence snippet actually
-// appears in the fetched context. Normalized to whitespace-squashed lowercase
-// substrings so minor formatting differences don't cause false negatives.
-func claimGroundedInContext(f ReviewFinding, context string) bool {
-	if f.Evidence == "" {
-		// Without a quoted snippet we can't ground the claim. Require one.
+func verifyEvidence(bundle PRBundleManifest, findings []ReviewFinding) ([]ReviewFinding, []FindingRejection) {
+	verified := []ReviewFinding{}
+	gaps := []FindingRejection{}
+	files := append([]ChangedFileEntry{}, bundle.ChangedFiles...)
+	files = append(files, bundle.ContextFiles...)
+	for _, finding := range findings {
+		var completeSources []string
+		ref := bundle.HeadSHA
+		if finding.Side == "LEFT" {
+			ref = bundle.MergeBaseSHA
+		}
+		var patch *string
+		for _, file := range files {
+			switch {
+			case finding.Side == "LEFT" && file.dependencyPath(true) == finding.Path:
+				if file.BeforeRead {
+					completeSources = append(completeSources, file.Before)
+				}
+				if file.Path == finding.Path && file.Patch != nil {
+					patch = file.Patch
+				}
+			case finding.Side != "LEFT" && file.Path == finding.Path:
+				if file.SourceRead {
+					completeSources = append(completeSources, file.Source)
+				}
+				if file.Patch != nil {
+					patch = file.Patch
+				}
+			}
+		}
+		locationVerified := false
+		for _, observed := range bundle.ObservedSources {
+			if observed.Path != finding.Path || observed.Ref != ref || observed.StartLine < 1 {
+				continue
+			}
+			if observed.Complete && observed.StartLine == 1 {
+				completeSources = append(completeSources, observed.Text)
+			}
+			locationVerified = locationVerified || findingQuoteOnLine(observed.Text, finding.Line-observed.StartLine, finding.Evidence)
+		}
+		for _, source := range completeSources {
+			locationVerified = locationVerified || findingQuoteOnLine(source, finding.Line-1, finding.Evidence)
+		}
+		relocated := !locationVerified
+		if relocated {
+			line, ok := uniqueFindingLine(completeSources, finding.Evidence)
+			if !ok {
+				gaps = append(gaps, FindingRejection{Path: finding.Path, Line: finding.Line, Side: finding.Side, Reason: "This candidate was rejected because its quoted evidence could not be located unambiguously. Findings in the accepted findings list remain verified."})
+				continue
+			}
+			finding.Line, finding.RelatedAnchor = line, nil
+		}
+		inline := !relocated && patch != nil && findingMappable(finding, parseValidPositions(*patch))
+		// GitHub permits inline comments on unchanged context. Only an actual
+		// edit at the citation can support an introduced finding.
+		changed := inline && finding.Origin == "introduced" && findingMappable(finding, parseChangedPositions(*patch))
+		finding.Origin = verifiedFindingOrigin(bundle, finding, changed)
+		finding.EvidenceLineHash = ""
+		anchor := finding.RelatedAnchor
+		if anchor != nil && (inline || !relatedAnchorMappable(bundle, anchor) ||
+			publicationText(anchor.Path) != anchor.Path || privateFinding(anchor.Rationale, anchor.Evidence, "")) {
+			finding.RelatedAnchor = nil
+		}
+		finding.Inline = inline || finding.RelatedAnchor != nil
+		if publicationText(finding.Path) != finding.Path {
+			gaps = append(gaps, FindingRejection{Path: "(sensitive path)", Reason: "finding location withheld"})
+			continue
+		}
+		if finding.Sensitive || privateFinding(finding.Claim, finding.Evidence, finding.Suggestion) || publicationText(finding.BaseEvidence) != finding.BaseEvidence {
+			finding.Sensitive = true
+			finding.Claim, finding.Evidence, finding.Suggestion = privateClaim, "", privateFix
+			finding.BaseEvidence = ""
+			finding.RelatedAnchor = nil
+			finding.Inline = inline
+		}
+		finding.EvidenceStatus = "verified"
+		verified = append(verified, finding)
+	}
+	return MergeAndDedupeFindings(verified), gaps
+}
+
+func findingQuoteOnLine(source string, offset int, quote string) bool {
+	lines := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
+	if offset < 0 || offset >= len(lines) {
 		return false
 	}
-	norm := func(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
-	return strings.Contains(norm(context), norm(f.Evidence))
-}
-
-func (a *PRReviewAgent) buildResult(
-	input ReviewPRInput,
-	bundle PRBundleManifest,
-	findings []ReviewFinding,
-	skipped []SkippedFile,
-) ReviewTaskResult {
-	decision := decideEvent(findings, a.Config)
-	return ReviewTaskResult{
-		Status:       "completed",
-		Owner:        input.Owner,
-		Repo:         input.Repo,
-		PullNumber:   input.PullNumber,
-		HeadSHA:      bundle.HeadSHA,
-		Decision:     decision,
-		Summary:      buildSummary(findings, skipped),
-		Findings:     findings,
-		SkippedFiles: skipped,
+	quote = strings.Trim(strings.TrimRight(strings.ReplaceAll(quote, "\r\n", "\n"), "\n"), " \t")
+	if !strings.Contains(quote, "\n") {
+		return quote != "" && strings.Contains(lines[offset], quote)
 	}
+	return quoteStartsOnLine(lines, offset, quote)
 }
 
-// decideEvent returns REQUEST_CHANGES when there is at least one blocking
-// finding above the confidence threshold (and policy allows it); otherwise
-// COMMENT. APPROVE is out of scope for the MVP.
+// Relocation requires the same unique complete excerpt in every complete pinned read.
+func uniqueFindingLine(sources []string, evidence string) (int, bool) {
+	quote := strings.TrimSpace(strings.ReplaceAll(evidence, "\r\n", "\n"))
+	if quote == "" {
+		return 0, false
+	}
+	var location int
+	for _, source := range sources {
+		var matched int
+		lines := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
+		for i := range lines {
+			end := i + 1 + strings.Count(quote, "\n")
+			if end <= len(lines) && strings.TrimSpace(strings.Join(lines[i:end], "\n")) == quote {
+				if matched != 0 {
+					return 0, false
+				}
+				matched = i + 1
+			}
+		}
+		if matched == 0 || (location != 0 && location != matched) {
+			return 0, false
+		}
+		location = matched
+	}
+	return location, location != 0
+}
+
 func decideEvent(findings []ReviewFinding, cfg *ReviewConfig) string {
 	if cfg.AllowRequestChanges {
 		for _, f := range findings {
-			if f.Severity == "blocking" && f.Confidence >= cfg.RequestChangesMinConfidence {
+			if f.Origin == "introduced" && f.Severity == "blocking" && f.Confidence >= cfg.RequestChangesMinConfidence {
 				return "REQUEST_CHANGES"
 			}
 		}
@@ -711,81 +431,34 @@ func decideEvent(findings []ReviewFinding, cfg *ReviewConfig) string {
 	return "COMMENT"
 }
 
-func buildSummary(findings []ReviewFinding, skipped []SkippedFile) string {
-	if len(findings) == 0 {
-		return "No issues flagged in this review."
-	}
-	var blocking, warning, info int
-	for _, f := range findings {
-		switch f.Severity {
-		case "blocking":
-			blocking++
-		case "warning":
-			warning++
-		case "info":
-			info++
-		}
-	}
-	parts := []string{}
-	if blocking > 0 {
-		parts = append(parts, fmt.Sprintf("%d blocking", blocking))
-	}
-	if warning > 0 {
-		parts = append(parts, fmt.Sprintf("%d warning(s)", warning))
-	}
-	if info > 0 {
-		parts = append(parts, fmt.Sprintf("%d info", info))
-	}
-	summary := "Found " + strings.Join(parts, ", ") + "."
-	if len(skipped) > 0 {
-		summary += fmt.Sprintf(" Skipped %d file(s) (generated/lockfile).", len(skipped))
-	}
-	return summary
-}
+const cleanReviewAcknowledgment = "Review completed. The reviewed changes look good, with no actionable issues found."
 
-// ParseReviewPRInput decodes the task.Input map into a typed struct.
-func ParseReviewPRInput(in map[string]interface{}) (ReviewPRInput, error) {
-	var out ReviewPRInput
-	var ok bool
-
-	if out.Owner, ok = in["owner"].(string); !ok || out.Owner == "" {
-		return out, fmt.Errorf("input.owner is required")
+func ParseReviewPRInput(values map[string]any) (ReviewPRInput, error) {
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return ReviewPRInput{}, err
 	}
-	if out.Repo, ok = in["repo"].(string); !ok || out.Repo == "" {
-		return out, fmt.Errorf("input.repo is required")
+	var input ReviewPRInput
+	if err = json.Unmarshal(raw, &input); err != nil {
+		return input, err
 	}
-	switch v := in["pull_number"].(type) {
-	case float64:
-		out.PullNumber = int(v)
-	case int:
-		out.PullNumber = v
-	default:
-		return out, fmt.Errorf("input.pull_number is required (got %T)", in["pull_number"])
+	if input.Owner == "" || input.Repo == "" || strings.ContainsAny(input.Owner+input.Repo, "/\\ \t\r\n") || input.PullNumber <= 0 {
+		return input, fmt.Errorf("owner, repo and positive integer pull_number are required")
 	}
-	if out.PullNumber <= 0 {
-		return out, fmt.Errorf("input.pull_number must be positive")
+	if input.ReviewDepth != "" && input.ReviewDepth != "standard" {
+		return input, fmt.Errorf("review_depth supports only standard")
 	}
-	if s, ok := in["head_sha"].(string); ok {
-		out.HeadSHA = s
+	if input.ReviewFocus != "" && input.ReviewFocus != "security" {
+		return input, fmt.Errorf("review_focus supports only security")
 	}
-	if b, ok := in["post_review"].(bool); ok {
-		out.PostReview = b
+	if len(input.RequestKey) > 128 {
+		return input, fmt.Errorf("request_key exceeds 128 bytes")
 	}
-	if s, ok := in["review_depth"].(string); ok {
-		out.ReviewDepth = s
-	}
-	return out, nil
+	return input, nil
 }
 
 func report(r core.ProgressReporter, step, total, pct int, name, message string) {
-	if r == nil {
-		return
+	if r != nil {
+		_ = r.Report(&core.TaskProgress{CurrentStep: step, TotalSteps: total, StepName: name, Percentage: float64(pct), Message: message})
 	}
-	_ = r.Report(&core.TaskProgress{
-		CurrentStep: step,
-		TotalSteps:  total,
-		StepName:    name,
-		Percentage:  float64(pct),
-		Message:     message,
-	})
 }

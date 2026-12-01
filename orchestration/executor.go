@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -102,6 +103,7 @@ type SmartExecutor struct {
 	// Retry configuration
 	maxAttempts      int                // Maximum number of retry attempts (default: 2)
 	stepRetryBackoff core.BackoffConfig // Exponential backoff for step retries
+	maxHintWait      time.Duration
 
 	// HITL (Human-in-the-Loop) support
 	// When set, enables human oversight before/after step execution.
@@ -156,6 +158,7 @@ func NewSmartExecutor(catalog *AgentCatalog) *SmartExecutor {
 	if value, set, _ := resolver.duration("TRUVAG3_STEP_RETRY_MAX_DELAY", false); set {
 		backoff.MaxDelay = value
 	}
+	maxHintWait, _, _ := resolver.duration("TRUVAG3_STEP_RETRY_MAX_HINT_WAIT", true)
 	maxAttempts := 3
 	if value, set, _ := resolver.integer("TRUVAG3_STEP_RETRY_MAX_ATTEMPTS", 1); set {
 		maxAttempts = value
@@ -165,7 +168,7 @@ func NewSmartExecutor(catalog *AgentCatalog) *SmartExecutor {
 		timeout = value
 	}
 	emitConfigFallbackMetrics(resolver.diagnostics)
-	return newSmartExecutor(catalog, 5, timeout, maxAttempts, backoff)
+	return newSmartExecutor(catalog, 5, timeout, maxAttempts, backoff, maxHintWait)
 }
 
 // newSmartExecutor is the environment-free construction primitive used by the
@@ -177,6 +180,7 @@ func newSmartExecutor(
 	timeout time.Duration,
 	maxAttempts int,
 	backoff core.BackoffConfig,
+	maxHintWait time.Duration,
 ) *SmartExecutor {
 	// NewAIOrchestrator remains source compatible with callers that pass a
 	// partial config struct. Preserve the executor's historical defaults when
@@ -190,6 +194,9 @@ func newSmartExecutor(
 	}
 	if maxAttempts < 1 {
 		maxAttempts = 3
+	}
+	if maxHintWait <= 0 {
+		maxHintWait = defaultStepRetryMaxHintWait
 	}
 	if backoff.InitialDelay == 0 && backoff.MaxDelay == 0 && backoff.BackoffFactor == 0 && !backoff.JitterEnabled {
 		backoff = core.DefaultBackoffConfig()
@@ -215,6 +222,7 @@ func newSmartExecutor(
 		// brief upstream blips without burning the orchestration budget.
 		maxAttempts:      maxAttempts,
 		stepRetryBackoff: backoff,
+		maxHintWait:      maxHintWait,
 	}
 	return e
 }
@@ -3361,6 +3369,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		protected = cloneParameterMap(parameters)
 	}
 
+	retryCanceled := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		result.Attempts = attempt
 		if validationErr := validateDispatchParameters(parameters, capabilitySchema); validationErr != nil {
@@ -3431,6 +3440,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// stale failure at the same time.
 			result.Error = ""
 			result.ToolError = nil
+			result.RetryNotBefore = time.Time{}
 			result.Response = response
 
 			// Aggregate child orchestrator's token usage into parent accumulator
@@ -3450,6 +3460,9 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		// The following legacy text transformation is not a lifecycle-wide
 		// sanitization guarantee; application data protection is adopter-owned.
 		result.ToolError = componentError(responseBody)
+		notBefore, hintOverflow := componentRetryHint(err, result.ToolError)
+		result.RetryNotBefore = notBefore
+		status := extractHTTPStatusFromError(err)
 		responseBody = core.RedactSensitiveText(responseBody)
 		err = sanitizeExecutionError(err)
 		// Preserve the sanitized component failure before any analyzer or
@@ -3458,13 +3471,12 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		// retry block below; leaving Error empty makes downstream callbacks
 		// unable to classify the authoritative tool outcome.
 		result.Error = err.Error()
-		status := extractHTTPStatusFromError(err)
 		policy := componentRetryPolicy(dispatch.Response)
 		if policy != nil && !*policy {
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "Component forbids retry; stopping step", map[string]interface{}{
 					"operation": "step_retry_stopped", "step_id": step.StepID,
-					"request_id":  GetRequestID(ctx),
+					"request_id":  retryObservationRequestID(ctx),
 					"http_status": status, "reason": "component_retry_forbidden",
 				})
 			}
@@ -3911,75 +3923,82 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if nonTransientClientError(status) {
 			break
 		}
-		// Regular error handling
-		logLevel := "Debug" // Use DEBUG for retry attempts
-		if attempt == maxAttempts {
-			logLevel = "Error" // Use ERROR for final failure
+		var retryDelay time.Duration
+		willRetry := attempt < maxAttempts && ctx.Err() == nil
+		if willRetry {
+			deadline, hasDeadline := ctx.Deadline()
+			retryDelay, willRetry = hintedRetryDelay(time.Now(), e.stepRetryBackoff.Delay(attempt), e.maxHintWait,
+				notBefore, deadline, hasDeadline, hintOverflow)
+			if !willRetry {
+				e.recordStepRetryDecision(ctx, step.StepID, "deferred")
+			}
 		}
 		if e.logger != nil {
 			logData := map[string]interface{}{
 				"operation":    "agent_http_call_failed",
+				"request_id":   retryObservationRequestID(ctx),
 				"step_id":      step.StepID,
 				"agent_name":   step.AgentName,
 				"attempt":      attempt,
 				"max_attempts": maxAttempts,
 				"error":        err.Error(),
-				"will_retry":   attempt < maxAttempts,
+				"will_retry":   willRetry,
 			}
-			if logLevel == "Error" {
+			if attempt == maxAttempts {
 				e.logger.ErrorWithContext(ctx, "Agent HTTP call failed after all retries", logData)
 			} else {
-				e.logger.DebugWithContext(ctx, "Agent HTTP call failed, retrying", logData)
+				e.logger.DebugWithContext(ctx, "Agent HTTP call failed", logData)
 			}
 		}
+		if ctx.Err() != nil {
+			retryCanceled = true
+			break
+		}
+		if !willRetry {
+			break
+		}
 
-		result.Error = err.Error()
+		strategy := "exponential"
+		if notBefore.After(time.Now()) {
+			strategy = "server_hint"
+		}
+		// Span event for retry backoff visibility in Jaeger (Pattern 6: request_id first)
+		retryRequestID := retryObservationRequestID(ctx)
+		telemetry.AddSpanEvent(ctx, "step.retry.backoff",
+			attribute.String("request_id", retryRequestID),
+			attribute.String("step_id", step.StepID),
+			attribute.String("agent_name", step.AgentName),
+			attribute.Int("attempt", attempt),
+			attribute.Int64("delay_ms", retryDelay.Milliseconds()),
+			attribute.String("strategy", strategy),
+		)
 
-		// Don't retry if context is cancelled
+		if e.logger != nil {
+			e.logger.DebugWithContext(ctx, "Waiting before retry", map[string]interface{}{
+				"operation":  "retry_delay",
+				"request_id": retryRequestID,
+				"step_id":    step.StepID,
+				"agent_name": step.AgentName,
+				"attempt":    attempt,
+				"delay_ms":   retryDelay.Milliseconds(),
+				"backoff":    strategy,
+			})
+		}
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
-			return result // Exit immediately on context cancellation
-		default:
+			timer.Stop()
+		case <-timer.C:
 		}
-
-		// Wait before retry with exponential backoff + jitter
-		if attempt < maxAttempts {
-			retryDelay := e.stepRetryBackoff.Delay(attempt)
-
-			// Span event for retry backoff visibility in Jaeger (Pattern 6: request_id first)
-			retryRequestID := ""
-			if bag := telemetry.GetBaggage(ctx); bag != nil {
-				retryRequestID = bag["request_id"]
-			}
-			telemetry.AddSpanEvent(ctx, "step.retry.backoff",
-				attribute.String("request_id", retryRequestID),
-				attribute.String("step_id", step.StepID),
-				attribute.String("agent_name", step.AgentName),
-				attribute.Int("attempt", attempt),
-				attribute.Int64("delay_ms", retryDelay.Milliseconds()),
-				attribute.String("strategy", "exponential"),
-			)
-
-			if e.logger != nil {
-				e.logger.DebugWithContext(ctx, "Waiting before retry", map[string]interface{}{
-					"operation":  "retry_delay",
-					"step_id":    step.StepID,
-					"agent_name": step.AgentName,
-					"attempt":    attempt,
-					"delay_ms":   retryDelay.Milliseconds(),
-					"backoff":    "exponential",
-				})
-			}
-			timer := time.NewTimer(retryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return result
-			case <-timer.C:
-			}
+		if ctx.Err() != nil {
+			retryCanceled = true
+			break
 		}
 	}
 
+	if retryCanceled {
+		e.recordStepRetryDecision(ctx, step.StepID, "canceled")
+	}
 	result.EndTime = time.Now()
 	result.Duration = time.Since(startTime)
 
@@ -3993,7 +4012,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	}
 
 	// HITL: Post-step checks
-	if e.interruptController != nil {
+	if e.interruptController != nil && !retryCanceled {
 		if result.Success {
 			// Post-step output validation check
 			checkpoint, hitlErr := e.interruptController.CheckAfterStep(ctx, step, &result)
@@ -4473,6 +4492,10 @@ func extractHTTPStatusFromError(err error) int {
 	if err == nil {
 		return 0
 	}
+	var failure *componentHTTPError
+	if errors.As(err, &failure) {
+		return failure.status
+	}
 
 	errStr := err.Error()
 
@@ -4620,6 +4643,7 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 	if err != nil {
 		return "", "", fmt.Errorf("request failed: %w", err)
 	}
+	receivedAt := time.Now().UTC()
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			if e.logger != nil {
@@ -4634,13 +4658,15 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 	// Read response body (always, even on error - needed for type error detection)
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return "", "", fmt.Errorf("failed to read response body: %w", readErr)
+		return "", "", &componentHTTPError{cause: fmt.Errorf("failed to read response body: %w", readErr),
+			status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), receivedAt: receivedAt}
 	}
 	respBodyStr := string(respBody)
 
 	// Check status code — any 2xx is success.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", respBodyStr, fmt.Errorf("component returned status %d: %s", resp.StatusCode, respBodyStr)
+		return "", respBodyStr, &componentHTTPError{cause: fmt.Errorf("component returned status %d: %s", resp.StatusCode, respBodyStr),
+			status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), receivedAt: receivedAt}
 	}
 
 	// Parse successful response

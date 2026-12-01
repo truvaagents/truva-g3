@@ -434,21 +434,39 @@ Is your workload OK with ~5 lost tasks per pod crash?
 
 ### Metrics
 
-All metrics carry `"module", "scheduled-executor"`. Query with `{module="scheduled-executor"}` in Prometheus.
+The scheduled executor's metrics carry `"module", "scheduled-executor"`.
+Query those series with `{module="scheduled-executor"}` in Prometheus.
+
+The scheduler emits `truvag3.scheduler.ticks.total`, a monotonic counter with
+`module="orchestration"` and `outcome="leader"`, `"standby"` or `"error"`.
+Every poll increments one outcome, including idle polls that create no span.
+The legacy `truvag3.scheduler.ticks` histogram remains available with its
+original `outcome` label. Its count and sum each increase by one per poll.
+Use the new counter for cumulative tick counts and rates. Leader polls also
+record `truvag3.scheduler.tick_duration_ms` as a histogram in milliseconds.
+
+```promql
+# Poll rate by outcome in the reference collector deployment (truvag3_ prefix).
+sum by (outcome) (rate({__name__=~".*scheduler_ticks_total", module="orchestration"}[5m]))
+```
+
+The selector tolerates collector namespace prefixes. For dashboards, inspect
+your exported series and use its exact name.
 
 **Executor-side** (emitted by the scheduled-executor):
 
 | Metric | Type | Labels |
 |---|---|---|
-| `truvag3.scheduled_executor.tasks_received` | Counter | `target_agent` |
-| `truvag3.scheduled_executor.tasks_dispatched` | Counter | `target_agent`, `status` (success/error/dead_letter) |
-| `truvag3.scheduled_executor.dispatch_duration_ms` | Histogram | `target_agent`, `status` |
-| `truvag3.scheduled_executor.retry_attempts` | Counter | `target_agent`, `attempt` |
+| `truvag3.scheduled_executor.tasks_received` | Histogram (records 1 per receipt) | `target_agent` |
+| `truvag3.scheduled_executor.tasks_dispatched` | Histogram (records 1 per settlement) | `target_agent`, `status` (success/dead_letter) |
 | `truvag3.scheduled_executor.consume_errors` | Counter | `error_type` |
 | `truvag3.scheduled_executor.dlq_writes_total` | Counter | `status` (success/failure) -- **alert on any failure** |
 | `truvag3.scheduled_executor.ack_errors_total` | Counter | |
-| `truvag3.scheduled_executor.catalog_refresh_total` | Counter | `status`, `trigger` (periodic/cache_miss) |
-| `truvag3.scheduled_executor.catalog_agents_known` | Gauge | |
+| `truvag3.scheduled_executor.catalog_refresh_total` | Counter | `status`, `trigger` (periodic) |
+| `truvag3.scheduled_executor.catalog_refresh_duration_ms` | Histogram | `status`, `trigger` (periodic) |
+| `truvag3.scheduled_executor.catalog_agents_known` | Histogram (catalog size samples) | `module` on the labeled observation |
+
+For receipt and settlement rates, query the histograms’ observation counts. For catalog size, filter on `module="scheduled-executor"` to select the labeled samples. The gauge helper also records an unlabeled observation.
 
 **Agent-side** (emitted by the `/api/v1/scheduled` handler):
 
@@ -521,7 +539,7 @@ entries; page subsequent ranges when necessary.
 | `dlq_writes_total{status=failure}` | Redis transport error during DLQ persistence | **Page on this** -- tasks are permanently lost |
 | Executor not consuming tasks | BRPOP not returning | Check Redis connectivity, the shared deployment namespace, and queue key `truvag3:v1:<deployment>:tasks:queue:scheduled-executor` |
 | Duplicate task execution (Streams backend) | Ack failed, task redelivered | Check `ack_errors_total` metric; expected at-least-once behavior |
-| `catalog_agents_known` drops to 0 | Registry empty or Redis unreachable | Check Redis connectivity and agent registration |
+| Catalog size samples fall to zero | Registry empty or Redis unreachable | Check Redis connectivity and agent registration |
 
 ---
 

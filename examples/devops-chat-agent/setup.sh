@@ -204,7 +204,7 @@ load_to_kind() { truvag3_load_to_kind "devops-chat-agent:latest"; }
 
 # Setup API keys as Kubernetes secrets
 setup_k8s_secrets() {
-    truvag3_create_secret "ai-provider-keys-devops-chat-agent" "$NAMESPACE"
+    truvag3_create_secret "ai-provider-keys-devops-chat-agent" "$NAMESPACE" TRUVAG3_EMBEDDING_API_KEY
 }
 
 # Setup agent configuration from .env as ConfigMap
