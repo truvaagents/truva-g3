@@ -54,9 +54,11 @@ func (t *DevOpsChatAgent) executeApprovedCheckpointResponse(ctx context.Context,
 	return orch.ProcessRequestWithExecution(ctx, checkpoint.OriginalRequest, metadata)
 }
 
-func writeResumeError(w http.ResponseWriter, err error) {
+func (t *DevOpsChatAgent) writeResumeError(w http.ResponseWriter, r *http.Request, err error) {
 	status, code, message := orchestration.HITLErrorResponse(err)
-	writeJSON(w, status, map[string]interface{}{"error": message, "code": code})
+	if writeErr := writeJSON(w, status, map[string]interface{}{"error": message, "code": code}); writeErr != nil {
+		t.Logger.WarnWithContext(r.Context(), "Resume error response write failed", map[string]interface{}{"operation": "hitl_resume", "status": "failure", "error_type": "response_write"})
+	}
 }
 
 // terminalResumeCallback forwards progress but holds terminal notifications until
@@ -136,7 +138,6 @@ func (c *terminalResumeCallback) complete() error {
 
 func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request, checkpointID string, expiryOnly bool) {
 	startTime := time.Now()
-	setCORSHeaders(w)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -150,7 +151,7 @@ func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if checkpointID == "" || strings.Contains(checkpointID, "/") {
-		writeResumeError(w, &orchestration.ErrInvalidResumeRequest{Field: "checkpoint_id"})
+		t.writeResumeError(w, r, &orchestration.ErrInvalidResumeRequest{Field: "checkpoint_id"})
 		return
 	}
 	hitl := t.GetHITL()
@@ -169,7 +170,7 @@ func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request,
 		// authoritatively and resolves any concurrent owner.
 		checkpoint, err := hitl.CheckpointStore.LoadCheckpoint(r.Context(), checkpointID)
 		if err != nil {
-			writeResumeError(w, err)
+			t.writeResumeError(w, r, err)
 			return
 		}
 		status := checkpoint.Status
@@ -177,7 +178,7 @@ func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request,
 			status = checkpoint.ResumeState.PreviousStatus
 		}
 		if status != orchestration.CheckpointStatusExpiredApproved {
-			writeResumeError(w, &orchestration.ErrCheckpointNotResumable{CheckpointID: checkpointID, Status: status})
+			t.writeResumeError(w, r, &orchestration.ErrCheckpointNotResumable{CheckpointID: checkpointID, Status: status})
 			return
 		}
 	}
@@ -236,7 +237,7 @@ func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request,
 			terminal.finishCompletion(err)
 		}
 		if callback == nil {
-			writeResumeError(w, err)
+			t.writeResumeError(w, r, err)
 			return
 		}
 		_, code, message := orchestration.HITLErrorResponse(err)

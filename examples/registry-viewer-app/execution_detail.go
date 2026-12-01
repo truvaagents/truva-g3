@@ -490,18 +490,33 @@ func loadExecutionHITLSection(ctx context.Context, execution *StoredExecution) (
 	}
 	// The record names its owner. An explicit checkpoint view queries that owner
 	// only; it does not fan out over every registered agent or scan executions.
-	address, err := getAgentAddress(execution.AgentName)
+	owner, err := getRegisteredAgent(execution.AgentName)
+	if err != nil || owner.Address == "" || owner.Port == 0 {
+		return snapshots, nil, []string{"The owning agent is unavailable; showing the recorded checkpoint snapshot."}
+	}
+	// Stored HITL evidence also supports owner-scoped reads for legacy agents
+	// whose checkpoint endpoints predate discovery registration.
+	recordedHITL := execution.Checkpoint != nil || execution.Interrupted || execution.Metadata["resume_checkpoint_id"] != ""
+	canList := advertisesHITLRead(owner, hitlCheckpointCollection) || recordedHITL
+	canRead := advertisesHITLRead(owner, hitlCheckpointDetail) || recordedHITL
+	if !canList && !canRead {
+		return snapshots, nil, nil
+	}
+	address, err := viewerProtection.agentOrigin(owner.Address, owner.Port)
 	if err != nil {
 		return snapshots, nil, []string{"The owning agent is unavailable; showing the recorded checkpoint snapshot."}
 	}
-	requestIDs := []string{execution.RequestID}
-	if execution.OriginalRequestID != "" && execution.OriginalRequestID != execution.RequestID {
-		requestIDs = append(requestIDs, execution.OriginalRequestID)
+	var requestIDs []string
+	if canList {
+		requestIDs = append(requestIDs, execution.RequestID)
+		if execution.OriginalRequestID != "" && execution.OriginalRequestID != execution.RequestID {
+			requestIDs = append(requestIDs, execution.OriginalRequestID)
+		}
 	}
 	var warnings []string
 	var current []HITLCheckpoint
 	for _, requestID := range requestIDs {
-		resp, err := doHITLGet(ctx, address+"/hitl/checkpoints?request_id="+url.QueryEscape(requestID))
+		resp, err := doHITLGet(ctx, address+hitlCheckpointCollection+"?request_id="+url.QueryEscape(requestID))
 		if err != nil {
 			warnings = append(warnings, "Current checkpoint state could not be loaded from the owning agent.")
 			break
@@ -523,9 +538,12 @@ func loadExecutionHITLSection(ctx context.Context, execution *StoredExecution) (
 	// The list endpoint only returns pending checkpoints. Resolved approvals and
 	// resume checkpoints require exact reads, still confined to the recorded owner
 	// and the same request deadline. There are at most two recorded checkpoint IDs.
-	checkpointIDs := []string{execution.Metadata["resume_checkpoint_id"]}
-	if execution.Checkpoint != nil {
-		checkpointIDs = append(checkpointIDs, execution.Checkpoint.CheckpointID)
+	var checkpointIDs []string
+	if canRead {
+		checkpointIDs = append(checkpointIDs, execution.Metadata["resume_checkpoint_id"])
+		if execution.Checkpoint != nil {
+			checkpointIDs = append(checkpointIDs, execution.Checkpoint.CheckpointID)
+		}
 	}
 	seen := make(map[string]bool, len(checkpointIDs))
 	for _, checkpointID := range checkpointIDs {

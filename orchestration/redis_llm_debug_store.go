@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -721,20 +720,7 @@ func retryLLMDebugIndexOnly(ctx context.Context, operation func() error) error {
 }
 
 func classifyRedisDiagnostic(err error) string {
-	switch {
-	case err == nil:
-		return "none"
-	case errors.Is(err, context.Canceled):
-		return "canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
-	default:
-		var networkError net.Error
-		if errors.As(err, &networkError) && networkError.Timeout() {
-			return "timeout"
-		}
-		return "redis_backend_failure"
-	}
+	return classifyBackendDiagnostic(err, "redis_backend_failure")
 }
 
 var _ LLMDebugRetentionPreserver = (*RedisLLMDebugStore)(nil)

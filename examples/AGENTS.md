@@ -49,9 +49,19 @@ example supports it) to see that example's real commands, or read its nested
 ## Agents need their tools
 
 An agent has no built-in capabilities — it discovers tools at runtime via Redis
-and asks the LLM to plan calls. After deploying an agent, deploy the tools it
-needs (`./setup.sh deploy` in each tool dir). See
+and asks the LLM to plan calls. Before setup, read the example's `README.md` and
+`.env.example`, then inspect `./setup.sh help`. Follow the README's dependency
+order: some agents check required tools during readiness, so deploying the agent
+first will time out. Use `full-deploy` for the first component named in that
+sequence and `deploy` for subsequent components. See
 [../GETTING_STARTED.md](../GETTING_STARTED.md) §2 for the per-quickstart tool lists.
+
+For the PR-review stack, start with
+[github-pr-review-agent/README.md](github-pr-review-agent/README.md#how-to-run-this-example).
+It covers repository credentials/profiles, the reviewer allowlist, both specialist
+agents, optional DevOps Chat and the first draft/publication. Confirm which calls
+are read-only and which publish before running the verification commands; a
+configuration or syntax check does not require a paid review or GitHub write.
 
 ## Agent-owned skills
 

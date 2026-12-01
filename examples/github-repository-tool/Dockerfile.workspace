@@ -1,0 +1,28 @@
+# Local framework-source build; setup.sh selects the repository root context.
+FROM golang:1.27.4-alpine AS builder
+RUN apk add --no-cache git ca-certificates
+WORKDIR /app
+COPY core/ ./core/
+COPY telemetry/ ./telemetry/
+COPY resilience/ ./resilience/
+WORKDIR /app/examples/github-repository-tool
+COPY examples/github-repository-tool/go.mod examples/github-repository-tool/go.sum ./
+COPY examples/github-repository-tool/*.go ./
+COPY examples/github-repository-tool/internal/ ./internal/
+ENV GOWORK=off CGO_ENABLED=0 GOOS=linux GONOSUMDB=github.com/truvaagents/truva-g3/*
+RUN go mod edit -replace=github.com/truvaagents/truva-g3/core=/app/core \
+    -replace=github.com/truvaagents/truva-g3/telemetry=/app/telemetry \
+    -replace=github.com/truvaagents/truva-g3/resilience=/app/resilience
+RUN go mod tidy && go mod download
+RUN go build -trimpath -buildvcs=false -ldflags '-w -s' -o github-repository-tool .
+
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates tzdata && \
+    addgroup -g 1001 -S appgroup && adduser -u 1001 -S appuser -G appgroup
+WORKDIR /app
+COPY --from=builder --chown=appuser:appgroup /app/examples/github-repository-tool/github-repository-tool .
+COPY --chown=appuser:appgroup examples/github-repository-tool/profiles/read-only.json examples/github-repository-tool/profiles/retail-bot.json examples/github-repository-tool/profiles/repositories.json ./profiles/
+USER appuser
+ENV PORT=8394
+EXPOSE 8394
+ENTRYPOINT ["./github-repository-tool"]

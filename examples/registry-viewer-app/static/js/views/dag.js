@@ -226,8 +226,8 @@ function renderDelegatedExecutionLinks(stepID, summaries = selectedFamilySummari
     const children = findDelegatedExecutions(summaries, selected?.request_id, stepID);
     if (!children.length) return '';
     return children.map((child, index) => {
-        const kind = child.metadata?.resume_checkpoint_id ? 'resumed execution' : 'agent execution';
-        const label = `View ${kind}${children.length > 1 ? ` ${index + 1}` : ''} →`;
+        const kind = child.metadata?.resume_checkpoint_id ? 'Resumed Execution' : 'Agent Execution';
+        const label = `${kind}${children.length > 1 ? ` ${index + 1}` : ''} →`;
         const title = `${child.agent_name || 'Agent'} · ${child.request_id}`;
         return `<button type="button" class="dag-popup-detail-link" data-lineage-execution="${escapeHtmlAttribute(child.request_id)}" title="${escapeHtmlAttribute(title)}">${label}</button>`;
     }).join('');
@@ -3019,14 +3019,12 @@ function renderDAGVisualization(container, viewport = null) {
     // The trace ID is stored with the execution. This link is an optional
     // navigation affordance; no Viewer data is loaded from Jaeger.
     const traceID = selected.trace_id;
-    const failureNotice = executionFailureNotice(selected);
     const requestHelp = selected.payloads_deferred
         ? 'Overview request preview. Open Raw JSON for the complete stored request. Expand or collapse this preview.'
         : 'Expand or collapse the recorded request.';
 
     container.innerHTML = `
         <div class="dag-viz-container">
-            ${failureNotice ? `<div class="dag-lifecycle-failure" role="status" style="padding: 12px; border-left: 3px solid var(--accent-red); color: var(--text-primary); background: rgba(255,107,107,0.08);">${escapeHtml(failureNotice)}</div>` : ''}
             <div class="dag-viz-header">
                 <div class="dag-viz-title" role="button" tabindex="0" aria-expanded="false" title="${escapeHtmlAttribute(requestHelp)}" aria-label="${escapeHtmlAttribute(requestHelp)}">${formatConversationRequest(executionRequestText(selected))}</div>
                 <div class="dag-viz-meta">
@@ -6459,7 +6457,6 @@ function renderStepDetails(container) {
 
                 return `${phaseDivider}
                     <div class="dag-step-card ${status}" id="dag-step-details-${escapeHtmlAttribute(step.step_id)}" tabindex="-1">
-                        <div data-lineage-request="${escapeHtmlAttribute(selected.request_id)}" data-lineage-step="${escapeHtmlAttribute(step.step_id)}">${renderDelegatedExecutionLinks(step.step_id, lineageSummaries)}</div>
                         <div class="dag-step-header">
                             <div class="dag-step-title">
                                 <span class="dag-step-number" title="${escapeHtmlAttribute(executionStepNumberingNote(selected))}" style="${stepNumColors[status]} padding: 4px 12px; border-radius: 8px; font-weight: 700; font-size: 12px;">${executionDisplayStepLabel(idx, selected)}</span>
@@ -6606,6 +6603,7 @@ function renderStepDetails(container) {
                                 </div>
                             ` : ''}
                         </div>
+                        <div class="dag-step-execution-actions" data-lineage-request="${escapeHtmlAttribute(selected.request_id)}" data-lineage-step="${escapeHtmlAttribute(step.step_id)}">${renderDelegatedExecutionLinks(step.step_id, lineageSummaries)}</div>
                     </div>
                 `;
             }).join('')}

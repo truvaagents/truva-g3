@@ -1,0 +1,8 @@
+**
+!go.mod
+!go.sum
+!*.go
+!internal/reviewcontract/*.go
+!profiles/read-only.json
+!profiles/repositories.json
+!profiles/retail-bot.json

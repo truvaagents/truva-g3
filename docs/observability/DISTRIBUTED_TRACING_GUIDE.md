@@ -282,6 +282,13 @@ removes its stale member; typed identity preserves recording and managed
 request/root headers when baggage cannot fit. Custom HTTP hosts install the
 same core middleware; in-process callers provide `WithIncomingCall` explicitly.
 
+A single HTTP dispatch can produce several child execution records. When the
+handler starts multiple runs with the same HTTP request context, each run gets
+its own `request_id`. If valid caller information is present, the runs share a
+`parent_request_id` and any recorded `parent_step_id`. Use those fields to
+identify the caller and its step. Use timestamps or spans to see when each run
+occurred. See [Run orchestration more than once in a handler](../building/AGENT_DEVELOPMENT_GUIDE.md#run-orchestration-more-than-once-in-a-handler).
+
 For LLM-debug family attribution, nonempty root baggage retains precedence.
 If absent, built-in writers accept the validated core typed root only when
 the core current request matches the debug record's request; otherwise they
@@ -294,8 +301,10 @@ The child orchestration request span and start log expose non-empty parent
 fields. Parent IDs are not added to baggage, metric labels or LLM interaction
 payloads. `orchestrator.correlation.omitted` records `request_id` first, plus
 bounded `field` and `reason`; it does not mark business execution failed.
-Existing HTTP spans continue describing incoming transport metadata. All levels
-may share one trace; Jaeger retains the HTTP/step ancestry. The execution
+HTTP spans retain incoming transport metadata. Managed orchestration writes
+its execution identity on its own request span. If an application span
+encloses several runs, use the child spans to find each execution ID.
+All levels may share one trace, with their HTTP and step ancestry intact. The execution
 store's scalar trace lookup returns only one member and is not a lineage query.
 HITL resume restores checkpoint parentage while keeping its existing linked
 trace behavior. Raw LLM payloads and completion facts remain request-local.
@@ -515,7 +524,7 @@ Health check endpoints are called frequently by Kubernetes. You don't want to tr
 ```go
 // Use TracingMiddlewareWithConfig for more control
 config := &telemetry.TracingMiddlewareConfig{
-    ExcludedPaths: []string{"/health", "/metrics", "/ready", "/live"},
+    ExcludedPaths: []string{"/health", "/metrics", "/ready", "/live", "/api/capabilities"},
 }
 
 framework, _ := core.NewFramework(tool,
@@ -524,6 +533,10 @@ framework, _ := core.NewFramework(tool,
     ),
 )
 ```
+
+The capability catalog is also polled by agent discovery. Exclusions match the
+exact path, so skipping `/api/capabilities` still records capability calls such
+as `POST /api/capabilities/get_weather`.
 
 ### Custom Span Names
 
@@ -2106,6 +2119,15 @@ Registry Viewer reads those records rather than reconstructing them from traces.
 ### Background-Job Spans
 
 Most orchestration instrumentation in the table above is **span events** attached to a parent span that already exists for the user request. Meaningful instrumented background jobs are different: they run detached from any user request (no inbound HTTP call), so there is no pre-existing parent span to attach events to. Those jobs create dedicated root spans so each significant pass appears as a self-contained trace tree in Jaeger. Low-level storage maintenance such as `TaskIndexReconciler` remains failure-log-only, as described in the Redis/Valkey adapter boundary above.
+
+The scheduler records metrics for every poll. It creates a `scheduler.tick`
+span when it finds due schedules or when polling fails. The span uses the
+poll's start timestamp so its duration includes lock acquisition and the due
+lookup. The correlated failure log and span preserve the error returned by the
+lock or schedule store. A separate `failure_class` identifies timeouts,
+cancellations and other backend failures. Applications that require filtering
+supply their own logger or exporter. A due tick provides its span ID to the
+dispatched task for the executor's link.
 
 In-tree background jobs that follow this pattern: `memory.ReflectionJob` (LLM-driven Tier 2→3 reflection — bridging episodic events to semantic knowledge; distinct from Tier 2 `compact` maintenance), `core.MemoryStoreSweeper` (periodic eviction of expired `*core.MemoryStore` entries), and `orchestration.CheckpointExpiryProcessor` (provider-neutral HITL expiry polling and delivery).
 

@@ -21,7 +21,12 @@ func TestSetupEnvLibraryCapturesOpenRouterConfiguration(t *testing.T) {
 		"TRUVAG3_AI_SSE_EVENT_MAX_BYTES=2097152",
 		"TRUVAG3_AI_RETRY_DELAY=250ms",
 		"TRUVAG3_SETUP_AI_PROVIDER=together",
+		"TRUVAG3_EMBEDDING_API_KEY=embedding-fixture",
 		"OPENROUTER_API_KEY=must-not-enter-configmap",
+		"TRUVAG3_REDIS_PASSWORD=data-node-fixture",
+		"TRUVAG3_REDIS_USERNAME=data-user-fixture",
+		"TRUVAG3_REDIS_SENTINEL_PASSWORD=sentinel-password-fixture",
+		"TRUVAG3_REDIS_SENTINEL_USERNAME=sentinel-user-fixture",
 	}, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -41,10 +46,13 @@ kubectl() {
     fi
 }
 
+source "$env_file"
 export OPENROUTER_API_KEY="test-openrouter-key"
-truvag3_create_secret "test-provider-keys" "test-namespace"
-truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file"
+unset TRUVAG3_SETUP_AI_PROVIDER
+truvag3_create_secret "test-provider-keys" "test-namespace" TRUVAG3_EMBEDDING_API_KEY TRUVAG3_REDIS_USERNAME TRUVAG3_REDIS_PASSWORD TRUVAG3_REDIS_SENTINEL_USERNAME TRUVAG3_REDIS_SENTINEL_PASSWORD
+truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file" TRUVAG3_REDIS_PASSWORD
 `, "setup-env-contract", skillSetupLibraryPath(t), filepath.Join(tempDir, "kubectl.log"), envFile)
+	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("exercise setup environment library: %v\n%s", err, output)
@@ -55,6 +63,20 @@ truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file"
 		t.Fatal(err)
 	}
 	captured := string(capturedBytes)
+	var configArgs, secretArgs string
+	for _, line := range strings.Split(captured, "\n") {
+		if strings.HasPrefix(line, "create configmap ") {
+			configArgs = line
+		}
+		if strings.HasPrefix(line, "create secret ") {
+			secretArgs = line
+		}
+	}
+	for _, secret := range []string{"embedding-fixture", "data-node-fixture", "data-user-fixture", "sentinel-password-fixture", "sentinel-user-fixture"} {
+		if !strings.Contains(secretArgs, secret) || strings.Contains(configArgs, secret) || strings.Contains(string(output), secret) {
+			t.Error("credential must reach only the Secret and remain absent from setup output")
+		}
+	}
 	for _, expected := range []string{
 		"--from-literal=OPENROUTER_API_KEY=test-openrouter-key",
 		"--from-literal=OPENROUTER_BASE_URL=https://openrouter.example/v1",
@@ -97,8 +119,10 @@ kubectl() {
 export OPENROUTER_API_KEY="test-openrouter-key"
 export TOGETHER_API_KEY="test-together-key"
 export TRUVAG3_SETUP_AI_PROVIDER="together"
-truvag3_create_secret "test-provider-keys" "test-namespace"
+export TRUVAG3_EMBEDDING_API_KEY="independent-embedding-fixture"
+truvag3_create_secret "test-provider-keys" "test-namespace" TRUVAG3_EMBEDDING_API_KEY
 `, "setup-env-provider-isolation", skillSetupLibraryPath(t), filepath.Join(tempDir, "kubectl.log"))
+	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("exercise setup provider isolation: %v\n%s", err, output)
@@ -111,6 +135,9 @@ truvag3_create_secret "test-provider-keys" "test-namespace"
 	captured := string(capturedBytes)
 	if !strings.Contains(captured, "--from-literal=TOGETHER_API_KEY=test-together-key") {
 		t.Errorf("generated Kubernetes Secret omitted selected Together key\n%s", captured)
+	}
+	if !strings.Contains(captured, "--from-literal=TRUVAG3_EMBEDDING_API_KEY=independent-embedding-fixture") || strings.Contains(string(output), "independent-embedding-fixture") {
+		t.Error("selected chat provider lost or exposed separate embedding credential")
 	}
 	if strings.Contains(captured, "OPENROUTER_API_KEY") {
 		t.Errorf("generated Kubernetes Secret included unselected OpenRouter key\n%s", captured)

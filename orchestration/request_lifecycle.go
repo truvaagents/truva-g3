@@ -842,14 +842,10 @@ func (o *AIOrchestrator) beginRequestRun(ctx context.Context, input requestRunIn
 	}
 	ctx = withCheckpointMetadata(ctx, metadata, conversationID)
 
-	parentAttrs := []attribute.KeyValue{attribute.String("request_id", requestID)}
-	if conversationID != "" {
-		parentAttrs = append(parentAttrs, attribute.String(MetadataConversationID, conversationID))
-	}
-	telemetry.SetSpanAttributes(ctx, parentAttrs...)
 	originalRequestID := correlation.OriginalRequestID
-	telemetry.SetSpanAttributes(ctx, attribute.String("original_request_id", originalRequestID))
 
+	// The enclosing span belongs to the transport or application. A handler
+	// can run several executions under it, each with its own request identity.
 	spanName := "orchestrator.process_request"
 	if input.Delivery != deliverBuffered {
 		spanName = "orchestrator.process_request_streaming"

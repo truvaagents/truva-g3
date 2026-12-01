@@ -2,145 +2,109 @@ package main
 
 import (
 	"context"
-	"path"
+	"encoding/json"
+	"fmt"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 )
 
-// EstimatePatchTokens uses a conservative chars/3.5 heuristic for routing only.
-// This intentionally over-estimates relative to most BPE tokenizers, which is
-// the safe direction for budget gating. Authoritative token counts come from
-// the provider response after the call.
-const tokenCharRatio = 3.5
+// One UTF-8 byte per token is a conservative portable ceiling, including code.
+// The operator supplies the selected model's effective context limit.
+func estimateTokens(text string) int { return len(text) }
 
-func EstimatePatchTokens(file ChangedFileEntry) int {
-	// Without the raw patch text on hand (it lives in the artifact store),
-	// estimate from additions+deletions assuming ~80 chars per changed line.
-	chars := (file.Additions + file.Deletions) * 80
-	return int(float64(chars) / tokenCharRatio)
+func fileContext(f ChangedFileEntry) string {
+	raw, _ := json.Marshal(struct {
+		Path, PreviousPath, Status, Head, MergeBase string
+		HeadComplete, MergeBaseComplete             bool
+	}{f.Path, f.PreviousPath, f.Status, f.Source, f.Before, f.SourceRead, f.BeforeRead})
+	return string(raw) + "\n"
 }
 
-// EstimateBundleTokens sums the per-file estimates.
-func EstimateBundleTokens(files []ChangedFileEntry) int {
-	total := 0
-	for _, f := range files {
-		total += EstimatePatchTokens(f)
-	}
-	return total
-}
-
-type FileGroup struct {
-	Key   string
-	Files []ChangedFileEntry
-}
-
-// FilterFiles drops files that should not be reviewed deeply per config.
-// Returns the kept files and a parallel list of skipped files with reasons.
-func FilterFiles(files []ChangedFileEntry, cfg *ReviewConfig) ([]ChangedFileEntry, []SkippedFile) {
-	var kept []ChangedFileEntry
-	var skipped []SkippedFile
-	for _, f := range files {
-		if cfg.SkipGenerated && f.IsGenerated {
-			skipped = append(skipped, SkippedFile{Path: f.Path, Reason: "generated"})
-			continue
-		}
-		if cfg.SkipLockfiles && f.IsLockfile {
-			skipped = append(skipped, SkippedFile{Path: f.Path, Reason: "lockfile"})
-			continue
-		}
-		kept = append(kept, f)
-	}
-	return kept, skipped
-}
-
-// GroupFilesBySemanticBoundary groups files by directory as a proxy for
-// package/module. Migration and test files stay with their directory's
-// production code rather than getting split into a separate group.
-func GroupFilesBySemanticBoundary(files []ChangedFileEntry) []FileGroup {
-	groups := map[string]*FileGroup{}
-	for _, f := range files {
-		key := path.Dir(f.Path)
-		g, ok := groups[key]
-		if !ok {
-			g = &FileGroup{Key: key}
-			groups[key] = g
-		}
-		g.Files = append(g.Files, f)
-	}
-	out := make([]FileGroup, 0, len(groups))
-	for _, g := range groups {
-		out = append(out, *g)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
-	return out
-}
-
-// PlanShards packs grouped files into token-bounded shards.
 func (a *PRReviewAgent) PlanShards(ctx context.Context, bundle PRBundleManifest) ([]ReviewShard, []SkippedFile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	files, skipped := FilterFiles(bundle.ChangedFiles, a.Config)
-	groups := GroupFilesBySemanticBoundary(files)
-
-	var shards []ReviewShard
-	for _, group := range groups {
-		current := ReviewShard{Description: group.Key}
-		for _, f := range group.Files {
-			est := EstimatePatchTokens(f)
-			if current.TokenEstimate+est > a.Config.MaxShardTokens && len(current.Files) > 0 {
-				shards = append(shards, current)
-				current = ReviewShard{Description: group.Key}
-			}
-			current.Files = append(current.Files, f)
-			current.TokenEstimate += est
+	limit := min(a.Config.MaxShardTokens, a.Config.ModelInputTokens-a.Config.OutputTokens-a.Config.TokenSafetyMargin-len(reviewInstructions))
+	wholeLimit := min(a.Config.MaxWholePRTokens, a.Config.ModelInputTokens-a.Config.OutputTokens-a.Config.TokenSafetyMargin-len(reviewInstructions))
+	skipped := []SkippedFile{}
+	files := []ChangedFileEntry{}
+	for _, f := range bundle.ChangedFiles {
+		if (f.IsGenerated && a.Config.SkipGenerated) || (f.Status != "removed" && !f.SourceRead) || (f.Status == "removed" && !f.BeforeRead) {
+			skipped = append(skipped, SkippedFile{f.Path, "source unavailable or generated file excluded"})
+			continue
+		}
+		files = append(files, f)
+	}
+	all := ReviewShard{Description: "whole pull request", Files: files}
+	for _, f := range files {
+		all.Context += fileContext(f)
+	}
+	if len(files) == 0 {
+		return nil, skipped, nil
+	}
+	if estimateTokens(BuildShardReviewPrompt(bundle, all, all.Context)) <= wholeLimit {
+		return []ReviewShard{all}, skipped, nil
+	}
+	plan := []ReviewShard{}
+	current := ReviewShard{Description: "source group"}
+	for _, f := range files {
+		candidate := current
+		candidate.Files = append(append([]ChangedFileEntry{}, current.Files...), f)
+		candidate.Context += fileContext(f)
+		if estimateTokens(BuildShardReviewPrompt(bundle, candidate, candidate.Context)) <= limit {
+			current = candidate
+			continue
 		}
 		if len(current.Files) > 0 {
-			shards = append(shards, current)
+			plan = append(plan, current)
+			current = ReviewShard{Description: "source group"}
 		}
-	}
-	return PrioritizeShards(shards), skipped, nil
-}
-
-// PrioritizeShards orders shards so the riskiest ones run first. Risk is
-// scored by (a) count of risk_hints across files and (b) token estimate.
-func PrioritizeShards(shards []ReviewShard) []ReviewShard {
-	sort.SliceStable(shards, func(i, j int) bool {
-		ri, rj := shardRiskScore(shards[i]), shardRiskScore(shards[j])
-		if ri != rj {
-			return ri > rj
+		one := ReviewShard{Description: f.Path, Files: []ChangedFileEntry{f}, Context: fileContext(f)}
+		if estimateTokens(BuildShardReviewPrompt(bundle, one, one.Context)) > limit {
+			windows, omissions := splitSourceWindows(bundle, f, limit, a.Config.MaxModelCalls)
+			plan = append(plan, windows...)
+			skipped = append(skipped, omissions...)
+			continue
 		}
-		return shards[i].TokenEstimate > shards[j].TokenEstimate
-	})
-	return shards
-}
-
-func shardRiskScore(s ReviewShard) int {
-	score := 0
-	for _, f := range s.Files {
-		score += len(f.RiskHints)
+		current = one
 	}
-	return score
+	if len(current.Files) > 0 {
+		plan = append(plan, current)
+	}
+	if len(plan) > a.Config.MaxModelCalls {
+		for _, sh := range plan[a.Config.MaxModelCalls:] {
+			skipped = append(skipped, SkippedFile{sh.Description, "analysis call limit reached"})
+		}
+		plan = plan[:a.Config.MaxModelCalls]
+	}
+	if len(plan) > 1 {
+		skipped = append(skipped, SkippedFile{"(cross-file)", "sharded analysis; interactions outside each source group are not fully reviewed"})
+	}
+	return plan, skipped, nil
 }
 
-// MergeAndDedupeFindings collapses findings that refer to the same issue.
-// Dedup key is (path, line, normalized claim). Highest-confidence finding
-// wins on collision.
 func MergeAndDedupeFindings(in []ReviewFinding) []ReviewFinding {
-	seen := map[string]ReviewFinding{}
-	for _, f := range in {
-		key := f.Path + ":" + strconv.Itoa(f.Line) + ":" + normalizeClaim(f.Claim)
-		existing, ok := seen[key]
-		if !ok || f.Confidence > existing.Confidence {
-			seen[key] = f
-		}
+	// Group by location first. Distinct defects on one line can have different fixes.
+	type location struct {
+		path, side string
+		line       int
 	}
-	out := make([]ReviewFinding, 0, len(seen))
-	for _, f := range seen {
+	byLocation := make(map[location][]int)
+	out := make([]ReviewFinding, 0, len(in))
+	for _, f := range in {
+		loc := location{f.Path, f.Side, f.Line}
+		indices := byLocation[loc]
+		index := slices.IndexFunc(indices, func(i int) bool { return sameSecurityFinding(out[i], f) })
+		if index >= 0 {
+			i := indices[index]
+			out[i] = strongestFinding(out[i], f)
+			continue
+		}
+		byLocation[loc] = append(indices, len(out))
 		out = append(out, f)
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path
 		}
@@ -151,4 +115,85 @@ func MergeAndDedupeFindings(in []ReviewFinding) []ReviewFinding {
 
 func normalizeClaim(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// Retain complete lines and explicit original offsets. Windows overlap for local context.
+func splitSourceWindows(bundle PRBundleManifest, file ChangedFileEntry, limit, maxWindows int) ([]ReviewShard, []SkippedFile) {
+	head, base := strings.SplitAfter(file.Source, "\n"), strings.SplitAfter(file.Before, "\n")
+	count := max(len(head), len(base))
+	out := []ReviewShard{}
+	gaps := []SkippedFile{}
+	for start := 0; start < count; {
+		if len(out) >= maxWindows {
+			gaps = append(gaps, SkippedFile{file.Path, "additional source windows exceed analysis call limit"})
+			break
+		}
+		end := min(count, start+128)
+		var sh ReviewShard
+		for {
+			headText, baseText := "", ""
+			if start < len(head) {
+				headText = strings.Join(head[start:min(end, len(head))], "")
+			}
+			if start < len(base) {
+				baseText = strings.Join(base[start:min(end, len(base))], "")
+			}
+			raw, _ := json.Marshal(struct {
+				Path, Status    string
+				StartLine       int
+				Head, MergeBase string
+			}{file.Path, file.Status, start + 1, headText, baseText})
+			sh = ReviewShard{
+				Description: fmt.Sprintf("%s lines %d-%d", file.Path, start+1, end),
+				Files:       []ChangedFileEntry{file},
+				Context:     string(raw),
+				StartLine:   start + 1,
+				EndLine:     end,
+			}
+			if estimateTokens(BuildShardReviewPrompt(bundle, sh, sh.Context)) <= limit {
+				out = append(out, sh)
+				break
+			}
+			if end == start+1 {
+				gaps = append(gaps, SkippedFile{sh.Description, "single source line exceeds prompt budget"})
+				break
+			}
+			end = start + max(1, (end-start)/2)
+		}
+		if end >= count {
+			break
+		}
+		start = max(start+1, end-10)
+	}
+	return out, gaps
+}
+
+// Windowed prompts expose only the anchor candidates whose source is included.
+// Their serialized size participates in the existing prompt-budget checks.
+func windowDiffAnchors(file ChangedFileEntry, start, end int) []ReviewAnchor {
+	anchors := []ReviewAnchor{}
+	if file.Patch == nil {
+		return anchors
+	}
+	head, base := strings.Split(file.Source, "\n"), strings.Split(file.Before, "\n")
+	for position := range parseChangedPositions(*file.Patch) {
+		if position.Line < start || position.Line > end {
+			continue
+		}
+		lines := head
+		if position.Side == "LEFT" {
+			lines = base
+		}
+		if position.Line > len(lines) || strings.TrimSpace(lines[position.Line-1]) == "" {
+			continue
+		}
+		anchors = append(anchors, ReviewAnchor{Path: file.Path, Line: position.Line, Side: position.Side, Evidence: lines[position.Line-1]})
+	}
+	sort.Slice(anchors, func(i, j int) bool {
+		if anchors[i].Line != anchors[j].Line {
+			return anchors[i].Line < anchors[j].Line
+		}
+		return anchors[i].Side < anchors[j].Side
+	})
+	return anchors
 }

@@ -357,6 +357,20 @@ The collector is configured to:
 - Forward traces to Jaeger
 - Include resource attribution and batching for efficiency
 
+The bundled trace pipeline applies `transform/review_privacy` to DevOps Chat,
+the PR reviewer (including API and worker modes), and the security and
+dependency reviewers. Jaeger receives operational fields such as execution
+IDs, skill projection counts, and provider attempt status. The collector drops
+prompt previews, source and responses, and free-text exception details.
+It also drops model-authored plan IDs on these agents and their outbound
+capability requests, since a model can copy prompt text into that field.
+
+The reviewer manifests set `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT=128` so the bundled
+collector can retain selected event fields. Standalone reviewers default to
+zero event attributes. When using a different collector, provide equivalent
+filtering before enabling event attributes and keep the OTLP ingress within the
+trusted environment.
+
 ### Prometheus Discovery
 Uses Kubernetes service discovery to automatically find:
 - TruvaG3 agents with label `truvag3.framework/type: agent`
@@ -366,7 +380,7 @@ Uses Kubernetes service discovery to automatically find:
 ### Resource Requirements
 - **OTEL Collector**: 128Mi RAM, 100m CPU
 - **Prometheus**: 512Mi RAM, 200m CPU
-- **Jaeger**: 512Mi RAM, 200m CPU
+- **Jaeger** requests 32 MiB of memory and 25m CPU, with limits of 384 MiB and 200m CPU.
 - **Grafana**: 256Mi RAM, 100m CPU
 - **Redis**: 256Mi RAM, 100m CPU
 

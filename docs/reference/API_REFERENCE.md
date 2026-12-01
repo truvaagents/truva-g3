@@ -5700,8 +5700,47 @@ func (e *SmartExecutor) SetStepRetryBackoff(config core.BackoffConfig)
 |---|---|---|
 | `TRUVAG3_STEP_RETRY_INITIAL_DELAY` | `500ms` | Initial backoff delay. Go duration format (e.g., `500ms`, `2s`). |
 | `TRUVAG3_STEP_RETRY_MAX_DELAY` | `10s` | Maximum backoff delay cap. Go duration format. |
+| `TRUVAG3_STEP_RETRY_MAX_HINT_WAIT` | `30s` | Maximum inline wait for an eligible HTTP 429 or 503 retry with a future server hint. Configure through `ExecutionOptions.StepRetryMaxHintWait` or a positive Go duration in the environment. |
 
-**Precedence:** `SetStepRetryBackoff()` (explicit) > `TRUVAG3_STEP_RETRY_*` env vars > `core.DefaultBackoffConfig()` defaults.
+A server hint can extend an allowed retry wait:
+
+| Hint source | Accepted format |
+| --- | --- |
+| HTTP `Retry-After` | Seconds or an HTTP date |
+| Tool error `details.retry_after` | A string of seconds or an unsigned Go duration, such as `"60"` or `"1m"` |
+
+If both are valid, the executor uses the later time. If the wait exceeds the
+configured limit or reaches the caller's deadline, it returns the original failure.
+Failed step results include the UTC time in `retry_not_before` when it can be
+represented.
+
+For the ordinary backoff, `SetStepRetryBackoff()` overrides the initial and maximum
+delays loaded from `TRUVAG3_STEP_RETRY_INITIAL_DELAY` and
+`TRUVAG3_STEP_RETRY_MAX_DELAY`, which override `core.DefaultBackoffConfig()`.
+
+Configure the maximum wait for server hints separately through
+`ExecutionOptions.StepRetryMaxHintWait`. `ResolveOrchestratorConfig` applies its
+base configuration, then environment overrides, then explicit Go options. A Go
+option can therefore override `TRUVAG3_STEP_RETRY_MAX_HINT_WAIT`. The standalone
+`NewSmartExecutor` reads that environment variable and defaults to 30 seconds.
+
+```go
+// A code default: the environment may override this during resolution.
+config := orchestration.NewDefaultOrchestratorConfig()
+config.ExecutionOptions.StepRetryMaxHintWait = 20 * time.Second
+resolved, err := orchestration.ResolveOrchestratorConfig(orchestration.ConfigResolution{
+    Base:        config,
+    Environment: orchestration.EnvironmentStrict,
+})
+if err != nil {
+    return err
+}
+// Pass resolved.Config to CreateResolvedOrchestrator with your dependencies.
+```
+
+A returned `retry_not_before` is information for the caller; no deferred retry
+is automatically scheduled. Retry refusal and dispatch budgets still apply.
+
 
 ### TieredCapabilityConfig
 

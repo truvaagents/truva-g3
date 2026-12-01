@@ -1,0 +1,70 @@
+# Workspace Dockerfile for dependency-advisory-tool
+# This Dockerfile builds with LOCAL modules (uses local core and telemetry)
+# Usage (from truvag3 root): docker build -f examples/dependency-advisory-tool/Dockerfile.workspace -t dependency-advisory-tool:latest .
+
+FROM golang:1.27.4-alpine AS builder
+
+# Install build dependencies
+RUN apk add --no-cache git make gcc musl-dev ca-certificates
+
+WORKDIR /app
+
+# Copy local modules selected by the workspace build below.
+# Add more as your tool needs them (e.g., COPY ai/ ./ai/ if you import the ai module).
+COPY core/ ./core/
+COPY telemetry/ ./telemetry/
+
+# Copy the tool source
+COPY examples/dependency-advisory-tool/ ./examples/dependency-advisory-tool/
+
+WORKDIR /app/examples/dependency-advisory-tool
+
+# Configure Go build
+ENV GOWORK=off
+ENV CGO_ENABLED=0
+ENV GOOS=linux
+ENV GONOSUMDB=github.com/truvaagents/truva-g3/*
+
+# Download remaining dependencies and build
+# Workspace mode explicitly selects the copied framework sources.
+RUN go mod edit -replace=github.com/truvaagents/truva-g3/core=/app/core \
+    -replace=github.com/truvaagents/truva-g3/telemetry=/app/telemetry
+RUN go mod tidy && go mod download
+
+# Build the binary with optimizations
+ARG TARGETARCH=arm64
+RUN go build -a -installsuffix cgo \
+    -ldflags '-w -s -extldflags "-static"' \
+    -o dependency-advisory-tool .
+
+# Verify the binary was created
+RUN ls -lh dependency-advisory-tool
+
+# Runtime stage
+FROM alpine:3.23
+
+# Install runtime dependencies
+RUN apk --no-cache add ca-certificates tzdata
+
+WORKDIR /app
+
+# Create non-root user for security
+RUN addgroup -g 1001 -S appgroup && \
+    adduser -u 1001 -S appuser -G appgroup
+
+# Copy binary from builder stage
+COPY --from=builder /app/examples/dependency-advisory-tool/dependency-advisory-tool .
+
+# Change ownership to non-root user
+RUN chown appuser:appgroup /app/dependency-advisory-tool && \
+    chmod +x /app/dependency-advisory-tool
+USER appuser
+
+# Set default PORT if not provided
+ENV PORT=8405
+
+# Expose port
+EXPOSE ${PORT}
+
+# Run the binary
+ENTRYPOINT ["./dependency-advisory-tool"]

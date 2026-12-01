@@ -66,6 +66,7 @@ spec:
         runAsUser: 1001
         fsGroup: 1001
 
+      terminationGracePeriodSeconds: 90
       containers:
       - name: agent
         image: devops-chat-agent:latest
@@ -169,7 +170,7 @@ spec:
         # Readiness probe
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: http
           initialDelaySeconds: 5
           periodSeconds: 10

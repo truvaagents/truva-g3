@@ -143,7 +143,7 @@ deploy_alertmanager() {
 
 # Setup API keys as Kubernetes secrets (delegates to shared library)
 setup_api_keys() {
-    truvag3_create_secret "ai-provider-keys-event-agent" "$NAMESPACE"
+    truvag3_create_secret "ai-provider-keys-event-agent" "$NAMESPACE" TRUVAG3_EMBEDDING_API_KEY
 }
 
 # Setup agent configuration from .env as ConfigMap (delegates to shared library)

@@ -3,11 +3,12 @@
 # setup.sh - One-click setup for github-pr-review-agent
 # Modeled after examples/travel-chat-agent/setup.sh (gold standard).
 
-set -e
+set -e -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLES_DIR="$(dirname "$SCRIPT_DIR")"
 TRUVAG3_ROOT="$(dirname "$EXAMPLES_DIR")"
+cd "$SCRIPT_DIR"
 
 # Shared environment library
 source "$EXAMPLES_DIR/k8-deployment/setup-env-lib.sh"
@@ -104,6 +105,11 @@ setup_env() {
 
 load_env() { truvag3_load_env "$SCRIPT_DIR/.env"; }
 
+# Preserve feature flags without forwarding local-process endpoints to infra.
+setup_shared_infra() {
+    (unset REDIS_URL OTEL_EXPORTER_OTLP_ENDPOINT; truvag3_setup_infra)
+}
+
 build_app() {
     log_info "Building github-pr-review-agent..."
     cd "$SCRIPT_DIR"
@@ -114,17 +120,24 @@ build_app() {
 }
 
 build_docker() {
-    log_info "Building Docker image (using local workspace modules)..."
-    local no_cache=""
-    [ "${DOCKER_NO_CACHE:-}" = "true" ] && no_cache="--no-cache"
-    truvag3_build_docker "github-pr-review-agent:latest" \
-        "$SCRIPT_DIR/Dockerfile.workspace" "$TRUVAG3_ROOT" $no_cache
+    truvag3_detect_container_runtime
+    local module workspace=true
+    for module in ai core memory orchestration resilience telemetry; do
+        [ -f "$TRUVAG3_ROOT/$module/go.mod" ] || workspace=false
+    done
+    if [ "$workspace" = true ]; then
+        truvag3_build_docker "$APP_NAME:latest" "$SCRIPT_DIR/Dockerfile.workspace" "$TRUVAG3_ROOT"
+    else
+        truvag3_build_docker "$APP_NAME:latest" "$SCRIPT_DIR/Dockerfile" "$SCRIPT_DIR"
+    fi
 }
 
 load_to_kind() { truvag3_load_to_kind "github-pr-review-agent:latest"; }
 
 setup_k8s_secrets() {
-    truvag3_create_secret "ai-provider-keys-pr-review-agent" "$NAMESPACE"
+    truvag3_create_secret "ai-provider-keys-pr-review-agent" "$NAMESPACE" \
+        TRUVAG3_REDIS_USERNAME TRUVAG3_REDIS_PASSWORD \
+        TRUVAG3_REDIS_SENTINEL_USERNAME TRUVAG3_REDIS_SENTINEL_PASSWORD
     # Webhook secret lives in its own Secret so it can be rotated independently.
     if [ -n "${GITHUB_WEBHOOK_SECRET:-}" ]; then
         kubectl create secret generic github-pr-review-agent-webhook \
@@ -148,6 +161,7 @@ deploy_embedded() {
     load_env
     setup_k8s_secrets
     setup_agent_config
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
     # Remove split-mode deployments if present, then apply embedded
     kubectl delete -f "$SCRIPT_DIR/k8-deployment-api.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$SCRIPT_DIR/k8-deployment-worker.yaml" --ignore-not-found 2>/dev/null || true
@@ -164,6 +178,7 @@ deploy_split() {
     load_env
     setup_k8s_secrets
     setup_agent_config
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
     # Remove embedded deployment if present, then apply split
     kubectl delete -f "$SCRIPT_DIR/k8-deployment.yaml" --ignore-not-found 2>/dev/null || true
     kubectl apply -f "$SCRIPT_DIR/k8-deployment-api.yaml"
@@ -209,8 +224,8 @@ print_summary() {
 }
 
 # mock-webhook posts a signed synthetic pull_request payload to the agent.
-# Useful smoke test that exercises HMAC verification, dedup, and enqueue
-# without needing a real GitHub round-trip.
+# Checks webhook handling for a fixed synthetic repository and random head.
+# The normal allowlist rejects it; admission does not prove review completion.
 mock_webhook() {
     local host="${1:-$HOST}"
     local secret="${GITHUB_WEBHOOK_SECRET:-}"
@@ -223,8 +238,7 @@ mock_webhook() {
     fi
 
     local delivery_id="mock-$(date +%s)-$RANDOM"
-    # Generate a fresh head SHA each invocation so the (owner, repo, head SHA)
-    # dedup TTL doesn't make repeated smoke tests look broken.
+    # Generate a fresh fixture head so repeated smoke tests have distinct intents.
     local head_sha
     head_sha=$(openssl rand -hex 20)
 
@@ -239,6 +253,7 @@ mock_webhook() {
     "head": { "sha": "$head_sha" }
   },
   "repository": {
+    "id": 4294967295,
     "full_name": "acme/payments",
     "name": "payments",
     "owner": { "login": "acme" }
@@ -249,6 +264,7 @@ EOF
     local sig
     sig="sha256=$(printf '%s' "$payload" | openssl dgst -sha256 -hmac "$secret" -hex | awk '{print $2}')"
 
+    log_warn "Synthetic acme/payments payload: allowlist rejection is expected; this is not a real PR review test."
     log_info "POST http://$host/webhook/github  (delivery=$delivery_id, head=$head_sha)"
     # --data-binary preserves bytes exactly so the server's HMAC re-computation
     # matches; --data can transform inputs in surprising ways.
@@ -285,10 +301,10 @@ run_all() {
 
 full_deploy() {
     print_header
-    log_info "Starting full deployment (non-blocking)..."
-    truvag3_create_cluster
-    truvag3_setup_infra
+    log_info "Starting full deployment..."
     load_env
+    truvag3_create_cluster
+    setup_shared_infra
     build_docker
     load_to_kind
     deploy_embedded
@@ -298,56 +314,44 @@ full_deploy() {
 
 rebuild() {
     log_info "Rebuilding with --no-cache and redeploying..."
-    DOCKER_NO_CACHE=true build_docker
-    if command -v kind &> /dev/null; then
-        local cluster_name
-        cluster_name=$(kubectl config current-context 2>/dev/null | sed 's/kind-//')
-        if kind get clusters 2>/dev/null | grep -q "^${cluster_name}$"; then
-            load_to_kind
-        fi
-    fi
-    kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
     load_env
-    setup_k8s_secrets
-    setup_agent_config
-
-    # Restart whichever deployment(s) currently exist
-    if kubectl get deployment github-pr-review-agent -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent -n "$NAMESPACE"
-        kubectl rollout status deployment/github-pr-review-agent -n "$NAMESPACE" --timeout=120s
-    fi
-    if kubectl get deployment github-pr-review-agent-api -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment-api.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent-api -n "$NAMESPACE"
-        kubectl rollout status deployment/github-pr-review-agent-api -n "$NAMESPACE" --timeout=120s
-    fi
-    if kubectl get deployment github-pr-review-agent-worker -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment-worker.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent-worker -n "$NAMESPACE"
-        kubectl rollout status deployment/github-pr-review-agent-worker -n "$NAMESPACE" --timeout=120s
-    fi
-    log_success "Rebuild complete"
+    DOCKER_NO_CACHE=true build_docker
+    load_to_kind
+    rollout
 }
 
 rollout() {
     print_header
     load_env
+    local deployment manifest found
+    local deployments=()
+    # A missing workload is distinct from an API/permission failure. Check all
+    # roles first so an empty installation cannot report a successful rollout.
+    for deployment in github-pr-review-agent github-pr-review-agent-api github-pr-review-agent-worker; do
+        found=$(kubectl get deployment "$deployment" -n "$NAMESPACE" --ignore-not-found -o name)
+        [ -z "$found" ] || deployments+=("$deployment")
+    done
+    if [ "${#deployments[@]}" -eq 0 ]; then
+        log_error "No PR reviewer deployment found. Run deploy or deploy-split first."
+        return 1
+    fi
     setup_k8s_secrets
     setup_agent_config
-    if kubectl get deployment github-pr-review-agent -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent -n "$NAMESPACE"
-    fi
-    if kubectl get deployment github-pr-review-agent-api -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment-api.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent-api -n "$NAMESPACE"
-    fi
-    if kubectl get deployment github-pr-review-agent-worker -n "$NAMESPACE" &>/dev/null; then
-        kubectl apply -f "$SCRIPT_DIR/k8-deployment-worker.yaml"
-        kubectl rollout restart deployment/github-pr-review-agent-worker -n "$NAMESPACE"
-    fi
-    log_success "Rollout triggered"
+    truvag3_prepare_agent_skills "$SCRIPT_DIR/skills/packages"
+    for deployment in "${deployments[@]}"; do
+        case "$deployment" in
+            github-pr-review-agent) manifest=k8-deployment.yaml ;;
+            github-pr-review-agent-api) manifest=k8-deployment-api.yaml ;;
+            github-pr-review-agent-worker) manifest=k8-deployment-worker.yaml ;;
+        esac
+        kubectl apply -f "$SCRIPT_DIR/$manifest"
+        kubectl rollout restart "deployment/$deployment" -n "$NAMESPACE"
+    done
+    # Start both split roles before waiting, so neither waits on its old peer.
+    for deployment in "${deployments[@]}"; do
+        kubectl rollout status "deployment/$deployment" -n "$NAMESPACE" --timeout=120s
+    done
+    log_success "Rollout complete"
 }
 
 logs() {
@@ -389,7 +393,7 @@ Local development:
 Kubernetes cluster:
   cluster         Create a Kind cluster with NGINX Ingress
   infra           Deploy monitoring (Prometheus, Grafana, Jaeger, OTEL)
-  full-deploy     Cluster + infra + embedded deployment (one-shot, non-blocking)
+  full-deploy     Cluster + infra + embedded deployment; wait for readiness
 
 Kubernetes deployment:
   docker          Build the Docker image
@@ -397,15 +401,17 @@ Kubernetes deployment:
   deploy-embedded Same as 'deploy' (single-pod api+worker)
   deploy-split    Deploy api and worker as separate pods
   rebuild         Rebuild with --no-cache and redeploy
-  rollout         Re-apply manifests + restart (pick up new env/secrets)
+  rollout         Re-apply manifests, restart and wait for readiness
+  skills-sync     Publish and verify agent-owned review skills
+  skills-check    Compare published review skills with source
   verify          Verify the agent ingress is reachable
   logs            Tail logs across all agent components
   cleanup         Remove deployed resources
   cleanup-all     Remove resources + delete Kind cluster
 
 Smoke testing:
-  mock-webhook [host]   Send a signed synthetic pull_request webhook
-                        Default host: $HOST
+  mock-webhook [host]   Send a signed synthetic acme/payments webhook
+                        Default host: $HOST; normally rejected by the repo allowlist
 
 Access (via NGINX Ingress):
   Agent:        http://$HOST
@@ -417,7 +423,7 @@ Examples:
   $0 run-all                    # local dev
   $0 full-deploy                # one-shot K8s deploy (embedded)
   $0 deploy-split               # production-style split deployment
-  $0 mock-webhook               # smoke-test the webhook end-to-end
+  $0 mock-webhook               # check synthetic webhook handling, not a real review
 EOF
 }
 
@@ -428,11 +434,13 @@ case "${1:-help}" in
     build)            check_prerequisites; build_app ;;
     redis)            check_prerequisites; setup_redis ;;
     cluster)          check_prerequisites; print_header; truvag3_create_cluster ;;
-    infra)            check_prerequisites; print_header; truvag3_setup_infra ;;
-    docker)           check_prerequisites; build_docker ;;
-    deploy)           check_prerequisites; build_docker; load_to_kind; deploy_embedded ;;
-    deploy-embedded)  check_prerequisites; build_docker; load_to_kind; deploy_embedded ;;
-    deploy-split)     check_prerequisites; build_docker; load_to_kind; deploy_split ;;
+    infra)            check_prerequisites; load_env; print_header; setup_shared_infra ;;
+    docker)           check_prerequisites; load_env; build_docker ;;
+    skills-sync)      load_env; truvag3_sync_agent_skills "$SCRIPT_DIR/skills/packages" ;;
+    skills-check)     load_env; truvag3_check_agent_skills "$SCRIPT_DIR/skills/packages" ;;
+    deploy)           check_prerequisites; load_env; build_docker; load_to_kind; deploy_embedded ;;
+    deploy-embedded)  check_prerequisites; load_env; build_docker; load_to_kind; deploy_embedded ;;
+    deploy-split)     check_prerequisites; load_env; build_docker; load_to_kind; deploy_split ;;
     rebuild)          check_prerequisites; rebuild ;;
     rollout)          check_prerequisites; rollout ;;
     full-deploy)      check_prerequisites; full_deploy ;;
@@ -443,7 +451,7 @@ case "${1:-help}" in
             "github-pr-review-agent-service:$DEFAULT_PORT:80" \
             "grafana:3000:80" "prometheus:9090:9090" "jaeger-query:16686:80"
         ;;
-    mock-webhook)     mock_webhook "${2:-$HOST}" ;;
+    mock-webhook)     load_env; mock_webhook "${2:-$HOST}" ;;
     logs)             logs ;;
     cleanup)          cleanup ;;
     cleanup-all)      cleanup_all ;;

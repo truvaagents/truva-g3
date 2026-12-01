@@ -679,6 +679,7 @@ func NewAIOrchestrator(config *OrchestratorConfig, discovery core.Discovery, aiC
 			config.ExecutionOptions.TotalTimeout,
 			config.ExecutionOptions.RetryAttempts,
 			config.stepRetryBackoff,
+			config.ExecutionOptions.StepRetryMaxHintWait,
 		),
 		synthesizer:     NewAISynthesizer(aiClient),
 		metrics:         &OrchestratorMetrics{},
@@ -5479,7 +5480,7 @@ func intOrDefault(v, d int) int {
 // recency-fill: a failed step renders its [FAILED: <error>] marker (response ignored); a successful
 // step renders its digest/floor body.
 func stepRenderCost(s *StepResult, body string, projected ...bool) int {
-	cost := continuationStepOverhead + len(s.Instruction)
+	cost := continuationStepOverhead + len(s.Instruction) + len(continuationRetryHint(s))
 	if s.Success || len(s.ToolError) > 0 || (len(projected) > 0 && projected[0]) {
 		return cost + len(body)
 	}
@@ -5827,9 +5828,9 @@ func (o *AIOrchestrator) buildContinuationPrompt(
 			return nil, fmt.Errorf("prepare continuation result: %w", err)
 		}
 
-		fmt.Fprintf(&resultsSb, "Step %s (%s):\n  Task: %s\n  Result: %s\n",
+		fmt.Fprintf(&resultsSb, "Step %s (%s):\n  Task: %s\n  Result: %s%s\n",
 			preparedStepID, preparedAgentName, preparedInstruction,
-			renderContinuationStepResult(&preparedResult, preparedBody, projected))
+			renderContinuationStepResult(&preparedResult, preparedBody, projected), continuationRetryHint(&preparedResult))
 
 		resultsSb.WriteString("\n")
 		shown++

@@ -2920,7 +2920,9 @@ package.
 For every package:
 
 - call the deterministic validate endpoint;
-- fail CI or setup when `validation.valid` is false;
+- fail validation/CI and explicit `skills-sync` or `skills-check` when
+  `validation.valid` is false; automatic deployment preparation warns and
+  continues, as described in [Example deployment synchronization](#example-deployment-synchronization);
 - review warnings rather than ignoring them indefinitely;
 - keep concrete `should_activate` and `should_not_activate` examples; and
 - verify that resources have distinguishable `load_when` conditions.

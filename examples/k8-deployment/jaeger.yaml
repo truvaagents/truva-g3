@@ -51,7 +51,7 @@ data:
         backends:
           mem_store:
             memory:
-              max_traces: 15000
+              max_traces: 30000
 
       healthcheckv2:
         use_v2: true
@@ -126,7 +126,7 @@ spec:
             memory: "32Mi"
             cpu: "25m"
           limits:
-            memory: "256Mi"
+            memory: "384Mi"
             cpu: "200m"
         livenessProbe:
           httpGet:

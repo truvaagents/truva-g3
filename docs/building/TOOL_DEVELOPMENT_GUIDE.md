@@ -2,7 +2,19 @@
 
 This guide provides a comprehensive, step-by-step tutorial for developing tools in the TruvaG3 framework. Tools are passive components that expose capabilities to agents and can interact with external APIs to provide real-world functionality.
 
+## Using this guide with scaffolds
+
+Use this guide with the nearest `AGENTS.md`, framework design principles and
+the specialist guides linked below. Scaffold prompts and reference examples
+are supporting material; verify the specific pattern being copied against
+current contracts. Complete the [before implementation checklist](#before-implementation-checklist)
+before creating a tool or making a significant change to its capabilities or
+execution. Review the code before live deployment or testing, and
+record findings and check results in the tool's `plan.md`.
+
 ## Table of Contents
+
+- [Before implementation checklist](#before-implementation-checklist)
 
 1. [Understanding Tools in TruvaG3](#1-understanding-tools-in-truvag3)
 2. [Project Structure](#2-project-structure)
@@ -16,6 +28,105 @@ This guide provides a comprehensive, step-by-step tutorial for developing tools 
 10. [Best Practices](#10-best-practices)
 11. [Troubleshooting](#11-troubleshooting)
 12. [Advanced Telemetry](#12-advanced-telemetry)
+
+---
+
+## Before implementation checklist
+
+Record decisions, applicable source sections and planned checks in `plan.md`.
+Mark inapplicable items **N/A** with a reason. A checked planning item is not
+evidence that the implementation works. Tools do not need an orchestrator,
+agent skill bindings, an AI provider, background jobs or custom metrics merely
+to satisfy this checklist.
+
+### Decisions to record
+
+- [ ] **Read the required guides and interface rules.** Read the nearest `AGENTS.md`, this guide,
+  [Framework Design Principles](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md) and affected
+  module `ARCHITECTURE.md` files. Consult the
+  [schema](TOOL_SCHEMA_DISCOVERY_GUIDE.md),
+  [distributed tracing](../observability/DISTRIBUTED_TRACING_GUIDE.md),
+  [logging](../observability/LOGGING_IMPLEMENTATION_GUIDE.md),
+  [metrics](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping),
+  [configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md) and
+  [limits](../reference/LIMITS_CHEATSHEET.md) contracts. For tools exposing
+  framework backends, also consult the owning module and
+  [backend composition guide](../orchestration/ORCHESTRATION_BACKEND_PORTABILITY_GUIDE.md).
+- [ ] **Define capability and result contracts.** Specify routes/methods,
+  visibility, descriptions, input/output summaries and schemas. Match handler
+  validation to those contracts, including request size and field bounds.
+  Define HTTP status, structured error and `Retryable` semantics; distinguish
+  valid empty results from unavailable or incomplete evidence. Identify whether
+  each capability wraps an external API, a framework interface or local work.
+- [ ] **Decide external-effect and failure behavior.** For writes, define the
+  application's authorization, idempotency and retry rules, plus evidence of a
+  confirmed or uncertain result. Correlation headers are not authorization.
+  Set time limits for dependency calls and limits for response size, pages and retries.
+  Reuse framework error classification where applicable; avoid retries that
+  duplicate a side effect. Make optional-backend, cache and fallback behavior
+  explicit. State the source and completeness of cached or reduced results.
+- [ ] **Plan startup and shutdown.** Identify who creates and closes each client,
+  transport, cache and backend connection. Set the component type and declare
+  metrics before telemetry starts. Initialize telemetry before clients, and give
+  helpers the configured logger before they use it. Use `core.Runnable` for
+  background jobs. Test cancellation of dependency calls. Finish work before
+  closing resources and flushing telemetry. Allow enough HTTP, worker and pod
+  shutdown time; a timeout does not forcibly stop handlers.
+- [ ] **Plan distributed tracing and correlation.** Install incoming tracing
+  middleware, use traced HTTP clients for external HTTP calls, and pass
+  `r.Context()` to requests and backend methods. Preserve W3C trace/baggage and
+  supported caller correlation without inventing a new orchestration identity
+  for a tool call. Identify expected server/client spans, error observations and
+  any asynchronous links. Decide what data may enter span attributes/events.
+- [ ] **Plan logging and metrics.** Use context-aware logging for requests.
+  Record operation, status, error type, correlation IDs and `duration_ms` once
+  when each operation ends, including failed response writes. Use a limited set
+  of error categories. Keep credentials and full request/response bodies out of
+  ordinary logs and spans. Call `RecordToolCall` from the handler; it is not
+  automatic. Add custom metrics only for facts not already measured. Specify
+  who records them, their units and labels, and how to check their exported type.
+  See [Custom Metrics](#custom-metrics).
+- [ ] **Resolve configuration, probes and deployment.** Reuse supported keys
+  and resolvers, document precedence and validate tool-owned values. Externalize
+  operational budgets while preserving documented fixed limits and zero/disable
+  semantics. Align framework name, pod `app` and telemetry service identity.
+  Keep liveness process-only; choose readiness based on the dependencies required
+  to accept work. A capability listing is not a dependency probe. Use the
+  example's `setup.sh` and shared helpers, check supported verbs with `help`, and
+  keep the example portable. For browser clients, verify the required CORS
+  methods/headers and distinguish local development from production policy.
+- [ ] **Allocate the next example port.** Check the shared
+  [port allocation table](https://github.com/truvaagents/truva-g3/blob/main/examples/README.md#ports) and choose the highest
+  allocated example port plus one. Do not skip numbers or reuse an assigned
+  port. Add the new row in the same change, and align the code default,
+  `.env.example`, Dockerfiles, Kubernetes ports/probes, setup commands and README.
+- [ ] **Check references and plan acceptance evidence.** Verify the current APIs
+  and relevant code in chosen examples; an example can have a valid capability
+  while its startup or observability needs correction. Record conflicts and
+  resolutions. Map each applicable acceptance row below to its intended code
+  owner and focused success/failure/cancellation checks. Reuse existing fixtures
+  and helper suites; separate offline evidence from live calls and external writes.
+
+### Evidence to collect
+
+| Area | Acceptance evidence to plan before coding | Contract reference |
+| --- | --- | --- |
+| Capabilities and errors | Match advertised schemas to accepted input/output; cover malformed/oversized input, missing fields, valid empty data and unavailable dependencies. Check HTTP status and explicit retry permission together. | [Capabilities §5](#5-step-3-register-capabilities); [error handling](#error-handling); [ToolError contract](../../core/tool_error.go) |
+| External effects, when present | Verify duplicate requests and uncertain outcomes follow the chosen policy. A failed response write must not be treated as permission to repeat a completed mutation. | [Framework error principles](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md#error-handling-principles); [upstream error handling](#upstream-error-handling) |
+| Lifecycle | Cancel active handlers/jobs and check dependency-call termination and resource cleanup order. Exercise startup failure cleanup and record drain-timeout behavior. | [Core resource management](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management); [component lifecycle](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md#component-lifecycle-rules) |
+| Distributed tracing | Exercise the incoming middleware and actual outbound client/backend path with a known trace and caller context. Check span parentage, propagated headers and failure observations; an external service need not itself support tracing. | [Tracing §§6–7](../observability/DISTRIBUTED_TRACING_GUIDE.md); [baggage contract](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#baggage-correlation-contract) |
+| Logging and response delivery | Capture correlated completion logs for success, validation/upstream failure, cancellation and local write failure. Check logger injection, field names and payload exclusions; a successful local write does not prove the caller received the result. | [Logging §§2, 10–11](../observability/LOGGING_IMPLEMENTATION_GUIDE.md); [handler checklist](#handler-checklist) |
+| Metrics, when enabled | Verify actual exported types, counter deltas and duration observations, including failed calls. Check one accounting owner per metric, bounded labels and units; declare custom instruments before initialization when used. Custom domain metrics may be N/A. | [Custom Metrics](#custom-metrics); [metric type mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping); [RecordToolCall](../../telemetry/unified_metrics.go) |
+| Liveness and readiness | Prove liveness avoids dependency I/O. Verify the chosen readiness condition and stall any probed dependency to check the response deadline, including clients that ignore command-context cancellation. | [Deployment/probes §8](#8-step-6-add-deployment-files); [BaseTool endpoints](../../core/tool.go) |
+| Configuration and deployment | Check invalid explicit values, effective settings, secret handling, service identity and probe/drain budgets. Validate changed setup paths and browser preflight when applicable. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
+
+Follow the repository's required gates for the code being changed; this checklist
+does not require a new test suite for every tool. Before live deployment/testing,
+review actual code against the mapped contracts and record code references,
+offline results and unresolved findings in `plan.md`. After any planned live
+validation, add the observed runtime evidence before claiming completion.
+Explicitly mark checks not run; compilation or a successful response alone does
+not establish tracing, logging, metric export or lifecycle conformance.
 
 ---
 
@@ -111,25 +222,27 @@ The tool struct is the foundation of your implementation. It embeds `*core.BaseT
 package main
 
 import (
-    "os"
     "github.com/truvaagents/truva-g3/core"
+    "os"
 )
 
 // YourTool wraps an external API and exposes capabilities
 type YourTool struct {
     *core.BaseTool
-    apiKey string
-    client *YourAPIClient  // External API client
+    apiKey          string
+    maxRequestBytes int64
+    client          *YourAPIClient // External API client
 }
 
 // NewYourTool creates and initializes the tool
-func NewYourTool() *YourTool {
+func NewYourTool(limits ToolLimits) *YourTool {
     apiKey := os.Getenv("YOUR_API_KEY")
 
     tool := &YourTool{
-        BaseTool: core.NewTool("your-service"),
-        apiKey:   apiKey,
-        client:   NewYourAPIClient(apiKey),
+        BaseTool:        core.NewTool("your-tool"),
+        apiKey:          apiKey,
+        client:          NewYourAPIClient(apiKey, limits),
+        maxRequestBytes: limits.RequestBytes,
     }
 
     // Register all capabilities
@@ -175,6 +288,7 @@ import (
     "fmt"
     "io"
     "net/http"
+    "net/url"
     "time"
 
     "github.com/truvaagents/truva-g3/telemetry"
@@ -182,13 +296,14 @@ import (
 
 // YourAPIClient handles communication with the external API
 type YourAPIClient struct {
-    apiKey     string
-    baseURL    string
-    httpClient *http.Client
+    apiKey           string
+    baseURL          string
+    httpClient       *http.Client
+    maxResponseBytes int64
 }
 
 // NewYourAPIClient creates a configured API client with distributed tracing
-func NewYourAPIClient(apiKey string) *YourAPIClient {
+func NewYourAPIClient(apiKey string, limits ToolLimits) *YourAPIClient {
     // Use telemetry.NewTracedHTTPClientWithTransport for automatic trace propagation
     // This creates a child span for every outgoing HTTP call, providing visibility
     // into external API latency, status codes, and URLs in Jaeger
@@ -197,12 +312,13 @@ func NewYourAPIClient(apiKey string) *YourAPIClient {
         MaxIdleConnsPerHost: 10,
         IdleConnTimeout:     90 * time.Second,
     })
-    tracedClient.Timeout = 30 * time.Second
+    tracedClient.Timeout = limits.UpstreamTimeout
 
     return &YourAPIClient{
-        apiKey:     apiKey,
-        baseURL:    "https://api.example.com",
-        httpClient: tracedClient,
+        apiKey:           apiKey,
+        baseURL:          "https://api.example.com",
+        httpClient:       tracedClient,
+        maxResponseBytes: limits.ResponseBytes,
     }
 }
 ```
@@ -221,43 +337,54 @@ httpClient := telemetry.NewTracedHTTPClient(nil)
 ```go
 // GetData fetches data from the external API
 func (c *YourAPIClient) GetData(ctx context.Context, param string) (*APIResponse, error) {
-    // Build the request URL
-    url := fmt.Sprintf("%s/endpoint?param=%s&token=%s",
-        c.baseURL, param, c.apiKey)
-
-    // Create request with context for cancellation and tracing
-    req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+    endpoint, err := url.Parse(c.baseURL + "/endpoint")
     if err != nil {
-        return nil, fmt.Errorf("failed to create request: %w", err)
+        return nil, fmt.Errorf("invalid upstream endpoint")
     }
+    query := endpoint.Query()
+    query.Set("param", param)
+    endpoint.RawQuery = query.Encode()
 
-    // Set required headers
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+    if err != nil {
+        return nil, fmt.Errorf("create upstream request: %w", err)
+    }
+    // Use the upstream's documented authentication scheme. This example
+    // uses a header so credentials never enter a traced URL.
+    req.Header.Set("Authorization", "Bearer "+c.apiKey)
     req.Header.Set("Accept", "application/json")
-    req.Header.Set("User-Agent", "TruvaG3-YourTool/1.0")
 
-    // Execute the request
     resp, err := c.httpClient.Do(req)
     if err != nil {
-        return nil, fmt.Errorf("API request failed: %w", err)
+        return nil, fmt.Errorf("upstream transport: %w", err)
     }
     defer resp.Body.Close()
-
-    // Check response status
     if resp.StatusCode != http.StatusOK {
-        body, _ := io.ReadAll(resp.Body)
-        return nil, fmt.Errorf("API error (status %d): %s",
-            resp.StatusCode, string(body))
+        // ClassifyUpstreamError recognizes this status form. Do not copy the
+        // upstream body into an error: it may contain credentials or user data.
+        return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
     }
-
-    // Parse response
+    body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
+    if err != nil {
+        return nil, fmt.Errorf("read upstream response: %w", err)
+    }
+    if int64(len(body)) > c.maxResponseBytes {
+        return nil, fmt.Errorf("upstream response exceeds configured byte limit")
+    }
     var result APIResponse
-    if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-        return nil, fmt.Errorf("failed to decode response: %w", err)
+    if err := json.Unmarshal(body, &result); err != nil {
+        return nil, fmt.Errorf("invalid upstream JSON")
     }
 
     return &result, nil
 }
 ```
+
+`ToolLimits` is loaded in [Step 5](#7-step-5-create-the-main-entry-point).
+This single-result API has no pagination. For a paginated API, also bound the
+page count and aggregate bytes, and report whether results are complete.
+Log safe failure categories rather than raw errors, URLs or response bodies;
+see the [logging disclosure contract](../observability/LOGGING_IMPLEMENTATION_GUIDE.md#logging-checklist-for-new-code).
 
 ### Response Structs
 
@@ -288,13 +415,13 @@ Capabilities define what your tool can do. Each capability has a name, descripti
 
 TruvaG3 uses a progressive enhancement approach for AI to generate correct payloads:
 
-| Phase | Mechanism | Accuracy | When to Use |
+| Phase | Mechanism | What it provides | When to Use |
 |-------|-----------|----------|-------------|
-| Phase 1 | Description only | ~85-90% | Simplest capabilities |
-| Phase 2 | Field hints (InputSummary) | ~95% | **Recommended for most tools** |
-| Phase 3 | Full JSON Schema validation | ~99% | Complex nested structures |
+| Phase 1 | Description only | Natural-language guidance | Simplest capabilities |
+| Phase 2 | Field hints (InputSummary) | Field names, types and examples | **Recommended for most tools** |
+| Phase 3 | Full JSON Schema validation | Machine-checkable structure | Complex nested structures |
 
-**For most tools, Phase 2 (InputSummary) provides the best balance of accuracy and simplicity.**
+**Start with `InputSummary` for field guidance; add JSON Schema for structural validation.** Neither establishes semantic correctness or a guaranteed accuracy rate.
 
 ### Capability Registration with InputSummary
 
@@ -322,46 +449,53 @@ func (t *YourTool) registerCapabilities() {
         },
     })
 
-    // Capability with required and optional fields
-    t.RegisterCapability(core.Capability{
-        Name:        "search_data",
-        Description: "Searches for data matching criteria. Required: query (search term). Optional: limit (max results, default 10), from_date and to_date (YYYY-MM-DD format).",
-        InputTypes:  []string{"json"},
-        OutputTypes: []string{"json"},
-        Handler:     t.handleSearchData,
+}
+```
 
-        InputSummary: &core.SchemaSummary{
-            RequiredFields: []core.FieldHint{
-                {
-                    Name:        "query",
-                    Type:        "string",
-                    Example:     "technology",
-                    Description: "Search query term",
-                },
-            },
-            OptionalFields: []core.FieldHint{
-                {
-                    Name:        "limit",
-                    Type:        "integer",
-                    Example:     "10",
-                    Description: "Maximum number of results to return",
-                },
-                {
-                    Name:        "from_date",
-                    Type:        "string",
-                    Example:     "2024-01-01",
-                    Description: "Start date in YYYY-MM-DD format",
-                },
-                {
-                    Name:        "to_date",
-                    Type:        "string",
-                    Example:     "2024-01-31",
-                    Description: "End date in YYYY-MM-DD format",
-                },
+For a search capability, implement `handleSearchData` and then add this
+registration inside `registerCapabilities`. Its advertised limits must match
+the handler's validation:
+
+```go
+// Capability with required and optional fields
+t.RegisterCapability(core.Capability{
+    Name:        "search_data",
+    Description: "Searches for data matching criteria. Required: query (search term). Optional: limit (max results, default 10), from_date and to_date (YYYY-MM-DD format).",
+    InputTypes:  []string{"json"},
+    OutputTypes: []string{"json"},
+    Handler:     t.handleSearchData,
+
+    InputSummary: &core.SchemaSummary{
+        RequiredFields: []core.FieldHint{
+            {
+                Name:        "query",
+                Type:        "string",
+                Example:     "technology",
+                Description: "Search query term",
             },
         },
-    })
-}
+        OptionalFields: []core.FieldHint{
+            {
+                Name:        "limit",
+                Type:        "integer",
+                Example:     "10",
+                Description: "Maximum number of results to return",
+            },
+            {
+                Name:        "from_date",
+                Type:        "string",
+                Example:     "2024-01-01",
+                Description: "Start date in YYYY-MM-DD format",
+            },
+            {
+                Name:        "to_date",
+                Type:        "string",
+                Example:     "2024-01-31",
+                Description: "End date in YYYY-MM-DD format",
+            },
+        },
+    },
+})
 ```
 
 ### InputSummary Components
@@ -584,9 +718,14 @@ type GetDataResponse struct {
 ### Handler Implementation Pattern
 
 ```go
+// handlers.go
+package main
+
 import (
     "encoding/json"
+    "errors"
     "fmt"
+    "io"
     "net/http"
     "strings"
     "time"
@@ -596,207 +735,105 @@ import (
     "go.opentelemetry.io/otel/attribute"
 )
 
-// Error codes for your tool (define constants for consistency)
-const (
-    ErrCodeInvalidRequest     = "INVALID_REQUEST"
-    ErrCodeServiceUnavailable = "SERVICE_UNAVAILABLE"
-    ErrCodeInvalidInput       = "INVALID_INPUT"
-)
-
-func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
-    // 1. Get context and start timing for duration tracking
-    ctx := r.Context()
-    startTime := time.Now()
-
-    // 2. Extract request ID from upstream baggage (set by orchestrator)
-    //    Falls back to X-TruvaG3-Request-ID header (set by executor)
-    var requestID string
-    if baggage := telemetry.GetBaggage(ctx); baggage != nil {
-        requestID = baggage["request_id"]
-    }
+func (t *YourTool) handleGetData(w http.ResponseWriter, r *http.Request) {
+    ctx, started := r.Context(), time.Now()
+    requestID := telemetry.GetBaggage(ctx)["request_id"]
     if requestID == "" {
         requestID = r.Header.Get("X-TruvaG3-Request-ID")
     }
+    status, errorType := "error", ""
+    defer func() {
+        if ctx.Err() != nil && status != "success" {
+            errorType = "cancelled"
+        }
+        duration := time.Since(started).Milliseconds()
+        telemetry.RecordToolCall("your-tool", "get_data", float64(duration), status)
+        fields := map[string]interface{}{
+            "operation": "get_data", "request_id": requestID,
+            "status": status, "duration_ms": duration,
+        }
+        if errorType != "" {
+            fields["error_type"] = errorType
+            fields["error"] = errorType // Bounded classification, never raw payloads.
+            telemetry.RecordSpanError(ctx, fmt.Errorf("%s", errorType))
+            if errorType == "invalid_request" || errorType == "cancelled" {
+                t.Logger.WarnWithContext(ctx, "get_data rejected", fields)
+            } else {
+                t.Logger.ErrorWithContext(ctx, "get_data failed", fields)
+            }
+        } else {
+            t.Logger.InfoWithContext(ctx, "get_data completed", fields)
+        }
+    }()
 
-    // 3. Log the incoming request with required fields
-    t.Logger.InfoWithContext(ctx, "Processing get_data request", map[string]interface{}{
-        "operation":  "get_data",
-        "method":     r.Method,
-        "path":       r.URL.Path,
-        "request_id": requestID,
-    })
-
-    // 4. Add span event for request received
-    telemetry.AddSpanEvent(ctx, "request_received",
-        attribute.String("method", r.Method),
-        attribute.String("path", r.URL.Path),
-        attribute.String("operation", "get_data"),
-    )
-
-    // 5. Decode and validate request
-    var req GetDataRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        telemetry.RecordSpanError(ctx, err) // Record on span for Jaeger visibility
-        t.Logger.ErrorWithContext(ctx, "Failed to decode request", map[string]interface{}{
-            "operation":   "get_data",
-            "error":       err.Error(),
-            "error_type":  "decode_error",
-            "request_id":  requestID,
-            "status":      "failure",
-            "duration_ms": time.Since(startTime).Milliseconds(),
-        })
-        t.sendError(rw, "Invalid request format", http.StatusBadRequest, ErrCodeInvalidRequest)
-        return
+    // One response writer observes local delivery errors on every path.
+    send := func(code int, response core.ToolResponse) {
+        w.Header().Set("Content-Type", "application/json")
+        w.WriteHeader(code)
+        if err := json.NewEncoder(w).Encode(response); err != nil {
+            errorType = "response_write"
+            return // Headers may be committed; never send a second response.
+        }
+        if response.Success {
+            status = "success"
+        }
+    }
+    failInput := func(code int, message string) {
+        errorType = "invalid_request"
+        send(code, core.ToolResponse{Success: false, Error: &core.ToolError{
+            Code: "INVALID_REQUEST", Message: message,
+            Category: core.CategoryInputError, Retryable: false,
+        }})
     }
 
-    // 6. Normalize and validate input
+    if r.Method != http.MethodPost {
+        w.Header().Set("Allow", http.MethodPost)
+        failInput(http.StatusMethodNotAllowed, "Only POST supported")
+        return
+    }
+    telemetry.AddSpanEvent(ctx, "request_received",
+        attribute.String("operation", "get_data"),
+        attribute.String("request_id", requestID))
+    r.Body = http.MaxBytesReader(w, r.Body, t.maxRequestBytes)
+    body, err := io.ReadAll(r.Body)
+    if err != nil {
+        var tooLarge *http.MaxBytesError
+        if errors.As(err, &tooLarge) {
+            failInput(http.StatusRequestEntityTooLarge, "Request exceeds byte limit")
+        } else {
+            failInput(http.StatusBadRequest, "Cannot read request")
+        }
+        return
+    }
+    var req GetDataRequest
+    if err := json.Unmarshal(body, &req); err != nil {
+        failInput(http.StatusBadRequest, "Invalid JSON request")
+        return
+    }
     req.ID = strings.TrimSpace(req.ID)
     if req.ID == "" {
-        err := fmt.Errorf("id is required")
-        telemetry.RecordSpanError(ctx, err) // Record on span for Jaeger visibility
-        t.Logger.WarnWithContext(ctx, "Empty ID in request", map[string]interface{}{
-            "operation":   "get_data",
-            "error_type":  "validation_error",
-            "request_id":  requestID,
-            "status":      "failure",
-            "duration_ms": time.Since(startTime).Milliseconds(),
-        })
-        t.sendError(rw, "ID is required", http.StatusBadRequest, ErrCodeInvalidInput)
+        failInput(http.StatusBadRequest, "ID is required")
         return
     }
 
-    // 7. Log validated request
-    t.Logger.InfoWithContext(ctx, "Received get_data request", map[string]interface{}{
-        "operation":  "get_data",
-        "id":         req.ID,
-        "request_id": requestID,
-    })
-
-    // 8. Add span event before external API call
     telemetry.AddSpanEvent(ctx, "calling_external_api",
-        attribute.String("id", req.ID),
-        attribute.String("api", "get_data"),
-    )
-
-    // 9. Call external API with timing
-    apiStartTime := time.Now()
+        attribute.String("request_id", requestID))
     data, err := t.client.GetData(ctx, req.ID)
-    apiDuration := time.Since(apiStartTime)
-
-    // 10. Handle API errors or build response
-    var result GetDataResponse
-
     if err != nil || data == nil {
         if err == nil {
-            err = fmt.Errorf("external API returned no data")
+            err = fmt.Errorf("upstream returned no data")
         }
-        // Classify the original error, but sanitize all observation/response text.
         info := core.ClassifyUpstreamError(err)
-        safeError := core.RedactSensitiveText(err.Error())
-
-        // Record sanitized error text on the span for Jaeger visibility.
-        if err != nil {
-            telemetry.RecordSpanError(ctx, fmt.Errorf("%s", safeError))
-        }
-
-        // Log the failure with context
-        t.Logger.WarnWithContext(ctx, "External API call failed", map[string]interface{}{
-            "operation":   "get_data",
-            "error":       safeError,
-            "error_type":  "api_error",
-            "id":          req.ID,
-            "request_id":  requestID,
-            "api_latency": apiDuration.String(),
-        })
-
-        // ClassifyUpstreamError extracts the upstream HTTP status from the error
-        // message and maps it to the correct tool response for orchestrator routing.
-        //
-        // Alternative: If your tool provides fallback/mock data, skip the
-        // sendUpstreamError + return and assign: result = generateFallbackData(req.ID)
-        t.sendUpstreamError(rw, "Data fetch failed: "+safeError, info)
+        errorType = "upstream_error"
+        send(info.HTTPStatus, core.ToolResponse{Success: false, Error: &core.ToolError{
+            Code: info.Code, Message: "Upstream data request failed",
+            Category: info.Category, Retryable: info.Retryable,
+        }})
         return
-    } else {
-        // Log successful API call
-        t.Logger.InfoWithContext(ctx, "External API call successful", map[string]interface{}{
-            "operation":   "get_data",
-            "id":          req.ID,
-            "request_id":  requestID,
-            "api_latency": apiDuration.String(),
-        })
-
-        // Map API response to our response format
-        result = GetDataResponse{
-            ID:        req.ID,
-            Data:      data.Data,
-            Timestamp: data.Timestamp,
-            Source:    "External API",
-        }
     }
-
-    // 11. Optional: Cache the result
-    cacheKey := fmt.Sprintf("data:%s", req.ID)
-    cacheData, _ := json.Marshal(result)
-    t.Memory.Set(ctx, cacheKey, string(cacheData), 5*time.Minute)
-
-    // 12. Send successful response wrapped in core.ToolResponse
-    rw.Header().Set("Content-Type", "application/json")
-    response := core.ToolResponse{
-        Success: true,
-        Data:    result,
-    }
-    json.NewEncoder(rw).Encode(response)
-
-    // 13. Add success span event
-    telemetry.AddSpanEvent(ctx, "data_retrieved",
-        attribute.String("id", req.ID),
-        attribute.String("source", result.Source),
-    )
-
-    // 14. Log completion with required fields
-    t.Logger.InfoWithContext(ctx, "get_data request completed", map[string]interface{}{
-        "operation":   "get_data",
-        "id":          req.ID,
-        "source":      result.Source,
-        "request_id":  requestID,
-        "status":      "success",
-        "duration_ms": time.Since(startTime).Milliseconds(),
-    })
-}
-
-// sendError sends a structured error response for LOCAL validation errors
-// (decode failures, missing fields, invalid input).
-// Use sendUpstreamError for external API failures instead.
-func (t *YourTool) sendError(rw http.ResponseWriter, message string, status int, code string) {
-    rw.Header().Set("Content-Type", "application/json")
-    rw.WriteHeader(status)  // CRITICAL: must be called before json.Encode
-
-    response := core.ToolResponse{
-        Success: false,
-        Error: &core.ToolError{
-            Code:      code,
-            Message:   message,
-            Retryable: status >= 500, // Conservative default: local 4xx errors refuse correction
-        },
-    }
-    json.NewEncoder(rw).Encode(response)
-}
-
-// sendUpstreamError sends a structured error response for UPSTREAM API failures.
-// Uses core.ClassifyUpstreamError to map the upstream HTTP status to the correct
-// tool response status, category, and retryable flag for orchestrator routing.
-func (t *YourTool) sendUpstreamError(rw http.ResponseWriter, message string, info core.UpstreamErrorInfo) {
-    rw.Header().Set("Content-Type", "application/json")
-    rw.WriteHeader(info.HTTPStatus)
-    json.NewEncoder(rw).Encode(core.ToolResponse{
-        Success: false,
-        Error: &core.ToolError{
-            Code:      info.Code,
-            Message:   message,
-            Category:  info.Category,
-            Retryable: info.Retryable,
-        },
-    })
+    send(http.StatusOK, core.ToolResponse{Success: true, Data: GetDataResponse{
+        ID: req.ID, Data: data.Data, Timestamp: data.Timestamp, Source: "External API",
+    }})
 }
 ```
 
@@ -809,11 +846,14 @@ func (t *YourTool) sendUpstreamError(rw http.ResponseWriter, message string, inf
 > breaking error routing (resilience retries, LLM error analysis) and causing the DAG
 > visualization to show failed steps as green/completed.
 >
-> Always use a `sendError()` helper (shown above) or `core.HTTPStatusForCategory()` to set
+> Use a shared response writer (such as `send` above) or `core.HTTPStatusForCategory()` to set
 > the correct HTTP status code. See [core/tool_error.go](https://github.com/truvaagents/truva-g3/blob/main/core/tool_error.go) for the
 > category-to-status mapping (e.g., `CategoryServiceError` → 503).
 
 ### Handler Checklist
+
+Use this while implementing the contracts recorded in the
+[before implementation checklist](#before-implementation-checklist).
 
 `BaseTool` servers capture the incoming caller's request/step/root headers
 automatically in the separate `core.IncomingCall` slot. A custom HTTP server
@@ -824,34 +864,52 @@ envelopes emit a bounded warning and leave application processing available.
 Legacy `ExtractRequestContext` remains an explicit current-context helper for
 non-orchestrating handlers that intentionally record under the invoking request.
 
-Every handler should:
+For each applicable handler:
 
-- [ ] Extract context from request: `ctx := r.Context()`
-- [ ] Track start time: `startTime := time.Now()`
-- [ ] Extract request ID from baggage (primary) or `X-TruvaG3-Request-ID` header (fallback)
-- [ ] Log the incoming request with `InfoWithContext` (include `operation`, `request_id`)
-- [ ] Add span event for request received with `telemetry.AddSpanEvent()`
-- [ ] Decode JSON body and handle decode errors:
-  - Record on span: `telemetry.RecordSpanError(ctx, err)`
-  - Log with `ErrorWithContext` (include `operation`, `error_type`, `request_id`)
-  - Return error via `sendError()` helper
-- [ ] Validate and normalize input (check required fields, bounds, etc.)
-- [ ] Handle validation errors:
-  - Record on span: `telemetry.RecordSpanError(ctx, err)`
-  - Log with `WarnWithContext` (include `operation`, `error_type`, `request_id`)
-  - Return error via `sendError()` helper
-- [ ] Log validated request parameters
-- [ ] Add span event before external API call
-- [ ] Call external API with context and measure duration
-- [ ] Handle upstream API errors with `sendUpstreamError` + `core.ClassifyUpstreamError(err)`:
-  - Record on span: `telemetry.RecordSpanError(ctx, err)`
-  - Log with `WarnWithContext` or `ErrorWithContext` (include `operation`, `error_type`)
-  - Return classified error: `t.sendUpstreamError(rw, msg, core.ClassifyUpstreamError(err))`
-  - **Do NOT** use `sendError` for upstream failures — it bypasses error classification
-- [ ] Set `Content-Type: application/json` header
-- [ ] Wrap response in `core.ToolResponse{Success: true, Data: result}`
-- [ ] Add span event for successful completion
-- [ ] Log completion with required fields: `operation`, `status`, `duration_ms`, `request_id`
+- [ ] Derive work from `r.Context()` and record start time. Preserve trace,
+  baggage and supported caller identity through dependency calls; do not replace
+  the request context with `context.Background()`.
+- [ ] Obtain the invoking request ID from baggage, with the supported header
+  fallback when needed. Keep correlation separate from authorization.
+- [ ] Use the configured logger's context-aware methods, with nil guards where
+  logging is optional. Include `operation` and available `request_id`; log only
+  approved, non-secret metadata, not every validated request field.
+- [ ] Enforce the advertised method, input schema and request/field limits.
+  Handle malformed JSON and validation failures before calling dependencies.
+- [ ] Pass context and bounded budgets to external HTTP or backend calls.
+  Use the traced HTTP client for HTTP calls and close response bodies. Add
+  domain events only where they explain work beyond existing HTTP spans.
+- [ ] Classify upstream failures using the original error before applying the
+  application's observation/response disclosure policy. For external HTTP
+  errors use `ClassifyUpstreamError` with a compatible status-bearing error;
+  for interface-backed tools use their documented error mapping. Set the
+  correct HTTP status and structured error before encoding the response.
+- [ ] Set retry permission deliberately for the identified condition and its
+  side effects. Do not turn every failure into a retryable 5xx response.
+- [ ] Record safe failure details on spans and logs with bounded `error_type`.
+  Distinguish invalid input, dependency failure, timeout and cancellation;
+  redact or omit sensitive text where the error is handled. Do not assume the
+  framework removes sensitive data automatically.
+- [ ] Set JSON content type and return the documented success shape
+  (`core.ToolResponse` is the standard envelope). Report optional-backend or
+  fallback limitations when they change the meaning of the result.
+- [ ] Observe encode/write errors on success and error responses; observe flush
+  errors if streaming. Once a response is partially written, record the failure
+  without trying to replace it with another HTTP status. Keep any confirmed
+  external effect separate from response delivery failure.
+- [ ] Record terminal `operation`, `status`, `duration_ms` and available
+  `request_id` on every exit path. Record local delivery success only after the
+  write succeeds; this does not guarantee receipt by the caller.
+- [ ] Account for each call once through `telemetry.RecordToolCall`, including
+  early failures, at one owning handler/wrapper. Add only the chosen custom
+  outcome/domain metrics, with fixed labels and verified instrument names.
+  Keep request, trace, session and resource IDs out of metric labels.
+
+Step 4 centralizes completion logging, tool-call metrics and response-write
+observation. Adapt its limits and retry mapping to your capability. The
+[dependency-advisory tool's handler](../../examples/dependency-advisory-tool/handlers.go)
+is another reference for deferred call accounting; inspect the relevant path
+before reusing it.
 
 > **Want More?** For advanced telemetry features including custom metrics (Counter, Histogram, Gauge), log-trace correlation via `GetTraceContext()`, span enrichment with `SetSpanAttributes()`, and unified metrics, see [Section 12: Advanced Telemetry](#12-advanced-telemetry).
 
@@ -918,7 +976,6 @@ import (
     "os"
     "os/signal"
     "strconv"
-    "strings"
     "syscall"
     "time"
 
@@ -934,18 +991,28 @@ func main() {
 }
 
 func run() error {
-    // 1. Validate configuration first
-    if err := validateConfig(); err != nil {
-        return fmt.Errorf("configuration: %w", err)
+    // 1. Validate application limits and resolve shared Redis configuration.
+    limits, err := loadToolLimits()
+    if err != nil {
+        return err
+    }
+    if os.Getenv("YOUR_API_KEY") == "" {
+        return fmt.Errorf("YOUR_API_KEY is required")
+    }
+    port, err := positiveIntEnv("PORT", 8080)
+    if err != nil || port > 65535 {
+        return fmt.Errorf("PORT must be an integer from 1 to 65535")
+    }
+    redisResolution, err := core.ResolveRedisConnectionConfig(nil, os.LookupEnv)
+    if err != nil {
+        return fmt.Errorf("resolve Redis topology: %w", err)
     }
 
-    // 2. Create the tool FIRST so component type is set for telemetry
-    // The tool constructor calls core.SetCurrentComponentType(ComponentTypeTool)
-    // which enables automatic service_type inference in telemetry
-    tool := NewYourTool()
-
-    // 3. Initialize telemetry AFTER tool creation
-    initTelemetry("your-service")
+    // 2. Set identity, then initialize telemetry before creating clients.
+    core.SetCurrentComponentType(core.ComponentTypeTool)
+    if err := initTelemetry("your-tool"); err != nil {
+        return fmt.Errorf("initialize telemetry: %w", err)
+    }
     defer func() {
         ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
         defer cancel()
@@ -954,48 +1021,47 @@ func run() error {
         }
     }()
 
-    // 4. Get port configuration from environment (as int)
-    port := 8080 // default port
-    if portStr := os.Getenv("PORT"); portStr != "" {
-        if p, err := strconv.Atoi(portStr); err == nil {
-            port = p
-        }
-    }
+    // 3. Create dependencies after telemetry is ready.
+    tool := NewYourTool(limits)
+    defer tool.client.httpClient.CloseIdleConnections()
 
-    // 5. Create the framework with options
+    // 4. Create the framework with options
     framework, err := core.NewFramework(tool,
         // Core configuration
-        core.WithName("your-service"),
+        core.WithName("your-tool"),
         core.WithPort(port),
         core.WithNamespace(os.Getenv("NAMESPACE")),
 
         // Discovery configuration (tools can register but not discover)
-        core.WithRedisURL(os.Getenv("REDIS_URL")),
+        core.WithRedisConnection(redisResolution),
         core.WithDiscovery(true, "redis"),
 
-        // CORS for web access
-        core.WithCORS([]string{"*"}, true),
+        // Local browser-facing development; restrict production CORS separately.
+        core.WithCORSDefaults(),
 
         // Development mode from environment
         core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 
         // Distributed tracing middleware for context propagation
-        core.WithMiddleware(telemetry.TracingMiddleware("your-service")),
+        core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("your-tool",
+            &telemetry.TracingMiddlewareConfig{ExcludedPaths: []string{
+                "/health", "/ready", "/live", "/metrics", "/api/capabilities",
+            }})),
     )
     if err != nil {
         return fmt.Errorf("create framework: %w", err)
     }
 
-    // 6. Display startup information
-    log.Println("Your Tool Service Starting...")
-    log.Println("Telemetry: Enabled")
-    log.Printf("Server Port: %d\n", port)
+    // 5. Use the configured logger after framework construction.
+    tool.Logger.Info("Your Tool Service starting", map[string]interface{}{
+        "operation": "tool_start", "port": port,
+    })
 
-    // 7. Set up graceful shutdown
+    // 6. Set up graceful shutdown
     ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
     defer cancel()
 
-    // 8. Run the framework (blocking call)
+    // 7. Run the framework (blocking call)
     if err := framework.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
         return fmt.Errorf("run framework: %w", err)
     }
@@ -1004,36 +1070,45 @@ func run() error {
     return nil
 }
 
-// validateConfig validates all required configuration at startup
-func validateConfig() error {
-    // REDIS_URL is required for discovery
-    redisURL := os.Getenv("REDIS_URL")
-    if redisURL == "" {
-        return fmt.Errorf("REDIS_URL environment variable required")
-    }
+// Tool-owned limits; these keys belong to this tutorial, not framework config.
+type ToolLimits struct {
+    RequestBytes, ResponseBytes int64
+    UpstreamTimeout             time.Duration
+}
 
-    // Validate Redis URL format
-    if !strings.HasPrefix(redisURL, "redis://") && !strings.HasPrefix(redisURL, "rediss://") {
-        return fmt.Errorf("invalid REDIS_URL format (must start with redis:// or rediss://)")
+func loadToolLimits() (ToolLimits, error) {
+    requestBytes, err := positiveIntEnv("TRUVAG3_YOUR_TOOL_REQUEST_BYTES", 64<<10)
+    if err != nil {
+        return ToolLimits{}, err
     }
-
-    // Warn about optional but recommended variables (API keys, etc.)
-    if os.Getenv("YOUR_API_KEY") == "" {
-        log.Println("Warning: YOUR_API_KEY not set - tool will use mock data")
+    responseBytes, err := positiveIntEnv("TRUVAG3_YOUR_TOOL_RESPONSE_BYTES", 1<<20)
+    if err != nil {
+        return ToolLimits{}, err
     }
-
-    // Validate port if set
-    if portStr := os.Getenv("PORT"); portStr != "" {
-        if _, err := strconv.Atoi(portStr); err != nil {
-            return fmt.Errorf("invalid PORT value: %v", err)
+    timeout := 30 * time.Second
+    if value, set := os.LookupEnv("TRUVAG3_YOUR_TOOL_UPSTREAM_TIMEOUT"); set {
+        timeout, err = time.ParseDuration(value)
+        if err != nil || timeout <= 0 {
+            return ToolLimits{}, fmt.Errorf("TRUVAG3_YOUR_TOOL_UPSTREAM_TIMEOUT must be a positive duration")
         }
     }
+    return ToolLimits{int64(requestBytes), int64(responseBytes), timeout}, nil
+}
 
-    return nil
+func positiveIntEnv(key string, fallback int) (int, error) {
+    value, set := os.LookupEnv(key)
+    if !set {
+        return fallback, nil
+    }
+    n, err := strconv.Atoi(value)
+    if err != nil || n <= 0 {
+        return 0, fmt.Errorf("%s must be a positive integer", key)
+    }
+    return n, nil
 }
 
 // initTelemetry sets up telemetry based on environment
-func initTelemetry(serviceName string) {
+func initTelemetry(serviceName string) error {
     // Determine environment profile
     env := os.Getenv("APP_ENV")
     if env == "" {
@@ -1061,17 +1136,26 @@ func initTelemetry(serviceName string) {
 
     // Initialize telemetry
     if err := telemetry.Initialize(config); err != nil {
-        log.Printf("Warning: Telemetry initialization failed: %v", err)
-        log.Printf("   Tool will continue without telemetry")
-        return
+        return err
     }
 
     // Enable framework integration so core components (redis_registry,
     // discovery) emit metrics. Must be called AFTER Initialize().
     telemetry.EnableFrameworkIntegration(nil)
 
-    log.Printf("Telemetry initialized for %s", serviceName)
+    return nil
 }
+```
+
+Copy the tool-owned defaults into your `.env.example` so developers can tune
+budgets without editing code. The loader rejects empty or malformed values, zero
+and negative numbers. These are tutorial/application settings, not built-in
+framework keys.
+
+```dotenv
+TRUVAG3_YOUR_TOOL_REQUEST_BYTES=65536
+TRUVAG3_YOUR_TOOL_RESPONSE_BYTES=1048576
+TRUVAG3_YOUR_TOOL_UPSTREAM_TIMEOUT=30s
 ```
 
 ### Framework Options Reference
@@ -1083,9 +1167,24 @@ func initTelemetry(serviceName string) {
 | `WithNamespace(ns)` | Namespace for multi-tenant setups | `WithNamespace(os.Getenv("NAMESPACE"))` |
 | `WithRedisURL(url)` | Redis connection for discovery | `WithRedisURL("redis://localhost:6379")` |
 | `WithDiscovery(enable, type)` | Enable capability discovery | `WithDiscovery(true, "redis")` |
-| `WithCORS(origins, credentials)` | CORS configuration | `WithCORS([]string{"*"}, true)` |
+| `WithCORSDefaults()` | Permissive CORS for local browser-facing development | `WithCORSDefaults()` |
 | `WithDevelopmentMode(bool)` | Enable development mode | `WithDevelopmentMode(true)` |
 | `WithMiddleware(mw)` | Add HTTP middleware | `WithMiddleware(telemetry.TracingMiddleware("svc"))` |
+
+`WithCORS` sets origins and credentials only; it does not expand the default
+allowed methods/headers. `WithCORSDefaults` supplies the local example's browser
+defaults. For production, configure explicit origins, methods and headers needed
+by the caller. Verify preflight against that policy. See
+[core/config.go](../../core/config.go) for the actual option behavior.
+
+The main example creates a simple tool before telemetry because `NewTool` sets
+the component type. If a constructor captures the telemetry provider or emits
+metrics, first call `core.SetCurrentComponentType(core.ComponentTypeTool)`,
+initialize telemetry, then construct those dependencies. When using
+`DeclareMetrics`, declare in package `init()` before initialization. The logger
+starts as `NoOpLogger`: create helpers that capture it after `NewFramework`, or
+explicitly update their logger. A telemetry initialization warning is degraded
+operation, not evidence that export is working; record the chosen failure policy.
 
 ---
 
@@ -1093,29 +1192,26 @@ func initTelemetry(serviceName string) {
 
 ### go.mod
 
-TruvaG3 uses a multi-module workspace. Each tool depends on `core` and `telemetry` as separate modules, with `replace` directives pointing to the local workspace copies for development.
+Pin published versions of `core` and `telemetry` in the tool module so that the tool also builds outside the repository.
 
-```go
+```gomod
 module github.com/truvaagents/truva-g3/examples/your-tool
 
 go 1.27.3
 
 require (
-    github.com/truvaagents/truva-g3/core v0.6.0
-    github.com/truvaagents/truva-g3/telemetry v0.6.0
+    github.com/truvaagents/truva-g3/core v0.6.2
+    github.com/truvaagents/truva-g3/telemetry v0.6.2
     go.opentelemetry.io/otel v1.47.0
-)
-
-// Use local workspace modules for development
-replace (
-    github.com/truvaagents/truva-g3/core => ../../core
-    github.com/truvaagents/truva-g3/telemetry => ../../telemetry
 )
 ```
 
-> **Note:** The `replace` directives make local development use the workspace
-> copies. The declared versions still matter for standalone builds, including
-> the Dockerfile below, so they must name published framework releases.
+These pins match the checked-in stock-market example; they are not a guarantee
+that a published release contains every API in the current workspace. Verify
+the release against the APIs you use, or select the local modules in a temporary
+workspace during development.
+
+After adding the tool imports, run `GOWORK=off go mod tidy` once in the new module and commit the resulting `go.mod` and `go.sum`. Verify the standalone module with `GOWORK=off go build -mod=readonly ./...`. Use a local Go workspace when developing against framework sources. In the workspace image, select the copied modules during its build as shown below.
 
 ### Dockerfile (standalone)
 
@@ -1161,16 +1257,18 @@ ENTRYPOINT ["./your-tool"]
 
 ### Dockerfile.workspace (for development)
 
-Builds from the truvag3 root with local `core/` and `telemetry/` modules. Used by `setup.sh docker-build`.
+Builds from the repository root with local `core/` and `telemetry/` modules.
+Let `setup.sh` select the runtime, build context and Kind image-loading steps.
 
 ```bash
-# Build from truvag3 root:
-docker build -f examples/your-tool/Dockerfile.workspace -t your-tool:latest .
+# From examples/your-tool, after cluster setup:
+./setup.sh help
+./setup.sh rebuild
 ```
 
 ```dockerfile
 # Workspace Dockerfile for your-tool
-# Usage (from truvag3 root): docker build -f examples/your-tool/Dockerfile.workspace -t your-tool:latest .
+# Selected by setup.sh for a workspace build; build context is the repository root.
 
 FROM golang:1.27.3-alpine AS builder
 
@@ -1178,7 +1276,7 @@ RUN apk add --no-cache git make gcc musl-dev ca-certificates
 
 WORKDIR /app
 
-# Copy local modules that are referenced by replace directives
+# Copy the local modules used by this workspace build
 COPY core/ ./core/
 COPY telemetry/ ./telemetry/
 
@@ -1193,7 +1291,9 @@ ENV CGO_ENABLED=0
 ENV GOOS=linux
 ENV GONOSUMDB=github.com/truvaagents/truva-g3/*
 
-# Download remaining dependencies and build
+# Select local sources only inside the workspace image.
+RUN go mod edit -replace=github.com/truvaagents/truva-g3/core=/app/core \
+    -replace=github.com/truvaagents/truva-g3/telemetry=/app/telemetry
 RUN go mod tidy && go mod download
 
 # Build the binary with optimizations
@@ -1221,7 +1321,9 @@ ENTRYPOINT ["./your-tool"]
 
 ### k8-deployment.yaml
 
-**Important:** Define Service first, then Deployment. This ensures the service endpoint is available when pods start.
+Define the Service before the Deployment. The Service gets ready endpoints
+when matching pods become ready; resource ordering alone does not establish
+readiness. The setup script waits for rollout completion.
 
 Environment variables are split into three categories:
 1. **`envFrom` (ConfigMap):** User-configurable vars from `.env` (APP_ENV, DEV_MODE, log settings). Created by `setup.sh` using the shared `setup-env-lib.sh` helpers. Marked `optional: true` so pods start even without the ConfigMap.
@@ -1339,7 +1441,18 @@ spec:
           periodSeconds: 10
 ```
 
-> **Why `/api/capabilities` for readiness?** A tool's HTTP server may be running (`/health` passes) before its capabilities are registered. Using `/api/capabilities` ensures K8s only routes traffic to pods that are fully ready to serve requests. Use `/health` for livenessProbe (is the process alive?) and `/api/capabilities` for readinessProbe (is the tool ready for traffic?).
+> **Choose readiness for this tool.** `BaseTool`'s `/api/capabilities` endpoint
+> serializes its capability list. It does not check that the list is nonempty,
+> that initialization completed or that dependencies are available; see
+> [setupStandardEndpoints in core/tool.go](../../core/tool.go). The manifest
+> above uses it only as a basic HTTP availability check for a tool whose
+> capabilities/dependencies are prepared before serving. If accepting work
+> depends on additional initialization or required backends, implement `/ready`
+> and point `readinessProbe` there. Keep `/health` process-only. Bound readiness
+> checks below the Kubernetes probe timeout and verify the actual dependency
+> client honors that budget; a context deadline alone is not proof. Do not
+> probe optional upstreams indiscriminately or call a paid/mutating capability
+> from a health check.
 
 #### Observability Identity: Pick One Name and Use It Everywhere
 
@@ -1359,8 +1472,9 @@ Places the name must appear identically:
   - Service `spec.selector.app: your-tool`
   - Container name: `your-tool`
   - ConfigMap / Secret names that reference the tool: `your-tool-env-config`, `your-tool-secrets`
-- **Environment**: `OTEL_SERVICE_NAME=your-tool` (or leave unset — it defaults to
-  `cfg.Name`, which is what `core.WithName` sets)
+- **Environment**: If your deployment sets `OTEL_SERVICE_NAME`, use `your-tool`.
+  This tutorial explicitly sets `telemetry.Config.ServiceName` in `initTelemetry`;
+  do not rely on an environment variable to override that assignment.
 
 Picking one name upfront and applying it uniformly makes the three-string alignment
 below a natural consequence of how you typed the YAML, rather than something you
@@ -1443,7 +1557,7 @@ cheap insurance against silent drift.
 
 ### setup.sh
 
-A comprehensive setup script should support the full development lifecycle. See [examples/stock-market-tool/setup.sh](https://github.com/truvaagents/truva-g3/blob/main/examples/stock-market-tool/setup.sh) for a complete reference implementation (~500 lines).
+A comprehensive setup script should support the full development lifecycle. See [examples/stock-market-tool/setup.sh](https://github.com/truvaagents/truva-g3/blob/main/examples/stock-market-tool/setup.sh) for a reference implementation; confirm supported verbs with `./setup.sh help`.
 
 **Shared Library:** All setup scripts source [`examples/k8-deployment/setup-env-lib.sh`](https://github.com/truvaagents/truva-g3/blob/main/examples/k8-deployment/setup-env-lib.sh) — the single source of truth for deployment helpers. Source it from your tool's `setup.sh`:
 
@@ -1475,7 +1589,7 @@ The library exposes these helpers (read [setup-env-lib.sh](https://github.com/tr
 
 | Helper | Purpose |
 |---|---|
-| `truvag3_create_configmap <name> <ns> <env_file> [extra_vars…]` | ConfigMap from `.env` (auto-includes `TRUVAG3_*` + curated config vars; pass extras for tool-specific non-secret config). **API keys are deliberately excluded** — they belong in a Secret, not a ConfigMap |
+| `truvag3_create_configmap <name> <ns> <env_file> [extra_vars…]` | Builds a ConfigMap from framework settings and curated configuration in `.env`. Pass only non-secret tool settings as extras. The helper skips the setup-only provider selector and Redis data-node and Sentinel ACL credentials. Supply credentials a pod needs through its Secret. |
 | `truvag3_create_tool_secret <name> <ns> <KEY1> [KEY2…]` | Secret containing only the specified env-var keys (use for tool API keys, e.g. `FINNHUB_API_KEY`). Does **not** include AI provider keys |
 | `truvag3_create_secret <name> <ns> [extra_keys…]` | Secret containing the configured standard AI-provider credentials (OpenAI, Anthropic, OpenRouter, Groq, DeepSeek, xAI, Mistral, Qwen, Together, Gemini/Google, and AWS), plus any extras you append. Set setup-only `TRUVAG3_SETUP_AI_PROVIDER` to restrict the Secret to one supported provider during an isolated deployment. Use this only if your tool actually calls an LLM — most tools should use `truvag3_create_tool_secret` instead |
 
@@ -1486,13 +1600,14 @@ The library exposes these helpers (read [setup-env-lib.sh](https://github.com/tr
 | `truvag3_forward <svc> <local_port> <svc_port> [ns]` | Foreground port-forward with auto-reconnect on disconnect (Ctrl+C to stop) |
 | `truvag3_forward_all <svc:lp:sp> [svc:lp:sp…]` | Port-forwards every additional service in the background, then runs the first one in the foreground with auto-reconnect; Ctrl+C stops all of them |
 
-**Required Commands:**
+**Common commands:** Confirm the chosen script's actual verbs with
+`./setup.sh help`; they are not uniform across examples.
 
 | Command | Purpose |
 |---------|---------|
 | `cluster` | Create Kind cluster with port mappings |
 | `infra` | Deploy infrastructure (Redis + monitoring) |
-| `full-deploy` | One-click: cluster + infra + deploy + port-forward |
+| `full-deploy` | Cold start: cluster + shared infrastructure + deployment |
 | `build` | Build Go binary locally (`GOWORK=off go build`) |
 | `run` | Build and run locally |
 | `docker-build` | Build Docker image (workspace mode from truvag3 root) |
@@ -1503,182 +1618,101 @@ The library exposes these helpers (read [setup-env-lib.sh](https://github.com/tr
 | `forward-all` | Port forward service + Grafana + Prometheus + Jaeger |
 | `logs` | View tool logs |
 | `status` | Check deployment status |
-| `rollout` | Restart deployment (with optional `--build`) |
+| `rollout` | Refresh configuration and restart; use `rebuild` for code/assets |
 | `clean` | Remove tool deployment only |
 | `clean-all` | Delete entire Kind cluster |
 
-**Minimal Example:**
-
-```bash
-#!/bin/bash
-set -e
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-
-# Configuration
-CLUSTER_NAME="truvag3-demo-$(whoami)"
-NAMESPACE="truvag3-examples"
-APP_NAME="your-tool"
-PORT=${PORT:-8080}
-REDIS_URL=${REDIS_URL:-redis://localhost:6379}
-EXAMPLES_DIR="$(dirname "$SCRIPT_DIR")"
-source "$EXAMPLES_DIR/k8-deployment/setup-env-lib.sh"
-
-# Load .env file if it exists
-load_env() {
-    if [ -f .env ]; then
-        set -a && source .env && set +a
-    elif [ -f .env.example ]; then
-        cp .env.example .env
-        set -a && source .env && set +a
-    fi
-}
-
-# Build Go binary locally
-# GOWORK=off is required because the workspace has a go.work file
-# but individual tools use replace directives for local modules
-cmd_build() {
-    GOWORK=off go mod tidy
-    GOWORK=off go build -o $APP_NAME .
-}
-
-# Build Docker image from truvag3 root using Dockerfile.workspace
-cmd_docker_build() {
-    local truvag3_root="$(dirname "$(dirname "$SCRIPT_DIR")")"
-    docker build -f "$SCRIPT_DIR/Dockerfile.workspace" \
-        -t $APP_NAME:latest "$truvag3_root"
-}
-
-# Deploy to Kubernetes
-cmd_deploy() {
-    load_env
-
-    # Build and load image
-    cmd_docker_build
-    kind load docker-image $APP_NAME:latest --name "$CLUSTER_NAME"
-
-    # Create namespace
-    kubectl create namespace $NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
-
-    # Create ConfigMap from .env (user-configurable vars like APP_ENV, DEV_MODE, TRUVAG3_*)
-    # The 3rd arg is the .env file path; extra args are tool-specific vars to include
-    truvag3_create_configmap "${APP_NAME}-env-config" "$NAMESPACE" "$SCRIPT_DIR/.env"
-
-    # Create secret for API keys (replace with your tool's keys)
-    truvag3_create_tool_secret "${APP_NAME}-secrets" "$NAMESPACE" "YOUR_API_KEY"
-
-    # Apply manifests and wait
-    kubectl apply -f k8-deployment.yaml
-    kubectl rollout status deployment/$APP_NAME -n $NAMESPACE --timeout=120s
-
-    echo "$APP_NAME deployed successfully!"
-}
-
-# Port forward with monitoring
-cmd_forward_all() {
-    kubectl port-forward -n $NAMESPACE svc/${APP_NAME}-service $PORT:80 &
-
-    # Reuse existing monitoring forwards or start new ones
-    nc -z localhost 3000 2>/dev/null || kubectl port-forward -n $NAMESPACE svc/grafana 3000:80 &
-    nc -z localhost 9090 2>/dev/null || kubectl port-forward -n $NAMESPACE svc/prometheus 9090:9090 &
-    nc -z localhost 16686 2>/dev/null || kubectl port-forward -n $NAMESPACE svc/jaeger-query 16686:80 &
-
-    echo "Access points:"
-    echo "  Tool:       http://localhost:$PORT"
-    echo "  Grafana:    http://localhost:3000"
-    echo "  Prometheus: http://localhost:9090"
-    echo "  Jaeger:     http://localhost:16686"
-}
-
-# Main entry point
-case "${1:-help}" in
-    build)       cmd_build ;;
-    run)         load_env && cmd_build && ./$APP_NAME ;;
-    deploy)      cmd_deploy ;;
-    forward-all) cmd_forward_all ;;
-    logs)        kubectl logs -n $NAMESPACE -l app=$APP_NAME -f --tail=100 ;;
-    status)      kubectl get pods,svc -n $NAMESPACE -l app=$APP_NAME ;;
-    *)           echo "Usage: ./setup.sh {build|run|deploy|forward-all|logs|status}" ;;
-esac
-```
-
-> **Note:** For a full-featured setup script with cluster creation, infrastructure setup, and comprehensive help, copy and adapt from [examples/stock-market-tool/setup.sh](https://github.com/truvaagents/truva-g3/blob/main/examples/stock-market-tool/setup.sh).
+Start from the current [tool scaffold setup script](../../examples/my-tool/setup.sh)
+and adapt the tool identity, credentials, manifest paths and capability smoke
+checks. Reuse shared build/load/environment helpers so runtime selection and
+configuration handling stay consistent. The historical inline shell example
+has been removed because it hardcoded Docker, duplicated deployment steps and
+omitted the supported lifecycle/help paths; it was not a portable setup template.
+Review the resulting script against the checklist rather than treating the
+reference as automatically conformant.
 
 ---
 
 ## 9. Testing Your Tool
 
+Execute the applicable checks from the
+[before implementation checklist](#before-implementation-checklist) and retain
+code references, results and limitations in `plan.md`. Use focused offline
+fixtures for upstream failures, cancellation, response writes and telemetry
+exports. Live smoke checks below supplement those checks; they do not replace
+failure-path verification.
+
 ### Local Testing
 
-1. **Start Redis:**
-   ```bash
-   docker run -d -p 6379:6379 redis:alpine
-   ```
+Follow [Getting Started](https://github.com/truvaagents/truva-g3/blob/main/GETTING_STARTED.md) for runtime/cluster
+prerequisites. Prepare `.env` from `.env.example` if needed, without overwriting
+existing configuration, and configure the external-service credentials this
+tool requires. A tool does not need an AI key unless its implementation uses AI.
 
-2. **Set environment variables (or use `.env` file):**
-   ```bash
-   cp .env.example .env
-   # Edit .env with your API keys, then:
-   set -a && source .env && set +a
-   ```
+```bash
+cd examples/your-tool
+./setup.sh help
+```
 
-3. **Build and run the tool:**
-   ```bash
-   # GOWORK=off is required because the workspace has a go.work file
-   # but individual tools use replace directives for local modules
-   GOWORK=off go mod tidy
-   GOWORK=off go build -o your-tool .
-   ./your-tool
+Use the setup script's supported deployment commands: typically `full-deploy`
+for a cold cluster and shared infrastructure, then `deploy` for subsequent
+examples. Use `rebuild` after code/assets change and `rollout` for configuration
+changes where supported. Do not hand-run container build/load/manifest steps.
 
-   # Or use setup.sh which handles GOWORK=off for you:
-   ./setup.sh run
-   ```
+Some tools also support `./setup.sh run` for a local process, including the
+[tool scaffold](../../examples/my-tool/setup.sh) and
+[stock-market tool](../../examples/stock-market-tool/setup.sh). Check `help`
+before choosing it and configure its local dependencies. Offline build/fixture
+checks need no deployment or external API call; use the repository's applicable
+gates without running `go mod tidy` merely to start an example.
 
-4. **Test capabilities:**
-   ```bash
-   # Check health
-   curl http://localhost:8080/health
+For a deployed example, substitute its actual ingress and capability routes:
 
-   # Get capability schema
-   curl http://localhost:8080/api/capabilities/get_data/schema
+```bash
+# Process liveness
+curl http://your-tool.localhost/health
 
-   # Invoke capability
-   curl -X POST http://localhost:8080/api/capabilities/get_data \
-     -H "Content-Type: application/json" \
-     -d '{"id": "test123"}'
-   ```
+# Capability schema
+curl http://your-tool.localhost/api/capabilities/get_data/schema
+
+# Read-only fixture/test input appropriate for this capability
+curl -X POST http://your-tool.localhost/api/capabilities/get_data \
+  -H "Content-Type: application/json" \
+  -d '{"id": "test123"}'
+```
+
+If the tool implements `/ready`, check it separately and verify its behavior
+when a required dependency is unavailable. For local `run` mode use the actual
+listening port instead of the cluster ingress.
 
 ### Verifying Discovery Registration
 
-```bash
-# Check registered capabilities in Redis
-redis-cli HGETALL "truvag3:capabilities"
-
-# Or use the registry viewer if deployed
-curl http://localhost:8081/api/registry
-```
+Open Registry Viewer at `http://registry.localhost` in the local example
+cluster. Verify the tool's service identity, namespace, advertised address and
+capabilities, and compare the discovered schema with the handler contract.
+Use the deployment's documented discovery API/keyspace for scripted checks;
+do not assume an unversioned Redis key describes the current registry.
 
 ### Testing with Tracing
 
-1. **Start Jaeger (with OTLP HTTP receiver):**
-   ```bash
-   docker run -d --name jaeger \
-     -p 16686:16686 \
-     -p 4318:4318 \
-     -e COLLECTOR_OTLP_ENABLED=true \
-     jaegertracing/all-in-one:latest
-   ```
+The example `full-deploy` path provisions the shared observability stack. Check
+the configured service name and OTLP HTTP endpoint; the supplied cluster
+collector uses port 4318. See the [tracing guide](../observability/DISTRIBUTED_TRACING_GUIDE.md)
+for other deployment topologies.
 
-2. **Set OTEL endpoint (HTTP, not gRPC):**
-   ```bash
-   export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
-   ```
+- Invoke a capability through an agent or a fixture supplying known trace and
+  caller headers. In `http://jaeger.localhost`, verify the tool's server span,
+  any external HTTP child span and retained caller correlation. The third-party
+  API does not have to export spans for its local client span to be visible.
+- Exercise a failure and check its span/log classification. Use the same request
+  or trace ID to find correlated logs; verify secrets and full payloads are absent.
+- When metrics are enabled, compare exported call counts/durations and any
+  chosen domain metrics before and after the exercise. Check actual types and
+  label values, not just declaration metadata or dashboard presence. The example
+  stack exports through OTLP; a pod `/metrics` endpoint is not implied.
 
-   > **Note:** TruvaG3 uses OTLP over HTTP (port 4318), not gRPC (port 4317). The endpoint must include the `http://` scheme prefix.
-
-3. **View traces:**
-   Open http://localhost:16686 in your browser
+Record execution/trace references and observations separately from offline
+fixtures. If a live check was not run, state that explicitly.
 
 ---
 
@@ -1692,13 +1726,16 @@ curl http://localhost:8081/api/registry
 
 ### Error Handling
 
-1. **Two error helpers, two use cases**: Every tool should have both `sendError` and `sendUpstreamError`:
-   - `sendError(rw, message, status, code)` — for **local** errors where you control the status code. Use for: decode failures, missing/invalid fields, Go interface errors (Redis client failures, framework interface errors).
-   - `sendUpstreamError(rw, message, info)` — **only** for errors from outbound **HTTP API** calls. Uses `core.ClassifyUpstreamError(err)` which extracts the upstream HTTP status via regex `(?:status|error|code)[:\s]+(\d{3})` (see [core/tool_error.go](https://github.com/truvaagents/truva-g3/blob/main/core/tool_error.go)). If the regex doesn't match, defaults to 502/SERVICE_ERROR.
-
-   **Decision rule:** Does the error come from an HTTP call where the upstream status code is embedded in the error message? → `sendUpstreamError`. Everything else → `sendError`. Tools backed by Go interfaces (e.g., `core.EpisodicMemory`, Redis clients) should use `sendError` with `http.StatusServiceUnavailable` for backend failures — these errors don't carry HTTP status codes that `ClassifyUpstreamError` can extract.
+1. **Classify at the failure boundary; share the response writer.** Local input
+   errors use an explicit status and `ToolError`. HTTP upstream errors can use
+   `core.ClassifyUpstreamError` when their error contains a status code. Backend
+   interface errors need an explicit mapping because they have no HTTP status.
+   Observe the write result and record one completion, as in Step 4.
 2. **Always set HTTP status codes for errors**: Call `rw.WriteHeader(status)` before encoding any `core.ToolResponse{Success: false, ...}`. Omitting this causes Go to default to HTTP 200, which makes the orchestrator treat the step as successful.
-3. **Always provide fallbacks**: When external APIs fail, return mock/cached data when possible
+3. **Define fallback semantics**: Return cached or degraded data only when the
+   capability contract allows it, with provenance/freshness or coverage limits.
+   Keep mock data in an explicit test/demo mode; an unavailable required source
+   is not an empty successful result.
 4. **Log errors with context**: Include relevant identifiers in error logs
 5. **Record errors on spans**: Use `telemetry.RecordSpanError(ctx, err)` for visibility
 
@@ -1709,33 +1746,32 @@ at that condition's handler (not for every 4xx):
 
 ```go
 // This branch has already identified a correctable input-validation failure.
-rw.Header().Set("Content-Type", "application/json")
-rw.WriteHeader(http.StatusBadRequest)
-json.NewEncoder(rw).Encode(core.ToolResponse{
+errorType = "invalid_input"
+send(http.StatusBadRequest, core.ToolResponse{
     Success: false,
     Error: &core.ToolError{
         Code: "INVALID_INPUT", Category: core.CategoryInputError,
-        Message: "The supplied value does not match the documented input format",
+        Message:   "The supplied value does not match the documented input format",
         Retryable: true,
-        Details: map[string]string{"hint": "Supply the required format described by the capability"},
+        Details:   map[string]string{"hint": "Supply the required format described by the capability"},
     },
 })
 ```
 
 Permission is not a retry guarantee: terminal statuses, approved/exact bindings,
 capability type, correction configuration and budgets still apply. The generic
-`sendError` template above deliberately refuses correction for local 4xx errors.
+`failInput` closure above deliberately refuses correction for local input errors.
 
 The orchestrator first honors explicit retry refusal. Eligible non-transient 4xx errors can reach parameter correction; 408/429/5xx can trigger unchanged-input step retry; 401/403/405 stop immediately. `ClassifyUpstreamError` returns `Retryable:false` for recognized upstream input errors, so those stop before correction unless the tool deliberately grants permission for a specific correctable condition. Misreporting a 400 as 502 can cause repeated unchanged requests rather than correction.
 
 ```go
-// ❌ WRONG: All upstream errors become 502
-t.sendError(rw, "API call failed: "+err.Error(), http.StatusBadGateway, "API_ERROR")
-
-// ✅ CORRECT: Classify the original error, then sanitize returned text.
+// Within Step 4's handler, preserve upstream classification and return safe text.
 info := core.ClassifyUpstreamError(err)
-safeError := core.RedactSensitiveText(err.Error())
-t.sendUpstreamError(rw, "API call failed: "+safeError, info)
+errorType = "upstream_error"
+send(info.HTTPStatus, core.ToolResponse{Success: false, Error: &core.ToolError{
+    Code: info.Code, Category: info.Category, Retryable: info.Retryable,
+    Message: "Upstream data request failed",
+}})
 ```
 
 `ClassifyUpstreamError` extracts the HTTP status from error messages (handles `"status 400"`, `"error 400"`, `"code: 429"`, etc.) and maps it to the correct tool response. See [API Reference](../reference/API_REFERENCE.md#classifyupstreamerror) for the full classification mapping.
@@ -1747,8 +1783,8 @@ t.sendUpstreamError(rw, "API call failed: "+safeError, info)
 > ```go
 > // ✅ CORRECT — these all match the regex:
 > fmt.Errorf("API error 429: rate limit exceeded")      // "error 429" matches
-> fmt.Errorf("API returned status %d: %s", code, body)  // "status 400" matches
-> fmt.Errorf("API error (status %d): %s", code, body)   // "status 400" matches
+> fmt.Errorf("API returned status %d", code)  // "status 400" matches
+> fmt.Errorf("API error (status %d)", code)   // "status 400" matches
 >
 > // ❌ WRONG — these will NOT match:
 > fmt.Errorf("rate limit exceeded (429)")    // "exceeded" is not a keyword
@@ -1784,11 +1820,13 @@ t.sendUpstreamError(rw, "API call failed: "+safeError, info)
 
 3. **Include timing information**: Log API latencies for performance monitoring
 
+4. **Measure what the framework cannot see**: outcomes, domain results and which agent is calling. Call counts, latency and upstream HTTP status are already recorded. See [Custom Metrics](#custom-metrics)
+
 ### Framework-Aware Design
 
 Before adding capabilities to your tool, understand what the orchestration layer already provides. This prevents duplicating functionality and keeps tools simple.
 
-**Key Principle:** Tools should be **pure API wrappers**. Semantic understanding and data transformation belong in the orchestrator, not in tools.
+**Key Principle:** Tools expose bounded capabilities: external API calls, backend access or deterministic domain work such as parsing an artifact. Agents own capability discovery, planning and cross-step interpretation. Do not reimplement those orchestration responsibilities inside a tool.
 
 #### What the Orchestrator Already Provides
 
@@ -1841,24 +1879,18 @@ t.RegisterCapability(core.Capability{
 
 #### Telemetry Implications
 
-Tools **without** AI capabilities use tool-style telemetry initialization:
+Use the same startup order for HTTP-only and AI-backed tools:
 
 ```go
-// Tool-style: NewTool → initTelemetry
-tool := NewYourTool()
-initTelemetry("your-service")
-```
-
-Tools **with** AI capabilities (rare, for legitimate AI use cases) require agent-style initialization:
-
-```go
-// Agent-style: SetComponentType → initTelemetry → NewTool
 core.SetCurrentComponentType(core.ComponentTypeTool)
-initTelemetry("your-service")
-tool := NewYourTool()  // AI client must be created AFTER telemetry
+if err := initTelemetry("your-tool"); err != nil {
+    return err
+}
+tool := NewYourTool(limits) // Traced clients capture initialized providers.
 ```
 
-Most tools should use tool-style initialization. If you find yourself needing agent-style, reconsider whether the AI capability truly belongs in the tool.
+Create helpers that retain a logger after `core.NewFramework` installs the
+configured tool logger, or explicitly inject that logger before serving work.
 
 ### Tools Backed by Framework Interfaces
 
@@ -1868,59 +1900,47 @@ Not all tools wrap external HTTP APIs. Some tools expose **framework interfaces*
 |--------|--------------|----------------------|
 | **API client file** | `api_client.go` — traced HTTP client | `*_backends.go` — Go interface constructors |
 | **HTTP client** | `telemetry.NewTracedHTTPClientWithTransport(...)` | Not needed |
-| **Error helper** | `sendUpstreamError` + `ClassifyUpstreamError` | `sendError` with explicit status codes |
+| **Error mapping** | `ClassifyUpstreamError` for an HTTP status | Explicit status/category for backend failures |
 | **`api_latency` field** | Yes — track upstream HTTP call duration | No — only `duration_ms` for total handler duration |
 | **Trace propagation** | `http.NewRequestWithContext(ctx, ...)` | Context passed to interface methods directly |
 
 **Handler checklist differences for interface-backed tools:**
 - Skip "Add span event before external API call" — replace with "Add span event before backend query"
-- Skip `sendUpstreamError` — use `sendError(rw, msg, http.StatusServiceUnavailable, "BACKEND_ERROR")` for interface errors
+- Map interface errors explicitly; use 503 for a temporarily unavailable required backend and choose `Retryable` for the actual condition.
 - Skip `api_latency` in logs — interface calls don't have separate upstream timing
-- Keep all other checklist items (ctx extraction, requestID, nil-checked logging, Counter/Histogram/RecordToolCall, span events)
+- Keep the applicable handler checks: context/correlation, configured logging,
+  response delivery, `RecordToolCall` and meaningful domain span events. Custom
+  counters/histograms remain a deliberate choice, not a requirement of this backend type.
 
 **Example:** [examples/agentic-memory-tool](https://github.com/truvaagents/truva-g3/tree/main/examples/agentic-memory-tool) — reads from `core.EpisodicMemory`, `core.SharedKnowledge`, and `core.InvestigationCoordinator` interfaces. Uses `sendError` for all backend failures. No traced HTTP client.
 
 ### Graceful Degradation for Optional Backends
 
-Some tools have capabilities that depend on optional infrastructure (e.g., vector DB, embedding endpoint, secondary cache). When the backend is unavailable, the capability should degrade gracefully rather than fail.
-
-**Pattern:** Return `Success: true` with empty data, not `Success: false` with an error.
+An optional backend may enrich a result without being necessary to produce it.
+Only return a successful degraded result when the capability contract explicitly
+allows one. Keep an unavailable source distinguishable from a completed search
+that found nothing.
 
 ```go
-// ✅ CORRECT: Graceful degradation — empty results, HTTP 200
-if m.knowledge == nil {
-    w.Header().Set("Content-Type", "application/json")
-    json.NewEncoder(w).Encode(core.ToolResponse{
-        Success: true,
-        Data:    KnowledgeResponse{Fragments: []KnowledgeFragment{}, TotalCount: 0, Domain: m.domain},
-    })
-    telemetry.RecordToolCall("my-tool", "query_knowledge", durationMs, "success")
-    return
-}
-
-// ❌ WRONG: Backend unavailability treated as error — orchestrator may retry pointlessly
-if m.knowledge == nil {
-    m.sendError(rw, "Knowledge backend unavailable", http.StatusServiceUnavailable, "BACKEND_UNAVAILABLE")
+// Inside a handler with Step 4's send closure and completion accounting.
+if optionalKnowledge == nil {
+    send(http.StatusOK, core.ToolResponse{Success: true, Data: map[string]interface{}{
+        "fragments": []string{},
+        "coverage":  "unavailable",
+        "reason":    "Optional knowledge backend is not configured",
+    }})
     return
 }
 ```
 
-**Why `Success: true`?** The orchestrator routes errors by HTTP status code. Returning 503 for an unavailable optional backend would trigger resilience retries — which will keep failing since the backend isn't going to appear. Returning 200 with empty data lets the orchestrator proceed with whatever data is available from other steps.
-
-**Telemetry:** Record as `"success"` in `RecordToolCall` and `Counter` — the tool successfully handled the request by returning an empty result set. This keeps success rate metrics accurate (the tool isn't broken, the backend is just absent).
-
-**When to use this pattern:**
-- Backend is configured as optional at startup (e.g., Qdrant nil after `NewVectorSharedKnowledge` fails)
-- The capability's value is additive, not essential (e.g., knowledge search enriches but isn't required)
-- The empty result is a valid, interpretable response (e.g., "no knowledge fragments found")
-
-**When NOT to use this pattern:**
-- The backend is required for the capability to have any value (e.g., `query_events` without Redis — the tool can't function)
-- The empty result would be misleading (e.g., "0 pods found" when the real answer is "I can't check")
+For a required backend, return a structured failure with the appropriate HTTP
+status. Set `Retryable: false` when retrying cannot repair missing configuration;
+reserve retry permission for transient failures. Do not substitute mock data or
+report complete coverage when evidence was unavailable.
 
 ### Reference Implementations
 
-The framework ships several fully-tested tools that serve as copy-paste starting points:
+The framework ships reference tools whose relevant patterns you can inspect:
 
 | Tool | Type | Capabilities | Pattern |
 |---|---|---|---|
@@ -1982,69 +2002,91 @@ This section covers advanced telemetry capabilities that enhance observability b
 
 ### Custom Metrics
 
-The telemetry module provides three metric types for tracking tool performance and business metrics.
+The telemetry module provides three metric types for tracking tool performance and business metrics. Before adding one, check what the framework already records, then choose a name that maps to the instrument you intend.
+
+#### What the Framework Already Records
+
+Reuse these existing instruments instead of defining duplicates. HTTP
+measurements come from the installed tracing middleware and traced client.
+`tool.call.*` measurements require an explicit `telemetry.RecordToolCall` at
+the owning handler/wrapper; `BaseTool` does not add that call for you. The
+Prometheus names below are those of the reference deployment, whose collector
+adds the `truvag3_` prefix.
+
+| Metric (Prometheus series) | Recorded by | Main labels | Answers |
+|---|---|---|---|
+| `tool.call.total`, `tool.call.duration_ms` (`truvag3_tool_call_total`, `truvag3_tool_call_duration_ms`) | `telemetry.RecordToolCall` in your handler ([Unified Metrics API](#unified-metrics-api)) | `module`, `tool_name`, `status` | Calls, failures and latency per capability |
+| `http.server.request.duration` (`truvag3_http_server_request_duration_seconds`) | The tracing middleware ([Distributed Tracing Guide §6](../observability/DISTRIBUTED_TRACING_GUIDE.md#6-implementation-server-side-tracingmiddleware)) | `http_request_method`, `http_response_status_code` | Inbound requests and the status codes returned |
+| `http.client.request.duration` (`truvag3_http_client_request_duration_seconds`) | The traced HTTP client ([§4](#4-step-2-implement-external-api-client), [Distributed Tracing Guide §7](../observability/DISTRIBUTED_TRACING_GUIDE.md#7-implementation-client-side-tracedhttpclient)) | `server_address`, `http_request_method`, `http_response_status_code`, `error_type` | Each external API's latency, status codes and transport errors |
+
+Do not add a custom metric that repeats one of these:
+
+- A request duration per capability repeats `tool.call.duration_ms`.
+- A request counter by capability and status repeats `tool.call.total`, unless it also records the calling agent (see [Attributing Metrics to the Calling Agent](#attributing-metrics-to-the-calling-agent)).
+- An external API latency histogram, or an error counter keyed by HTTP status, repeats `http.client.request.duration`.
+
+#### What a Tool Should Add
+
+Custom domain metrics are optional. Add them when they answer a useful question
+the existing measurements cannot answer:
+
+- **Outcomes.** Success and failure say whether a call worked, not what it did. A capability that creates, changes or finds something should count its result by a fixed outcome word: a publication that `created` a pull request, found `existing` content or was a `dry_run`; a search that returned results or none.
+- **Domain results.** Counts the response carries, such as findings by severity or items returned.
+- **The calling agent.** The framework's tool-call metrics do not say who called. A tool-owned counter can (see [Attributing Metrics to the Calling Agent](#attributing-metrics-to-the-calling-agent)).
+- **Upstream conditions an HTTP status does not show.** For example, a `200` response whose body is unusable, or the rate-limit budget an API reports in its response headers.
+- **Your own error codes.** They say more than the HTTP status.
+
+Keep every label to a small fixed set of values: capability names, error codes, outcome words. Never use identifiers, names taken from the request, or free text as labels (see [High Cardinality Labels](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#pitfall-4-high-cardinality-labels)).
+
+When using `telemetry.DeclareMetrics`, declare in package `init()` before
+`telemetry.Initialize` processes declarations. Identify which function records
+each metric. Declaration `Type`, unit and bucket metadata do not by themselves
+prove the exported instrument or its configuration; verify exports as described
+in [Metric Type Mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping).
+
+#### Metric Names Decide the Instrument
+
+The function you call does not choose the instrument. `telemetry.Counter` and `telemetry.Histogram` both hand the name and value to the telemetry provider, which picks the OpenTelemetry instrument from the metric name ([`RecordMetric` in telemetry/otel.go](https://github.com/truvaagents/truva-g3/blob/main/telemetry/otel.go)). It checks only how the name starts and ends, and the first matching row wins:
+
+| Name starts or ends with | Recorded as |
+|---|---|
+| `duration`, `latency`, `time` | Histogram |
+| `count`, `total`, `errors`, `success` | Counter |
+| Anything else | Histogram |
+
+In practice:
+
+- End every counter name in `.total` (or `.errors`). `telemetry.Counter("tool.cache.hits")` is recorded as a histogram of the value 1, not as a counter.
+- Do not end a histogram name in one of the counter words, or its values are added to a counter instead of forming a distribution.
+- Start every name with your tool's own prefix (`tool.` in these examples). The start of the name is checked too: `timeouts.total` begins with `time`, so it is recorded as a histogram.
+- Names ending in `duration_ms` or `size_bytes` match no row and are histograms, as intended.
+- `telemetry.Gauge` values are recorded as histograms as well.
 
 #### Counter Metrics
 
-Use counters for event counts (requests, errors, cache hits/misses):
+Use counters for event counts (errors, outcomes, cache lookups):
 
 ```go
-import "github.com/truvaagents/truva-g3/telemetry"
-
-func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    // Count successful requests
-    telemetry.Counter("tool.requests.total",
-        "capability", "get_data",
-        "status", "success",
-    )
-
-    // Count errors by type
-    if err != nil {
-        telemetry.Counter("tool.errors.total",
-            "capability", "get_data",
-            "error_type", categorizeError(err),
-        )
-    }
-
-    // Track cache behavior
-    if cacheHit {
-        telemetry.Counter("tool.cache.hits", "capability", "get_data")
-    } else {
-        telemetry.Counter("tool.cache.misses", "capability", "get_data")
-    }
-}
+// Add at the point the capability knows its outcome; use a fixed vocabulary.
+telemetry.Counter("tool.outcomes.total", "capability", "get_data", "outcome", "found")
+telemetry.Counter("tool.cache.lookups.total", "capability", "get_data", "result", "miss")
+// In a classified error branch:
+telemetry.Counter("tool.errors.total", "capability", "get_data", "error_type", "invalid_input")
 ```
 
 #### Histogram Metrics
 
-Use histograms for latency distributions and value distributions:
+Use histograms for value distributions. Call latency per capability is already recorded by `RecordToolCall`, and external API latency by the traced HTTP client, so do not add histograms for either:
 
 ```go
-func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
-    startTime := time.Now()
-    ctx := r.Context()
-
-    // ... process request ...
-
-    // Record request latency distribution
-    telemetry.Histogram("tool.request.duration_ms",
-        float64(time.Since(startTime).Milliseconds()),
-        "capability", "get_data",
-    )
-
-    // Record response size distribution
-    telemetry.Histogram("tool.response.size_bytes",
-        float64(len(responseData)),
-        "capability", "get_data",
-    )
-}
+// items and responseData are the capability's result and encoded payload.
+telemetry.Histogram("tool.response.items", float64(len(items)), "capability", "get_data")
+telemetry.Histogram("tool.response.size_bytes", float64(len(responseData)), "capability", "get_data")
 ```
 
 #### Gauge Metrics
 
-Use gauges for current values that can go up or down:
+Use `telemetry.Gauge` to sample values such as queue depth. For the names below the exporter records histogram observations. A labeled call also emits an unlabeled observation. Query the intended label set when computing sample statistics. A histogram cannot report the latest value. [Telemetry metric routing](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping)
 
 ```go
 func (t *YourTool) updatePoolMetrics() {
@@ -2062,8 +2104,27 @@ func (t *YourTool) updatePoolMetrics() {
 }
 ```
 
+#### Attributing Metrics to the Calling Agent
+
+`Counter` and `Histogram` take no context, so they do not infer which agent made the call. `telemetry.EmitWithContext` records the same metric and adds the request's eligible [baggage](#baggage-propagation) members as labels. When an agent's orchestrator calls a tool, these include the calling agent (`agent_name`) and the plan phase (`phase_number`). Request, conversation, plan and step identifiers are never added ([Baggage Construction Limits](../observability/DISTRIBUTED_TRACING_GUIDE.md#baggage-construction-limits)).
+
+```go
+// Counted by capability and status, and by the calling agent when there is one
+telemetry.EmitWithContext(ctx, "tool.requests.total", 1,
+    "capability", "get_data",
+    "status", status,
+)
+```
+
+Three things to know when using it:
+
+- **The name still decides the instrument.** For a counter name, the value is added to the counter as a whole number: pass `1` to count one event, or a count to add several.
+- **Every eligible baggage member becomes a label.** This includes any your own code adds with `telemetry.WithBaggage`, and a baggage member replaces a label of the same name. Only add baggage members whose values come from a small fixed set.
+- **`RecordToolCall` takes no context.** `tool.call.*` is therefore not broken down by caller, which is why a tool-owned request counter is worth adding.
+
 **Caveat:** If you don't use custom metrics, you'll miss:
-- Granular performance tracking per capability
+- What each call did, beyond success and failure (outcomes)
+- Which agents use the tool
 - Business-level metrics (conversion rates, data volumes)
 - Alerting based on application-specific thresholds
 
@@ -2074,43 +2135,15 @@ func (t *YourTool) updatePoolMetrics() {
 Extract trace context to include in external logging systems or API responses:
 
 ```go
-import "github.com/truvaagents/truva-g3/telemetry"
-
-func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    // Extract trace context for manual correlation
-    tc := telemetry.GetTraceContext(ctx)
-
-    // Include in response headers for client-side debugging
-    if tc.TraceID != "" {
-        rw.Header().Set("X-Trace-ID", tc.TraceID)
-        rw.Header().Set("X-Span-ID", tc.SpanID)
-    }
-
-    // Include in structured logs manually (usually automatic with WithContext)
-    t.Logger.InfoWithContext(ctx, "Processing request", map[string]interface{}{
-        "trace_id": tc.TraceID,
-        "span_id":  tc.SpanID,
-        "sampled":  tc.Sampled,
-    })
-
-    // Include in error responses for debugging
-    if err != nil {
-        response := core.ToolResponse{
-            Success: false,
-            Error: &core.ToolError{
-                Code:    "PROCESSING_ERROR",
-                Message: err.Error(),
-                Details: map[string]string{
-                    "trace_id": tc.TraceID, // Helps support trace the issue
-                },
-            },
-        }
-        json.NewEncoder(rw).Encode(response)
-        return
-    }
+// Add to the Step 4 handler before send writes headers.
+tc := telemetry.GetTraceContext(ctx)
+if tc.TraceID != "" {
+    w.Header().Set("X-Trace-ID", tc.TraceID)
+    w.Header().Set("X-Span-ID", tc.SpanID)
 }
+// WithContext logging already carries trace correlation. If an error response
+// needs a support reference, add tc.TraceID to ToolError.Details; keep the
+// non-2xx HTTP status and observe delivery through the same send closure.
 ```
 
 **Caveat:** If you don't use GetTraceContext:
@@ -2180,6 +2213,8 @@ func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
 }
 ```
 
+`RecordToolCall` records `tool.call.total` and `tool.call.duration_ms`, labelled with `module` (the first argument, your tool's name), `tool_name` (the capability) and `status`. Call it when a request fails as well as when it succeeds, as the example does, or error rates computed from it are wrong.
+
 The unified metrics ensure consistency across all tools and enable:
 - Pre-built Grafana dashboards
 - Cross-tool comparisons
@@ -2231,129 +2266,43 @@ func (t *YourTool) handleGetData(rw http.ResponseWriter, r *http.Request) {
 
 | Feature | Use When | Skip When |
 |---------|----------|-----------|
-| Custom Metrics | You need alerting on specific thresholds | Basic request counting is sufficient |
+| Custom Metrics | The capability has outcomes or results beyond success and failure, or you need alerting on specific thresholds | Call counts, latency and HTTP status are enough: the framework already records them |
 | GetTraceContext | Exposing trace IDs to clients/external systems | All tracing is internal |
 | SetSpanAttributes | Rich business context aids debugging | Simple request/response flows |
 | RecordToolCall | Tool should appear in unified dashboards | Tool is internal/temporary |
 | Baggage Propagation | Cross-service context is needed | Tool has no downstream dependencies |
 
-### Complete Handler with Full Telemetry
+### Extending the Handler with Trace Context
 
-Here's a handler that demonstrates all advanced telemetry features:
+Keep the single completion owner in [Step 4](#6-step-4-implement-handlers).
+Add these lines before writing the response when callers need a trace ID:
 
 ```go
-func (t *YourTool) handleGetDataAdvanced(rw http.ResponseWriter, r *http.Request) {
-    startTime := time.Now()
-    ctx := r.Context()
-
-    // 1. Extract trace context for response headers
-    tc := telemetry.GetTraceContext(ctx)
-    if tc.TraceID != "" {
-        rw.Header().Set("X-Trace-ID", tc.TraceID)
-    }
-
-    // 2. Read upstream baggage
-    baggage := telemetry.GetBaggage(ctx)
-    requestID := baggage["request_id"]
-
-    // 3. Add span attributes for business context
-    telemetry.SetSpanAttributes(ctx,
-        attribute.String("truvag3.tool.name", "your-tool"),
-        attribute.String("truvag3.capability", "get_data"),
-    )
-
-    // 4. Add span event for request start (include request_id for correlation)
-    telemetry.AddSpanEvent(ctx, "request_received",
-        attribute.String("request_id", requestID),
-        attribute.String("method", r.Method),
-    )
-
-    // 5. Decode and validate request
-    var req GetDataRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        telemetry.RecordSpanError(ctx, err)
-        telemetry.Counter("tool.errors.total",
-            "capability", "get_data",
-            "error_type", "decode_error",
-        )
-        t.sendError(rw, "Invalid request", http.StatusBadRequest, "INVALID_REQUEST")
-        return
-    }
-
-    // 6. Check cache
-    cacheHit := false
-    if cached := t.Memory.Get(ctx, "data:"+req.ID); cached != "" {
-        cacheHit = true
-        telemetry.Counter("tool.cache.hits", "capability", "get_data")
-        telemetry.SetSpanAttributes(ctx, attribute.Bool("cache.hit", true))
-    } else {
-        telemetry.Counter("tool.cache.misses", "capability", "get_data")
-    }
-
-    // 7. Add baggage for downstream calls
-    ctx = telemetry.WithBaggage(ctx, "cache_status", map[bool]string{true: "hit", false: "miss"}[cacheHit])
-
-    // 8. Call external API
-    telemetry.AddSpanEvent(ctx, "calling_external_api",
-        attribute.String("request_id", requestID),
-        attribute.String("id", req.ID),
-    )
-
-    data, err := t.client.GetData(ctx, req.ID)
-    if err != nil {
-        safeError := core.RedactSensitiveText(err.Error())
-        telemetry.RecordSpanError(ctx, fmt.Errorf("%s", safeError))
-        telemetry.Counter("tool.errors.total",
-            "capability", "get_data",
-            "error_type", "api_error",
-        )
-        // Use sendUpstreamError for external API failures
-        t.sendUpstreamError(rw, "Data fetch failed: "+safeError,
-            core.ClassifyUpstreamError(err))
-        return
-    }
-
-    // 9. Record success metrics
-    duration := time.Since(startTime)
-    telemetry.Histogram("tool.request.duration_ms",
-        float64(duration.Milliseconds()),
-        "capability", "get_data",
-    )
-    telemetry.Counter("tool.requests.total",
-        "capability", "get_data",
-        "status", "success",
-    )
-
-    // 10. Use unified metrics for dashboard integration
-    telemetry.RecordToolCall("your-tool", "get_data",
-        float64(duration.Milliseconds()), "success")
-
-    // 11. Add completion span event (include request_id for correlation)
-    telemetry.AddSpanEvent(ctx, "request_completed",
-        attribute.String("request_id", requestID),
-        attribute.String("id", req.ID),
-        attribute.Int64("duration_ms", duration.Milliseconds()),
-    )
-
-    // 12. Log with context
-    t.Logger.InfoWithContext(ctx, "Request completed", map[string]interface{}{
-        "id":          req.ID,
-        "request_id":  requestID,
-        "cache_hit":   cacheHit,
-        "duration_ms": duration.Milliseconds(),
-    })
-
-    // 13. Send response
-    rw.Header().Set("Content-Type", "application/json")
-    json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: data})
+tc := telemetry.GetTraceContext(ctx)
+if tc.TraceID != "" {
+    w.Header().Set("X-Trace-ID", tc.TraceID)
 }
+telemetry.SetSpanAttributes(ctx,
+    attribute.String("truvag3.tool.name", "your-tool"),
+    attribute.String("truvag3.capability", "get_data"),
+)
 ```
+
+If caller attribution is needed, add `EmitWithContext` to that handler's deferred
+completion block. Do not add another `RecordToolCall`: Step 4 already owns it.
+A successful response write records local delivery, not proof that the caller
+received the result. Never retry a completed mutation merely because its response
+could not be written.
 
 ---
 
 ## Quick Reference: File Templates
 
 ### Minimal Tool Implementation
+
+This is a capability-registration sketch, not a conformant deployment template.
+It omits error handling, bounded decoding, signal-driven shutdown and
+observability. Use §§3–9 and the checklists when implementing a runnable tool.
 
 ```go
 // main.go
@@ -2450,7 +2399,7 @@ Supply useful bounded correction hints where appropriate. Later planner recovery
 is separate and is not guaranteed when iterative planning is disabled or its
 budget is exhausted.
 
-**Error response helpers:** Every tool should define two error helpers — `sendError` for local validation errors and `sendUpstreamError` for upstream API failures. See [Step 4: Implement Handlers](#6-step-4-implement-handlers) for the implementation pattern and [Best Practices: Error Handling](#error-handling) for when to use which.
+**Error responses:** Classify local and upstream failures separately, then use one response writer that observes delivery errors. See [Step 4: Implement Handlers](#6-step-4-implement-handlers) for the implementation pattern and [Best Practices: Error Handling](#error-handling) for when to use which.
 
 ---
 

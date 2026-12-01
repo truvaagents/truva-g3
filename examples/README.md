@@ -208,7 +208,9 @@ new file automatically. The complete coding-assistant rules are in
 | [travel-chat-agent](travel-chat-agent/) | Agent/App | Travel assistant with chat UI integration and multiple travel tools | Yes |
 | [devops-chat-agent](devops-chat-agent/) | Agent/App | DevOps assistant that uses operational tools | Yes |
 | [qa-agent](qa-agent/) | Agent/App | Question-answering flow with orchestration and memory | Yes |
-| [github-pr-review-agent](github-pr-review-agent/) | Agent/App | **WIP — untested end-to-end.** GitHub PR review workflow | Yes |
+| [github-pr-review-agent](github-pr-review-agent/) | Agent/App | On-demand and signed webhook PR reviews. Verified in Kind through GitHub publication. GitHub-originated public webhook delivery awaits a public route. | Yes |
+| [security-review-agent](security-review-agent/) | Agent | Source security review of a PR, file or repository | Yes |
+| [dependency-review-agent](dependency-review-agent/) | Agent | Pinned manifest and repository dependency reviews, including PR comparisons | Yes |
 
 ### Travel and Location Tools
 
@@ -256,12 +258,14 @@ new file automatically. The complete coding-assistant rules are in
 | [system-utilities-tool](system-utilities-tool/) | Tool | Time, command, ID, and browser utility capabilities | Yes |
 | [playwright-tool](playwright-tool/) | Tool | Browser automation capability wrapper | Yes |
 | [openclaw-tool](openclaw-tool/) | Tool | Contained autonomous OpenClaw agent — `run_task` plus 11 typed data/code/security capabilities | Yes |
+| [dependency-advisory-tool](dependency-advisory-tool/) | Tool | Matches dependencies from supported manifests and lockfiles against OSV, including Go, Maven and npm | Yes |
 
 ### Collaboration and Productivity Tools
 
 | Example | Type | What It Demonstrates | README |
 |---|---|---|---|
 | [github-tool](github-tool/) | Tool | **WIP — untested end-to-end.** GitHub REST API wrapper for PR review flows | Yes |
+| [github-repository-tool](github-repository-tool/) | Tool | Repository-scoped GitHub reads, PR reviews, replies and journaled draft publication | Yes |
 | [jira-tool](jira-tool/) | Tool | Jira issue lookup and search | Yes |
 | [slack-tool](slack-tool/) | Tool | Slack channel, message search, and send actions | Yes |
 | [slack-gateway](slack-gateway/) | Gateway | Slack gateway integration | Pending |
@@ -346,6 +350,16 @@ tool-specific test command.
 
 ## Ports
 
+**For each new agent or tool, allocate the highest example port in this table
+plus one.** Agents and tools share one sequence. Do not skip numbers or reuse an
+assigned port; add the new row in the same change. Recheck the table before
+finalizing the change in case another example has been added.
+
+Keep the application port consistent in the code default, `.env.example`,
+Dockerfiles, Kubernetes container/target ports and probes, `setup.sh` forwarding
+and test commands, and the example README. A Kubernetes Service may expose a
+different port (commonly 80) and forward to the allocated application port.
+
 The current example port allocation is:
 
 | Example | Port | Type |
@@ -402,6 +416,12 @@ The current example port allocation is:
 | my-streaming-agent | 8391 | agent |
 | my-async-agent | 8392 | agent |
 | openclaw-tool | 8393 | tool |
+| github-repository-tool | 8394 | tool |
+| github-translation-agent | 8395 | agent |
+| github-translation-review-agent | 8396 | agent |
+| security-review-agent | 8397 | agent |
+| dependency-review-agent | 8398 | agent |
+| dependency-advisory-tool | 8405 | tool |
 
 Infrastructure defaults:
 

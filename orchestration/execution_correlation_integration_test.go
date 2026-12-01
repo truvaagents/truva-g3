@@ -472,8 +472,20 @@ func TestDelegatedExecutionLineageHTTPIntegration(t *testing.T) {
 			require.Equal(t, record.OriginalRequestID, attributes["original_request_id"])
 			require.Equal(t, record.ParentRequestID, attributes["parent_request_id"])
 			require.Equal(t, record.ParentStepID, attributes["parent_step_id"])
+			serverSpan := spanByID[span.Parent().SpanID()]
+			require.NotNil(t, serverSpan)
+			for _, attr := range serverSpan.Attributes() {
+				if attr.Key == "request_id" || attr.Key == "original_request_id" {
+					require.NotEqual(t, record.RequestID, attr.Value.AsString(), "managed execution overwrote the HTTP span")
+				}
+			}
 			if record.ParentRequestID == "" {
 				continue
+			}
+			for key, want := range map[string]string{
+				"request_id": record.ParentRequestID, "original_request_id": record.OriginalRequestID, "step_id": record.ParentStepID,
+			} {
+				require.Contains(t, serverSpan.Attributes(), attribute.String(key, want))
 			}
 			ancestor := spanByID[span.Parent().SpanID()]
 			for ancestor != nil && ancestor.Name() != "orchestrator.process_request" {

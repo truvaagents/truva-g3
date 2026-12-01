@@ -10,6 +10,7 @@ const (
 	defaultSynthesisMaxTokens       = 30000
 	defaultStepTimeout              = 15 * time.Minute
 	defaultOutboundHTTPTimeout      = 20 * time.Minute
+	defaultStepRetryMaxHintWait     = 30 * time.Second
 	defaultMaxPhases                = 20
 	defaultPhaseTimeout             = 25 * time.Minute
 	defaultResultMaxBytes           = 64 * 1024

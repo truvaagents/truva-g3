@@ -759,7 +759,6 @@ truvag3_create_secret() {
     local secret_name="$1"
     local namespace="$2"
     shift 2
-    local extra_keys=("$@")
 
     # Combine the selected standard keys with any extras. With no setup-time
     # selector this remains the historical all-configured-providers behavior.
@@ -770,40 +769,30 @@ truvag3_create_secret() {
         fi
         _truvag3_log_info "Restricting K8s AI credentials to provider: $TRUVAG3_SETUP_AI_PROVIDER"
     fi
-    for key in "${extra_keys[@]}"; do
+    for key in "$@"; do
         all_keys="$all_keys $key"
     done
 
-    local kubectl_args=""
-    local key_count=0
-
+    local kubectl_args=(create secret generic "$secret_name")
     _truvag3_log_info "Setting up K8s Secret: $secret_name"
-
     for key in $all_keys; do
-        local value="${!key}"
-        if [ -n "$value" ]; then
+        local value="${!key:-}"
+        if [[ -n "$value" ]]; then
             echo "  $key=***"
-            kubectl_args="$kubectl_args --from-literal=$key=$value"
-            ((++key_count))
+            kubectl_args+=("--from-literal=$key=$value")
         fi
     done
 
-    if [ $key_count -eq 0 ]; then
-        _truvag3_log_info "No keys found in environment"
-        kubectl create secret generic "$secret_name" \
-            -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
-    else
-        _truvag3_log_info "Found $key_count keys"
-        eval "kubectl create secret generic \"$secret_name\" $kubectl_args \
-            -n \"$namespace\" --dry-run=client -o yaml" | kubectl apply -n "$namespace" -f -
-    fi
-
+    kubectl "${kubectl_args[@]}" \
+        -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
     _truvag3_log_success "Secret '$secret_name' configured"
 }
 
 # truvag3_create_configmap <configmap_name> <namespace> <env_file_path> [extra_vars...]
 #
-# Creates a K8s ConfigMap from a .env file containing:
+# Creates a K8s ConfigMap from a .env file. Redis data-node and Sentinel ACL
+# credentials and the embedding API key are always excluded, including from explicit extra_vars.
+# Eligible values include:
 #   - All TRUVAG3_* variables
 #   - Curated non-TRUVAG3 config variables (from TRUVAG3_CONFIG_INCLUDE_VARS)
 #   - Any additional variable names passed as extra arguments
@@ -825,7 +814,6 @@ truvag3_create_configmap() {
     local namespace="$2"
     local env_file="$3"
     shift 3
-    local extra_vars=("$@")
 
     _truvag3_log_info "Setting up K8s ConfigMap: $configmap_name"
 
@@ -842,11 +830,11 @@ truvag3_create_configmap() {
 
     # Build the combined include list
     local include_vars="$TRUVAG3_CONFIG_INCLUDE_VARS"
-    for var in "${extra_vars[@]}"; do
+    for var in "$@"; do
         include_vars="$include_vars $var"
     done
 
-    local kubectl_args=""
+    local kubectl_args=()
     local var_count=0
 
     _truvag3_log_info "Configuration (from .env):"
@@ -862,9 +850,11 @@ truvag3_create_configmap() {
         key=$(echo "$key" | xargs)
         [[ -z "$key" ]] && continue
 
-        # This variable controls the setup process itself and must never become
-        # runtime application configuration, even if a user stores it in .env.
-        [[ "$key" == "TRUVAG3_SETUP_AI_PROVIDER" ]] && continue
+        # The provider selector is setup-only. Redis ACL credentials belong in
+        # a Secret, including when a caller explicitly lists them as extras.
+        case "$key" in
+            TRUVAG3_SETUP_AI_PROVIDER|TRUVAG3_EMBEDDING_API_KEY|TRUVAG3_REDIS_USERNAME|TRUVAG3_REDIS_PASSWORD|TRUVAG3_REDIS_SENTINEL_USERNAME|TRUVAG3_REDIS_SENTINEL_PASSWORD) continue ;;
+        esac
 
         # Include: TRUVAG3_* or in include_vars list
         local should_include=false
@@ -895,7 +885,7 @@ truvag3_create_configmap() {
         fi
 
         echo "  $key=$value"
-        kubectl_args="$kubectl_args --from-literal=$key=$value"
+        kubectl_args+=("--from-literal=$key=$value")
         ((++var_count))
     done < "$env_file"
 
@@ -910,7 +900,7 @@ truvag3_create_configmap() {
     # exporting TRUVAG3_DEV_DISABLE_OPENAPI=true before running setup.sh.
     if [[ "${_openapi_set_from_env:-false}" != "true" ]] && [[ "${TRUVAG3_DEV_DISABLE_OPENAPI:-false}" != "true" ]]; then
         echo "  TRUVAG3_ENABLE_OPENAPI=true  (dev default — see setup-env-lib.sh)"
-        kubectl_args="$kubectl_args --from-literal=TRUVAG3_ENABLE_OPENAPI=true"
+        kubectl_args+=("--from-literal=TRUVAG3_ENABLE_OPENAPI=true")
         ((++var_count))
     fi
     unset _openapi_set_from_env
@@ -921,8 +911,8 @@ truvag3_create_configmap() {
             -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
     else
         _truvag3_log_info "Found $var_count configuration variables"
-        eval "kubectl create configmap \"$configmap_name\" $kubectl_args \
-            -n \"$namespace\" --dry-run=client -o yaml" | kubectl apply -n "$namespace" -f -
+        kubectl create configmap "$configmap_name" "${kubectl_args[@]}" \
+            -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
     fi
 
     _truvag3_log_success "ConfigMap '$configmap_name' configured"
@@ -948,16 +938,16 @@ truvag3_create_tool_secret() {
     shift 2
     local key_names=("$@")
 
-    local kubectl_args=""
+    local kubectl_args=()
     local key_count=0
 
     _truvag3_log_info "Setting up tool secret: $secret_name"
 
     for key in "${key_names[@]}"; do
-        local value="${!key}"
+        local value="${!key:-}"
         if [ -n "$value" ]; then
             echo "  $key=***"
-            kubectl_args="$kubectl_args --from-literal=$key=$value"
+            kubectl_args+=("--from-literal=$key=$value")
             ((++key_count))
         fi
     done
@@ -968,8 +958,8 @@ truvag3_create_tool_secret() {
             -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
     else
         _truvag3_log_info "Found $key_count tool keys"
-        eval "kubectl create secret generic \"$secret_name\" $kubectl_args \
-            -n \"$namespace\" --dry-run=client -o yaml" | kubectl apply -n "$namespace" -f -
+        kubectl create secret generic "$secret_name" "${kubectl_args[@]}" \
+            -n "$namespace" --dry-run=client -o yaml | kubectl apply -n "$namespace" -f -
     fi
 
     _truvag3_log_success "Tool secret '$secret_name' configured"

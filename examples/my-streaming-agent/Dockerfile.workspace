@@ -1,6 +1,6 @@
 # Workspace Dockerfile for my-streaming-agent
-# This Dockerfile builds with LOCAL modules (includes SSE Flusher fix)
-# Usage (from truvag3 root): docker build -f examples/my-streaming-agent/Dockerfile.workspace -t my-streaming-agent:latest .
+# This Dockerfile explicitly selects the local framework modules
+# Workspace build context: repository root, selected by setup.sh docker/rebuild.
 
 FROM golang:1.27.3-alpine AS builder
 
@@ -60,7 +60,7 @@ COPY --from=builder --chown=appuser:appgroup /app/examples/my-streaming-agent/my
 USER appuser
 
 # Set default PORT if not provided
-ENV PORT=8095
+ENV PORT=8391
 
 # Expose port
 EXPOSE ${PORT}

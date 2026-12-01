@@ -41,8 +41,8 @@ Four Go modules participate in error handling. Each has a distinct role:
 |:---|:---|:---|
 | `core` | `tool_error.go`, `backoff.go` | Shared types (`ToolError`, `ToolResponse`, `ErrorCategory`) and utilities (`ClassifyUpstreamError`, `BackoffConfig`). Imported by tools, agents, and the `orchestration` module. |
 | `orchestration` | `executor.go`, `error_analyzer.go` | The executor's step retry loop: routes errors by HTTP status, runs the LLM Error Analyzer, applies corrections, and retries with exponential backoff (calculated via `core.BackoffConfig`). Does **not** import the `resilience` module. |
-| `resilience` | `retry.go`, `circuit_breaker.go` | Standalone `RetryExecutor` with circuit breaking (CLOSED/OPEN/HALF-OPEN), exponential backoff, and timeout management. Used by **agents** that call tools directly (e.g., `agent-with-resilience`). NOT used by the `orchestration` module or by tools. See [Section 7 — The `resilience` Module](#the-resilience-module-separate-from-step-retry). |
-| Tool code (e.g., `examples/hotel-tool`) | `handlers.go` | Each tool defines its own `sendError()` and `sendUpstreamError()` helper methods locally. These are **not** imported from a module — they're a convention that tools follow. Tools import `core` for `ClassifyUpstreamError` and `ToolResponse`. |
+| `resilience` | `retry.go`, `circuit_breaker.go` | Standalone `RetryExecutor` with circuit breaking (CLOSED/OPEN/HALF-OPEN), exponential backoff, and timeout management. Used by components that manage dependency calls directly (e.g., `agent-with-resilience`). It is separate from the `orchestration` module's step retry loop. See [Section 7 — The `resilience` Module](#the-resilience-module-separate-from-step-retry). |
+| Tool code (e.g., `examples/hotel-tool`) | `handlers.go` | Tools own the HTTP status, `ToolError` and response writer. Helpers such as `sendError()` and `sendUpstreamError()` are local conventions, not required framework methods. Import `core` for `ClassifyUpstreamError` and `ToolResponse`. |
 
 > **"Step retry" in this guide** always means the executor's built-in retry loop in `orchestration/executor.go`, not the `resilience` module. The `orchestration` and `resilience` modules are separate Go modules with separate `go.mod` files.
 
@@ -294,6 +294,27 @@ and orchestrator single-dispatch protections still take precedence.
 
 When a transport failure or HTTP 408/429/5xx reaches the step retry path, the
 executor waits using its existing exponential backoff with deterministic jitter.
+For HTTP 429 and 503, a future server hint can extend that wait. The executor
+uses the later valid time from `Retry-After` and the structured tool error's
+`details.retry_after`. If the resulting wait exceeds
+`TRUVAG3_STEP_RETRY_MAX_HINT_WAIT` (30 seconds by default) or reaches the caller's
+deadline, the step finishes with the original failure and retains the server's
+UTC time as `retry_not_before` when the value can be represented. Existing retry
+permissions still apply.
+
+```bash
+# Cap each hinted inline wait; this is separate from ordinary backoff.
+export TRUVAG3_STEP_RETRY_MAX_HINT_WAIT=20s
+```
+
+| Eligible response hint | Behavior with the setting above |
+| --- | --- |
+| `Retry-After: 5` | Wait at least until the hinted time, subject to backoff and the caller deadline. |
+| `error.details.retry_after: "60s"` in a 429/503 tool error | Return the original failure with `retry_not_before`; do not sleep for a minute. |
+| No valid future hint | Use ordinary exponential backoff. |
+
+The executor does not enqueue a later retry. The caller decides whether to
+request one after `retry_not_before`.
 
 ### How the Executor Calculates Backoff
 
@@ -317,24 +338,15 @@ BackoffConfig{
 | 3 | 2s | ~2.03s | `0.1 × sin(3) ≈ +0.014` → +28ms |
 | 4 | 4s | ~3.70s | `0.1 × sin(4) ≈ -0.076` → -302ms |
 | 5 | 8s | ~7.23s | `0.1 × sin(5) ≈ -0.096` → -767ms |
-| 6+ | capped at 10s | ~9.7s | Base exceeds MaxDelay, capped before jitter |
+| 6+ | capped at 10s | 9–10s | Varies with the attempt; the final delay is capped again after jitter |
 
-The jitter is deterministic (not random) — the same attempt number always produces the same delay. This makes debugging reproducible while still spreading out concurrent retries.
+The jitter is deterministic (not random) — the same attempt number always produces the same delay. This makes debugging reproducible; callers on the same attempt receive the same delay.
 
 ### Context-Aware Waiting
 
-The backoff sleep is context-aware: if the request context is cancelled during the wait, the timer stops immediately and the step exits without burning the remaining delay:
-
-```go
-timer := time.NewTimer(retryDelay)
-select {
-case <-ctx.Done():
-    timer.Stop()
-    return result // Exit immediately
-case <-timer.C:
-    // Continue to next attempt
-}
-```
+Cancellation during the backoff stops the timer and ends the step. The step
+records its end time and retains the last failed dispatch. Cancellation visible
+when the timer fires also stops the next dispatch.
 
 > For `BackoffConfig` API details, see [API Reference — BackoffConfig](../reference/API_REFERENCE.md#backoffconfig).
 

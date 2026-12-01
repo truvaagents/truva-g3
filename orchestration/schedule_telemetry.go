@@ -79,14 +79,20 @@ func EmitActiveSchedules(_ context.Context, count int) {
 
 // EmitSchedulerTick emits metrics for a single Scheduler tick cycle.
 //
-//	Counter:   truvag3.scheduler.ticks (outcome: "leader" | "standby" | "error")
+//	Counter:   truvag3.scheduler.ticks.total (module: "orchestration",
+//	           outcome: "leader" | "standby" | "error")
+//	Histogram: truvag3.scheduler.ticks (legacy series, one observation per poll)
 //	Histogram: truvag3.scheduler.tick_duration_ms (only for "leader" ticks,
 //	           to keep the histogram meaningful — standby/error ticks are
 //	           near-instant)
 func EmitSchedulerTick(ctx context.Context, outcome string, durationMs float64) {
-	telemetry.Counter("truvag3.scheduler.ticks",
+	telemetry.Counter("truvag3.scheduler.ticks.total",
+		"module", telemetry.ModuleOrchestration,
 		"outcome", outcome,
 	)
+	// Older consumers count observations in this histogram. Keep that series
+	// available while new consumers adopt the explicitly named counter.
+	telemetry.Histogram("truvag3.scheduler.ticks", 1, "outcome", outcome)
 	if outcome == "leader" {
 		telemetry.Histogram("truvag3.scheduler.tick_duration_ms", durationMs)
 	}

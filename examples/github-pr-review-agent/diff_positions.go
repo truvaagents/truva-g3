@@ -35,6 +35,14 @@ var hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 // This is the agent-side equivalent of the tool's
 // MapToGitHubDiffPosition helper.
 func parseValidPositions(patch string) map[validPosition]bool {
+	return parseDiffPositions(patch, true)
+}
+
+func parseChangedPositions(patch string) map[validPosition]bool {
+	return parseDiffPositions(patch, false)
+}
+
+func parseDiffPositions(patch string, includeContext bool) map[validPosition]bool {
 	out := map[validPosition]bool{}
 	if patch == "" {
 		return out
@@ -62,8 +70,10 @@ func parseValidPositions(patch string) map[validPosition]bool {
 		}
 		if line == "" {
 			// Blank line within a hunk — treat as context (advances both sides).
-			out[validPosition{Line: currentNew, Side: "RIGHT"}] = true
-			out[validPosition{Line: currentOld, Side: "LEFT"}] = true
+			if includeContext {
+				out[validPosition{Line: currentNew, Side: "RIGHT"}] = true
+				out[validPosition{Line: currentOld, Side: "LEFT"}] = true
+			}
 			currentNew++
 			currentOld++
 			continue
@@ -76,8 +86,10 @@ func parseValidPositions(patch string) map[validPosition]bool {
 			out[validPosition{Line: currentOld, Side: "LEFT"}] = true
 			currentOld++
 		case ' ':
-			out[validPosition{Line: currentNew, Side: "RIGHT"}] = true
-			out[validPosition{Line: currentOld, Side: "LEFT"}] = true
+			if includeContext {
+				out[validPosition{Line: currentNew, Side: "RIGHT"}] = true
+				out[validPosition{Line: currentOld, Side: "LEFT"}] = true
+			}
 			currentNew++
 			currentOld++
 		case '\\':
@@ -105,92 +117,39 @@ func findingMappable(f ReviewFinding, valid map[validPosition]bool) bool {
 	return valid[validPosition{Line: f.Line, Side: side}]
 }
 
-// extractPatchContext returns a multi-line snippet from a unified-diff patch
-// containing source lines near the given (line, side) position. Used to
-// verify finding evidence:
-//
-//   - For side="RIGHT" at newLine N: includes added (+) and context ( ) lines
-//     where the new-file line is within [N-radius, N+radius]. (Used as a
-//     fallback when the head-file artifact isn't available.)
-//   - For side="LEFT" at oldLine N: includes deleted (-) and context ( ) lines
-//     where the old-file line is within [N-radius, N+radius]. (Used as the
-//     primary verification path — head-file artifact doesn't contain deleted
-//     code, so LEFT-side findings would otherwise drop as ungrounded.)
-//
-// Diff markers (+/-/space) are stripped from the output; the snippet contains
-// only source content so claimGroundedInContext can do straight substring
-// matching against the model's quoted evidence.
-//
-// Returns "" if no matching lines are found in any hunk.
-func extractPatchContext(patch string, line int, side string, radius int) string {
-	if patch == "" || line <= 0 {
-		return ""
+// Related anchors require a changed line, its exact source quote and a stated
+// relationship. The model assesses that relationship; the host checks its facts.
+func relatedAnchorMappable(bundle PRBundleManifest, anchor *ReviewAnchor) bool {
+	if anchor == nil || anchor.Line < 1 || (anchor.Side != "LEFT" && anchor.Side != "RIGHT") ||
+		strings.TrimSpace(anchor.Evidence) == "" || strings.TrimSpace(anchor.Rationale) == "" {
+		return false
 	}
-	var b strings.Builder
-	scanner := bufio.NewScanner(strings.NewReader(patch))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	var currentNew, currentOld int
-	inHunk := false
-
-	withinRange := func(target, candidate int) bool {
-		d := target - candidate
-		if d < 0 {
-			d = -d
-		}
-		return d <= radius
-	}
-	emit := func(content string) {
-		b.WriteString(content)
-		b.WriteByte('\n')
-	}
-
-	for scanner.Scan() {
-		text := scanner.Text()
-		if m := hunkHeaderRe.FindStringSubmatch(text); m != nil {
-			currentOld, _ = strconv.Atoi(m[1])
-			currentNew, _ = strconv.Atoi(m[2])
-			inHunk = true
+	for _, file := range bundle.ChangedFiles {
+		if file.Path != anchor.Path {
 			continue
 		}
-		if !inHunk {
-			continue
+		if file.Patch == nil || !parseChangedPositions(*file.Patch)[validPosition{Line: anchor.Line, Side: anchor.Side}] {
+			return false
 		}
-		if text == "" {
-			// Blank line within a hunk — treat as context (advances both).
-			if (side == "RIGHT" && withinRange(line, currentNew)) ||
-				(side == "LEFT" && withinRange(line, currentOld)) {
-				emit("")
-			}
-			currentNew++
-			currentOld++
-			continue
+		source, read, ref := file.Source, file.SourceRead, bundle.HeadSHA
+		if anchor.Side == "LEFT" {
+			source, read, ref = file.Before, file.BeforeRead, bundle.MergeBaseSHA
 		}
-		switch text[0] {
-		case '+':
-			if side == "RIGHT" && withinRange(line, currentNew) {
-				emit(text[1:])
-			}
-			currentNew++
-		case '-':
-			if side == "LEFT" && withinRange(line, currentOld) {
-				emit(text[1:])
-			}
-			currentOld++
-		case ' ':
-			// Context line — present on both sides.
-			if (side == "RIGHT" && withinRange(line, currentNew)) ||
-				(side == "LEFT" && withinRange(line, currentOld)) {
-				emit(text[1:])
-			}
-			currentNew++
-			currentOld++
-		case '\\':
-			// "\ No newline at end of file" — skip
-		default:
-			// Header line that slipped past — exit hunk mode.
-			inHunk = false
+		if read {
+			return anchorEvidenceOnLine(source, 1, anchor)
 		}
+		for _, observed := range bundle.ObservedSources {
+			if observed.Path == anchor.Path && observed.Ref == ref && anchorEvidenceOnLine(observed.Text, observed.StartLine, anchor) {
+				return true
+			}
+		}
+		return false
 	}
-	return b.String()
+	return false
+}
+
+func anchorEvidenceOnLine(source string, startLine int, anchor *ReviewAnchor) bool {
+	lines := strings.Split(source, "\n")
+	offset := anchor.Line - startLine
+	return offset >= 0 && offset < len(lines) && strings.Contains(lines[offset], strings.TrimSpace(anchor.Evidence))
 }

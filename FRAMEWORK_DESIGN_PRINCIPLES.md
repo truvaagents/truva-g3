@@ -135,7 +135,7 @@ agent = NewSmartAgent(config)  // hides composition — what hooks? what order?
 agent.Run()                    // no independent behavior replacement
 ```
 
-**Framework is domain-agnostic.** A corollary of "each module does its job" — the framework provides indexing primitives, storage interfaces, and hook contracts; **domain semantics come from the agent or its tools**. The framework has no opinion about what counts as a "pod", "order", "flight", or "patient". Hardcoding domain-specific patterns into framework defaults (e.g., a regex extractor that matches K8s pod names) is a layering violation: the framework default leaks into every agent regardless of whether it's actually a K8s agent. The right pattern is a framework-level no-op default that the agent or tool overrides with domain-aware logic. See [orchestration/ARCHITECTURE.md:367](orchestration/ARCHITECTURE.md#L367) for the same principle applied to parameter resolution.
+**Framework is domain-agnostic.** A corollary of "each module does its job" — the framework provides indexing primitives, storage interfaces, and hook contracts; **domain semantics come from the agent or its tools**. The framework has no opinion about what counts as a "pod", "order", "flight", or "patient". Hardcoding domain-specific patterns into framework defaults (e.g., a regex extractor that matches K8s pod names) is a layering violation: the framework default leaks into every agent regardless of whether it's actually a K8s agent. The right pattern is a framework-level no-op default that the agent or tool overrides with domain-aware logic. See [Layered Parameter Resolution](orchestration/ARCHITECTURE.md#layered-parameter-resolution) for the same principle applied to parameter resolution.
 
 #### Payload Fidelity and Application Data Ownership
 
@@ -372,10 +372,22 @@ TRUVAG3_AGENT_NAME  // Single source of truth for agent identity
 Not every number is an operator knob. Distinguish two classes, and treat them differently:
 
 **A. Operational limits** — a number an operator would plausibly tune per deployment because it bounds **capacity or externally-observable behavior**: token/byte budgets, TTLs, timeouts, concurrency caps, retry counts, size thresholds that gate a feature. These **must** be:
+
 1. Defined as a field in the relevant config struct (e.g., `OrchestratorConfig`)
 2. Set to a sensible default in `DefaultConfig()`
-3. Overridable via a `TRUVAG3_*` environment variable, parsed with `strconv.Atoi` and guarded with `val > 0` — **unless** the limit has a documented zero-valued *disable* sentinel (a value where `0` is a meaningful "off", not "unset"), in which case parse with `val >= 0` so an explicit `0` is accepted and can pin the feature off (e.g. `TRUVAG3_RESULT_DISTILL_MAPREDUCE_THRESHOLD`, where `0` = disabled). The guard's job is to reject a *typo* from silently zeroing a budget; it must not reject a deliberate, documented `0`.
+3. Overridable through a `TRUVAG3_*` environment variable. Use the shared
+   configuration resolver where available and preserve the setting's documented
+   units.
 4. Documented in `docs/reference/ENVIRONMENT_VARIABLES_GUIDE.md` and `docs/reference/LIMITS_CHEATSHEET.md`
+
+Use these rules to parse overrides:
+
+| Setting | Parsing and validation |
+| --- | --- |
+| Integer limit | `strconv.Atoi`; require a positive value |
+| Go duration | `time.ParseDuration`; require a positive value |
+| Zero disables the feature | Accept zero as well; for example, `TRUVAG3_RESULT_DISTILL_MAPREDUCE_THRESHOLD=0` |
+| Invalid or out-of-range override | Follow the resolver's strict or compatible mode |
 
 Hardcoded operational limits that seem reasonable at development time can cause production failures when workloads differ from expectations (e.g., prompt truncation hiding critical data, timeout too short for cross-agent delegation). Externalizing them allows deployment-specific tuning without code changes.
 

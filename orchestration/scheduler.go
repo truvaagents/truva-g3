@@ -39,6 +39,9 @@ import (
 	"github.com/robfig/cron/v3"
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Default timing for the Scheduler tick loop and leader lock TTL.
@@ -205,22 +208,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 			})
 			return nil
 		case <-ticker.C:
-			// Wrap the tick in a root span so fireOnce's downstream
-			// GetTraceContext sees a valid trace, enabling both (a) the
-			// pre-existing EmitSchedulerTick / EmitTaskPromoted span events
-			// to actually record, and (b) task.TraceID / task.ParentSpanID
-			// population for the executor's linked-span creation.
-			tickCtx, endTickSpan := telemetry.StartLinkedSpan(
-				ctx,
-				"scheduler.tick",
-				"", // no parent — this IS the root of the scheduled-execution trace
-				"",
-				map[string]string{
-					"scheduler.instance_id": s.instanceID,
-				},
-			)
-			s.tick(tickCtx)
-			endTickSpan()
+			s.tick(ctx)
 		}
 	}
 }
@@ -232,13 +220,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 
 	acquired, err := s.deps.Lock.Acquire(ctx, schedulerLockKey, s.deps.LockTTL)
 	if err != nil {
-		s.deps.Logger.Warn("Scheduler lock acquire failed", map[string]interface{}{
-			"operation":   "scheduler_tick",
-			"instance_id": s.instanceID,
-			"error":       err.Error(),
-			"error_type":  "lock_acquire",
-		})
-		EmitSchedulerTick(ctx, "error", float64(time.Since(start).Milliseconds()))
+		s.recordTickFailure(ctx, start, "lock_acquire", "Scheduler lock acquisition failed", err)
 		return
 	}
 	if !acquired {
@@ -248,16 +230,18 @@ func (s *Scheduler) tick(ctx context.Context) {
 
 	due, err := s.deps.ScheduleStore.GetDue(ctx, time.Now())
 	if err != nil {
-		s.deps.Logger.Error("Scheduler GetDue failed", map[string]interface{}{
-			"operation":   "scheduler_tick",
-			"instance_id": s.instanceID,
-			"error":       err.Error(),
-			"error_type":  "schedule_store_read",
-		})
-		EmitSchedulerTick(ctx, "error", float64(time.Since(start).Milliseconds()))
+		s.recordTickFailure(ctx, start, "schedule_store_read", "Scheduler could not read due schedules", err)
+		return
+	}
+	if len(due) == 0 {
+		EmitSchedulerTick(ctx, "leader", float64(time.Since(start).Milliseconds()))
 		return
 	}
 
+	// Start tracing when there's work, before fireOnce stamps the task with
+	// the parent trace and span IDs needed by the executor.
+	ctx, span := s.startTickSpan(ctx, start)
+	defer span.End()
 	for _, schedule := range due {
 		if schedule.MissedRunPolicy == core.MissedRunCatchUp {
 			s.fireCatchUp(ctx, schedule)
@@ -268,6 +252,41 @@ func (s *Scheduler) tick(ctx context.Context) {
 	}
 
 	EmitSchedulerTick(ctx, "leader", float64(time.Since(start).Milliseconds()))
+}
+
+func (s *Scheduler) startTickSpan(ctx context.Context, start time.Time) (context.Context, trace.Span) {
+	// Decide whether to trace after polling, but include the poll in its duration.
+	return otel.Tracer("truvag3-telemetry").Start(ctx, "scheduler.tick",
+		trace.WithNewRoot(),
+		trace.WithTimestamp(start),
+		trace.WithAttributes(attribute.String("scheduler.instance_id", s.instanceID)),
+	)
+}
+
+func (s *Scheduler) recordTickFailure(ctx context.Context, start time.Time, errorType, message string, err error) {
+	ctx, span := s.startTickSpan(ctx, start)
+	defer span.End()
+	failureClass := classifyBackendDiagnostic(err, "backend_failure")
+	span.SetAttributes(attribute.String("failure_class", failureClass))
+	telemetry.RecordSpanError(ctx, err)
+	duration := time.Since(start).Milliseconds()
+	if s.deps.Logger != nil {
+		fields := map[string]any{
+			"operation":     "scheduler_tick",
+			"instance_id":   s.instanceID,
+			"status":        "error",
+			"error_type":    errorType,
+			"failure_class": failureClass,
+			"error":         err.Error(),
+			"duration_ms":   duration,
+		}
+		if errorType == "lock_acquire" {
+			s.deps.Logger.WarnWithContext(ctx, message, fields)
+		} else {
+			s.deps.Logger.ErrorWithContext(ctx, message, fields)
+		}
+	}
+	EmitSchedulerTick(ctx, "error", float64(duration))
 }
 
 // fireOnce materializes and dispatches a single task for the given schedule
@@ -293,8 +312,8 @@ func (s *Scheduler) fireOnce(ctx context.Context, schedule *core.Schedule, fireT
 	}
 
 	// Capture the current tick span's trace context so the executor can
-	// create a LINKED span (DISTRIBUTED_TRACING_GUIDE §16). Requires the
-	// caller (Start loop) to have wrapped this tick in a root span.
+	// create a linked span (DISTRIBUTED_TRACING_GUIDE §16). A tick with due
+	// work starts this span before calling fireOnce.
 	tc := telemetry.GetTraceContext(ctx)
 
 	task := &core.Task{

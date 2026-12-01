@@ -482,6 +482,7 @@ separate.
 | Semantic retry (Layer 4) | 2 | `TRUVAG3_SEMANTIC_RETRY_MAX_ATTEMPTS` | — |
 | Analyzer / legacy parameter-correction budget | 2 | None | `ExecutionOptions.MaxValidationRetries`; direct `SetValidationFeedback(enabled, n)`. Analyzer and Layer 4 share the step's `validationRetries` counter, with their respective ceilings; these are not independent additive retry allowances. |
 | Step execution attempts | 3 total (1 initial + 2 retries) | `TRUVAG3_STEP_RETRY_MAX_ATTEMPTS` | `ExecutionOptions.RetryAttempts`; direct `SmartExecutor.SetMaxAttempts(n)` |
+| Inline wait for a future HTTP 429 or 503 retry hint | 30s per wait, also bounded by the caller deadline | `TRUVAG3_STEP_RETRY_MAX_HINT_WAIT` | `ExecutionOptions.StepRetryMaxHintWait` |
 | AI provider retry (`NewClient` / `NewRequestClient`) | 3 | `TRUVAG3_AI_RETRY_ATTEMPTS` (only positive values apply) | `ai.WithMaxRetries(n)`; explicit 0 disables |
 | AI provider retry (legacy `NewChainClient`) | 0 per provider (avoids multiplying provider retries and ordered failover attempts) | `TRUVAG3_AI_RETRY_ATTEMPTS` (only positive values apply) | `ai.WithChainMaxRetries(n)`; explicit 0 disables |
 | AI provider retry (heterogeneous `NewChain` `ProviderEntry`) | 3 per independently constructed entry | `TRUVAG3_AI_RETRY_ATTEMPTS` (only positive values apply) | `ai.WithMaxRetries(n)` on each entry; explicit 0 disables |
@@ -920,3 +921,18 @@ export TRUVAG3_SHARED_MEMORY_DIGEST_INCREMENTAL_THRESHOLD=10
 export TRUVAG3_SHARED_MEMORY_RECENT_EVENTS_LIMIT=15
 # Agent code: omit WithActivityCompactor() from enrichment hook
 ```
+
+## PR review follow-up examples
+
+| Example limit | Code default | Environment variable |
+| --- | ---: | --- |
+| Investigation and summary calls per PR task | 16 (4–64) | `TRUVAG3_PR_REVIEW_MAX_MODEL_CALLS` |
+| Investigation dispatches | 32 | `TRUVAG3_PR_REVIEW_MAX_INVESTIGATION_STEPS` |
+| Supporting-file bytes per read | 16,000 | `TRUVAG3_PR_REVIEW_MAX_EVIDENCE_READ_BYTES` |
+| Abandoned leases per webhook task | 3 | `TRUVAG3_PR_REVIEW_WEBHOOK_MAX_ATTEMPTS` |
+| Follow-up reply body bytes | 15,000 | `TRUVAG3_PR_REVIEW_REPLY_BODY_BYTES` |
+| Discussion pages | 10 | `REPOSITORY_TOOL_MAX_COMMENT_THREAD_PAGES` |
+| Discussion comments | 100 | `REPOSITORY_TOOL_MAX_COMMENT_THREAD_COMMENTS` |
+| Aggregate discussion bytes | 262,144 | `REPOSITORY_TOOL_MAX_COMMENT_THREAD_BYTES` |
+
+See the owning examples for environment variables, readiness timeouts and publication behavior. [PR reviewer](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/README.md#evidence-and-budgets) · [Repository tool](https://github.com/truvaagents/truva-g3/blob/main/examples/github-repository-tool/README.md#review-publication-and-discussion-limits) · [DevOps Chat](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/README.md)

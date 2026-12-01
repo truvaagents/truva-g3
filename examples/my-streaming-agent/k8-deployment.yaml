@@ -117,6 +117,9 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
+        # Keep SDK identity aligned with pod app and core.WithName.
+        - name: OTEL_SERVICE_NAME
+          value: "my-streaming-agent"
         # Telemetry Configuration
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "http://otel-collector.truvag3-examples:4318"
@@ -144,10 +147,10 @@ spec:
           successThreshold: 1
           failureThreshold: 3
 
-        # Readiness probe
+        # Readiness requires initialized discovery/orchestration; liveness stays /health.
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: http
           initialDelaySeconds: 5
           periodSeconds: 10
