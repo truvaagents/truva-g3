@@ -38,7 +38,7 @@ var selectedWireProfile = wireProfile{
 	surface:             "generate-content",
 	apiVersion:          "v1beta",
 	schemaVersion:       "2026-08-17",
-	fingerprintIdentity: "gemini/generate-content/v1beta/2026-08-17",
+	fingerprintIdentity: "gemini/generate-content/v1beta/2026-08-17/response-v5",
 }
 
 func (profile wireProfile) generationPaths() generationPaths {
@@ -159,6 +159,9 @@ func (client *Client) prepareInvocation(
 	if err != nil {
 		return nil, err
 	}
+	if client.usesNativeEndpoint() {
+		semantics.Capabilities = nativeCapabilities(semantics.Capabilities)
+	}
 	profile, err := client.requestProfile(semantics, route)
 	if err != nil {
 		return nil, err
@@ -243,6 +246,10 @@ func validatePortableIntent(generation core.AIGenerationOptions) error {
 	return nil
 }
 
+func (client *Client) usesNativeEndpoint() bool {
+	return client.endpointResolver == nil && strings.TrimRight(client.baseURL, "/") == DefaultBaseURL
+}
+
 func (client *Client) requestProfile(*requestSemantics, resolvedRoute) (wireProfile, error) {
 	return selectedWireProfile, nil
 }
@@ -269,14 +276,18 @@ func (client *Client) buildPolicyRequest(
 	if options.SystemPrompt != "" {
 		body["systemInstruction"] = geminiSystemInstruction(options.SystemPrompt)
 	}
-	if options.ResponseFormat != "" {
-		generationConfig["responseMimeType"] = normalizeResponseFormat(options.ResponseFormat)
+	mime, err := responseMIME(options.ResponseFormat, request.Generation.ResponseFormat)
+	if err != nil {
+		return nil, err
 	}
-	if options.ReasoningEffort != "" {
-		level, err := reasoningLevel(options.ReasoningEffort, semantics.Capabilities)
-		if err != nil {
-			return nil, err
-		}
+	if mime != "" {
+		generationConfig["responseMimeType"] = mime
+	}
+	level := strings.ToLower(strings.TrimSpace(options.ReasoningEffort))
+	if request.Generation.ReasoningEffort.Mode == core.AIParameterSet {
+		level = strings.ToLower(strings.TrimSpace(request.Generation.ReasoningEffort.Value))
+	}
+	if level != "" {
 		generationConfig["thinkingConfig"] = map[string]interface{}{"thinkingLevel": level}
 	}
 	explicit := make(map[string]struct{})
@@ -293,9 +304,7 @@ func (client *Client) buildPolicyRequest(
 		}
 	}
 
-	if err := applyGenerationSets(body, request.Generation, explicit, semantics.Capabilities); err != nil {
-		return nil, err
-	}
+	applyGenerationSets(body, request.Generation, explicit)
 	protectedHeaders := geminiProtectedHeaders(stream)
 	document, err := requestpolicy.NewDocument(requestpolicy.DocumentConfig{
 		Info: requestpolicy.RequestInfo{
@@ -316,7 +325,10 @@ func (client *Client) buildPolicyRequest(
 	if err != nil {
 		return nil, fmt.Errorf("create Gemini request draft: %w", err)
 	}
-	draft := &geminiDraft{Document: document, explicit: explicit, profile: profile, capabilities: semantics.Capabilities, stream: stream}
+	draft := &geminiDraft{
+		Document: document, explicit: explicit, profile: profile, capabilities: semantics.Capabilities, stream: stream,
+		unversionedSchema: generationConfig["responseSchema"] != nil || generationConfig["responseJsonSchema"] != nil,
+	}
 	portableAdjustments, err := applyGenerationOmits(draft, request.Generation)
 	if err != nil {
 		return nil, err
@@ -365,6 +377,10 @@ func canonicalGeminiExtraKey(key string) string {
 		return "topK"
 	case "candidatecount":
 		return "candidateCount"
+	case "responseschema":
+		return "responseSchema"
+	case "responsejsonschema":
+		return "responseJsonSchema"
 	default:
 		return key
 	}
@@ -396,6 +412,10 @@ func applyLegacyGenerationExtra(
 		canonicalKey, path = "topK", paths.TopK
 	case "candidatecount":
 		canonicalKey, path = "candidateCount", paths.CandidateCount
+	case "responseschema":
+		canonicalKey, path = "responseSchema", "/generationConfig/responseSchema"
+	case "responsejsonschema":
+		canonicalKey, path = "responseJsonSchema", "/generationConfig/responseJsonSchema"
 	default:
 		return false
 	}
@@ -408,47 +428,27 @@ func applyGenerationSets(
 	body map[string]interface{},
 	generation core.AIGenerationOptions,
 	explicit map[string]struct{},
-	capabilities modelCapabilities,
-) error {
+) {
 	paths := selectedWireProfile.generationPaths()
 	config := body["generationConfig"].(map[string]interface{})
-	set := func(path, key string, mode core.AIParameterMode, value interface{}) error {
+	set := func(path, key string, mode core.AIParameterMode, value interface{}) {
 		if mode != core.AIParameterSet {
-			return nil
+			return
 		}
 		config[key] = value
 		explicit[path] = struct{}{}
-		return nil
 	}
-	if err := set(paths.Temperature, "temperature", generation.Temperature.Mode, generation.Temperature.Value); err != nil {
-		return err
-	}
-	if err := set(paths.TopP, "topP", generation.TopP.Mode, generation.TopP.Value); err != nil {
-		return err
-	}
-	if err := set(paths.TopK, "topK", generation.TopK.Mode, generation.TopK.Value); err != nil {
-		return err
-	}
-	if err := set(paths.MaxTokens, "maxOutputTokens", generation.MaxTokens.Mode, generation.MaxTokens.Value); err != nil {
-		return err
-	}
+	set(paths.Temperature, "temperature", generation.Temperature.Mode, generation.Temperature.Value)
+	set(paths.TopP, "topP", generation.TopP.Mode, generation.TopP.Value)
+	set(paths.TopK, "topK", generation.TopK.Mode, generation.TopK.Value)
+	set(paths.MaxTokens, "maxOutputTokens", generation.MaxTokens.Mode, generation.MaxTokens.Value)
 	if generation.SystemPrompt.Mode == core.AIParameterSet {
 		body["systemInstruction"] = geminiSystemInstruction(generation.SystemPrompt.Value)
 		explicit["/systemInstruction"] = struct{}{}
 	}
 	if generation.ResponseFormat.Mode == core.AIParameterSet {
-		config["responseMimeType"] = normalizeResponseFormat(generation.ResponseFormat.Value)
 		explicit[paths.ResponseFormat] = struct{}{}
 	}
-	if generation.ReasoningEffort.Mode == core.AIParameterSet {
-		level, err := reasoningLevel(generation.ReasoningEffort.Value, capabilities)
-		if err != nil {
-			return err
-		}
-		config["thinkingConfig"] = map[string]interface{}{"thinkingLevel": level}
-		explicit[paths.ReasoningLevel] = struct{}{}
-	}
-	return nil
 }
 
 func geminiContents(prompt string) []interface{} {
@@ -477,6 +477,9 @@ func applyGenerationOmits(draft *geminiDraft, generation core.AIGenerationOption
 		{"/systemInstruction", generation.SystemPrompt.Mode},
 		{paths.ReasoningLevel, generation.ReasoningEffort.Mode},
 		{paths.ResponseFormat, generation.ResponseFormat.Mode},
+		{"/generationConfig/responseSchema", generation.ResponseFormat.Mode},
+		{"/generationConfig/responseJsonSchema", generation.ResponseFormat.Mode},
+		{"/generationConfig/responseFormat/text", generation.ResponseFormat.Mode},
 	}
 	adjustments := make([]core.AIRequestAdjustment, 0)
 	for _, parameter := range parameters {
@@ -491,22 +494,39 @@ func applyGenerationOmits(draft *geminiDraft, generation core.AIGenerationOption
 			adjustments = append(adjustments, core.AIRequestAdjustment{Source: "portable", Rule: "generation-omit", Path: parameter.path, Action: "remove", Reason: "explicit portable omit"})
 		}
 	}
+	if thinking, ok := draft.Get("/generationConfig/thinkingConfig"); ok {
+		if object, ok := thinking.(map[string]interface{}); ok && len(object) == 0 {
+			if err := draft.Remove("/generationConfig/thinkingConfig"); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return adjustments, nil
 }
 
-func reasoningLevel(effort string, capabilities modelCapabilities) (string, error) {
-	level := strings.ToLower(strings.TrimSpace(effort))
-	if level == "none" || level == "xhigh" || !capabilities.ThinkingLevels.supports(level) {
-		return "", &core.AIRequestFeatureError{ClientType: "*gemini.Client", Feature: "generation.reasoning_effort." + level}
+func responseMIME(legacy string, portable core.AIParameter[string]) (string, error) {
+	value := strings.TrimSpace(legacy)
+	switch portable.Mode {
+	case core.AIParameterOmit:
+		// Preserve the inherited field until applyGenerationOmits records its removal.
+		return value, nil
+	case core.AIParameterSet:
+		value = strings.TrimSpace(portable.Value)
+	default:
+		// Legacy Gemini callers could select a GenerateContent text MIME directly.
+		switch value {
+		case "application/json", "text/plain", "text/x.enum":
+			return value, nil
+		}
 	}
-	return level, nil
-}
-
-func normalizeResponseFormat(value string) string {
-	if strings.EqualFold(strings.TrimSpace(value), "json") {
-		return "application/json"
+	switch strings.ToLower(value) {
+	case "":
+		return "", nil
+	case "json":
+		return "application/json", nil
+	default:
+		return "", &core.AIRequestFeatureError{ClientType: "*gemini.Client", Feature: "generation.response_format"}
 	}
-	return strings.TrimSpace(value)
 }
 
 func isProtectedBodyKey(key string) bool {

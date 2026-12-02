@@ -490,21 +490,18 @@ This agent requires at least one AI provider API key for intelligent orchestrati
 
 | Provider | Get API Key | Notes |
 |----------|-------------|-------|
-| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | GPT-4o recommended |
+| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Uses the configured OpenAI model aliases |
 | **Anthropic** | [console.anthropic.com](https://console.anthropic.com/) | Claude models |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | Fast inference, free tier |
-| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | Gemini models |
-| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com/) | Advanced reasoning |
+| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | Gemini Developer API |
+| **OpenRouter** | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | Access to hosted models through OpenRouter |
+| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com/) | The direct adapter's built-in model aliases name retired models. See the [catalog notes](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases). |
 
-**Auto-detection priority:** The agent automatically detects and uses the first available provider in this order:
-1. OpenAI (OPENAI_API_KEY)
-2. Groq (GROQ_API_KEY)
-3. DeepSeek (DEEPSEEK_API_KEY)
-4. Anthropic (ANTHROPIC_API_KEY)
-5. Gemini (GEMINI_API_KEY)
-6. Custom OpenAI-compatible (OPENAI_BASE_URL)
-
-**Multiple providers enable automatic failover** - if one provider fails, the agent tries the next.
+The research agent uses `ai.NewClient()` to select one provider at startup.
+Among the providers above, the priority order is OpenAI, Anthropic, OpenRouter,
+Gemini, Groq, then DeepSeek. Gemini checks `GOOGLE_API_KEY` first and falls back to
+`GEMINI_API_KEY`. For the other registered providers and the chain client
+used for cross-provider failover, see the [AI Providers Setup Guide](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#the-two-types-of-ai-clients).
 
 ---
 
@@ -555,12 +552,13 @@ cd examples/agent-example
 nano .env    # or: code .env / vim .env
 ```
 
-At minimum, uncomment and set ONE of these in your `.env` file:
+Set one provider key in `.env`. For example, use one of the following.
+
 - `OPENAI_API_KEY=sk-your-key`
 - `ANTHROPIC_API_KEY=sk-ant-your-key`
+- `OPENROUTER_API_KEY=your-key`
+- `GOOGLE_API_KEY=your-key`
 - `GROQ_API_KEY=gsk_your-key`
-
-> **Note:** Multiple providers enable automatic failover.
 
 ```bash
 # 2. Deploy cluster, infrastructure, and the agent
@@ -911,21 +909,13 @@ func (r *ResearchAgent) handleResearchTopic(w http.ResponseWriter, req *http.Req
 
 ### AI Provider Auto-Detection
 
-The agent automatically detects and configures the best available AI provider:
+The research agent uses the highest-priority configured provider. If client
+creation fails, it can still perform basic orchestration.
 
 ```go
-// Auto-detection priority (in order):
-// 1. OpenAI (OPENAI_API_KEY)
-// 2. Groq (GROQ_API_KEY) - Fast inference, free tier
-// 3. DeepSeek (DEEPSEEK_API_KEY) - Advanced reasoning
-// 4. Anthropic (ANTHROPIC_API_KEY)
-// 5. Gemini (GEMINI_API_KEY)
-// 6. Custom OpenAI-compatible (OPENAI_BASE_URL)
-
-aiClient, err := ai.NewClient() // Picks best available
+aiClient, err := ai.NewClient()
 if err != nil {
-    // Agent works without AI, just less intelligent
-    log.Printf("No AI provider available: %v", err)
+    log.Printf("Continuing without AI: %v", err)
 }
 ```
 
@@ -1121,8 +1111,9 @@ The `.env.example` file contains comprehensive documentation for all options.
 |----------|-------------|----------|
 | `OPENAI_API_KEY` | OpenAI API key | Yes* |
 | `ANTHROPIC_API_KEY` | Anthropic API key | Yes* |
+| `OPENROUTER_API_KEY` | OpenRouter API key | Yes* |
 | `GROQ_API_KEY` | Groq API key | Yes* |
-| `GEMINI_API_KEY` | Gemini API key | Yes* |
+| `GOOGLE_API_KEY` / `GEMINI_API_KEY` | Gemini Developer API key. `GOOGLE_API_KEY` takes precedence. | Yes* |
 | `DEEPSEEK_API_KEY` | DeepSeek API key | Yes* |
 
 *At least one AI provider key is required for full functionality.
@@ -1181,20 +1172,31 @@ func getCORSFromEnv() []string {
 
 ### AI Configuration Options
 
+These are alternative constructors. Link the provider packages you use; the
+OpenAI-compatible provider package also registers Groq. Creating two independent
+clients does not establish fallback—use a chain for ordered failover.
+
 ```go
-// Auto-detection (recommended)
-aiClient, err := ai.NewClient()
+// Detect a configured, linked provider.
+func newDetectedClient() (core.AIClient, error) {
+    return ai.NewClient()
+}
 
-// Explicit provider
-aiClient, err := ai.NewClient(
-    ai.WithProvider("anthropic"),
-    ai.WithAPIKey("sk-ant-..."),
-    ai.WithModel("claude-3-sonnet-20240229"),
-)
+// Use ANTHROPIC_API_KEY and Anthropic's default model alias.
+func newClaudeClient() (core.AIClient, error) {
+    return ai.NewClient(
+        ai.WithProviderAlias("anthropic"),
+        ai.WithModel("default"),
+    )
+}
 
-// Multiple providers with fallback
-primary, _ := ai.NewClient(ai.WithProvider("openai"))
-fallback, _ := ai.NewClient(ai.WithProvider("groq"))
+// Each entry owns its provider configuration; runtime failover is ordered.
+func newFallbackClient() (core.AIClient, error) {
+    return ai.NewChain(
+        ai.ProviderEntry("primary", "openai"),
+        ai.ProviderEntry("fallback", "openai.groq"),
+    )
+}
 ```
 
 ---
@@ -1886,25 +1888,20 @@ kubectl exec -it deployment/redis -n truvag3-examples -- \
   redis-cli SMEMBERS 'truvag3:v1:default:registry:{default:registry}:index:capability:research_topic'
 ```
 
-**How Agents Use Discovery:**
+Filter discovery by component type and a capability registered by the tool.
+
 ```go
-// Agent discovers tools at runtime
-tools, err := agent.Discovery.Discover(ctx, core.DiscoveryFilter{
-    Type: core.ComponentTypeTool,
-    Capability: "current_weather",
-})
-
-// Agent calls discovered tool
-for _, tool := range tools {
-    result := agent.callTool(ctx, tool, payload)
-    // Process results...
-}
-
-// Agent uses AI to synthesize
-if agent.AI != nil {
-    analysis := agent.AI.GenerateResponse(ctx, prompt, options)
+func findWeatherTools(ctx context.Context, discovery core.Discovery) ([]*core.ServiceInfo, error) {
+    return discovery.Discover(ctx, core.DiscoveryFilter{
+        Type:         core.ComponentTypeTool,
+        Capabilities: []string{"get_current_weather"},
+    })
 }
 ```
+
+The weather tool registers `get_current_weather`. The research handler
+discovers all tools and passes their capabilities to its routing logic.
+[Weather tool](../weather-tool-v2/weather_tool.go) · [Research handler](handlers.go)
 
 ---
 

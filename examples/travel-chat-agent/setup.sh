@@ -271,7 +271,7 @@ load_to_kind() {
 
 # Setup API keys as Kubernetes secrets
 setup_k8s_secrets() {
-    truvag3_create_secret "ai-provider-keys-chat-agent" "$NAMESPACE"
+    truvag3_create_secret "ai-provider-keys-chat-agent" "$NAMESPACE" TRUVAG3_SCHEDULE_RECEIVER_TOKEN
 }
 
 # Setup agent configuration from .env as ConfigMap

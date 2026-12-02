@@ -39,10 +39,9 @@ The orchestration module provides multi-agent coordination with AI-driven orches
 
 1. **AI-Driven Orchestration**: Natural language request processing with intelligent routing
 2. **Workflow Engine**: Declarative, DAG-based workflow execution
-3. **Hybrid Mode**: Combines AI flexibility with workflow predictability
-4. **Dynamic Discovery**: Runtime discovery and routing of components
-5. **Parallel Execution**: Automatic parallelization based on dependencies
-6. **Resilient Design**: Built-in retry, circuit breaker, and fallback mechanisms
+3. **Dynamic Discovery**: Runtime discovery and routing of components
+4. **Parallel Execution**: Automatic parallelization based on dependencies
+5. **Resilient Design**: Built-in retry, circuit breaker, and fallback mechanisms
 
 ### Architectural Position
 
@@ -211,8 +210,8 @@ Applications wire memory implementations into orchestration hooks at startup.
 module github.com/truvaagents/truva-g3/orchestration
 
 require (
-    github.com/truvaagents/truva-g3/core v0.5.0
-    github.com/truvaagents/truva-g3/telemetry v0.5.0  // Allowed for observability
+    github.com/truvaagents/truva-g3/core v0.6.2
+    github.com/truvaagents/truva-g3/telemetry v0.6.2  // Allowed for observability
     // NO direct imports of ai or resilience modules
 )
 ```
@@ -597,7 +596,7 @@ conversations.
 Request → [PrepareKnownEnrichments] → [BeforePlanningHooks] → Understanding → Discovery → Planning → [AfterPlanningHooks] → Execution → [AfterExecutionHooks] → Result Processing → Synthesis → [AfterSynthesisHooks] → Response
 ```
 
-> 📖 **Plan Structure Details**: For the complete JSON plan structure, DAG visualization, and Jaeger tracing guide, see [LLM-Generated Execution Plan Structure](README.md#llm-execution-plan).
+> 📖 **Plan Structure Details**: For the complete JSON plan structure, DAG visualization, and Jaeger tracing guide, see [LLM-Generated Execution Plan Structure](README.md#llm-generated-execution-plan-structure).
 
 #### Pipeline Hooks
 
@@ -1040,28 +1039,14 @@ func (e *WorkflowEngine) substituteVariables(template string, state *ExecutionSt
 }
 ```
 
-### 3. Hybrid Mode
+### 3. Fixed plans with AI synthesis
 
-Combines AI flexibility with workflow predictability:
-
-```yaml
-# Workflow with AI-driven steps
-name: hybrid-analysis
-steps:
-  - name: understand-request
-    type: ai-routing  # AI decides which components
-    prompt: "Analyze the user's request and determine data sources needed"
-
-  - name: gather-data
-    type: workflow    # Fixed workflow steps
-    parallel:
-      - tool: market-data
-      - tool: news-feed
-
-  - name: analyze
-    type: ai-routing  # AI chooses analysis approach
-    inputs: ${steps.gather-data.output}
-```
+`AIOrchestrator.ExecutePlanWithSynthesis` executes an application-supplied
+`RoutingPlan` and synthesizes its results. The orchestration example uses this
+entry point for predefined plans. YAML workflows use `agent`, `tool`,
+`parallel`, and `conditional` step types.
+[Workflow guide](../docs/orchestration/ORCHESTRATION_MODES_GUIDE.md) ·
+[Example handler](../examples/agent-with-orchestration/handlers.go)
 
 ---
 
@@ -2689,48 +2674,11 @@ func (p *ComponentConnPool) GetConnection(component string) (*Connection, error)
 
 ### Metrics & Monitoring
 
-```go
-type OrchestratorMetrics struct {
-    TotalRequests        int64
-    SuccessfulRequests   int64
-    FailedRequests       int64
-    AverageLatency       time.Duration
-    ComponentCalls       map[string]int64
-    CacheHitRate         float64
-    ParallelExecutions   int64
-}
-
-func (o *AIOrchestrator) recordMetrics(start time.Time, success bool, components []string) {
-    duration := time.Since(start)
-
-    o.metricsMutex.Lock()
-    defer o.metricsMutex.Unlock()
-
-    o.metrics.TotalRequests++
-    if success {
-        o.metrics.SuccessfulRequests++
-    } else {
-        o.metrics.FailedRequests++
-    }
-
-    // Update average latency
-    o.metrics.AverageLatency = time.Duration(
-        (int64(o.metrics.AverageLatency)*(o.metrics.TotalRequests-1) + int64(duration)) / o.metrics.TotalRequests,
-    )
-
-    // Track component usage
-    for _, comp := range components {
-        o.metrics.ComponentCalls[comp]++
-    }
-
-    // Emit metrics if telemetry available
-    if o.telemetry != nil {
-        o.telemetry.RecordMetric("orchestrator.request.duration", duration.Seconds(), map[string]string{
-            "success": fmt.Sprintf("%v", success),
-        })
-    }
-}
-```
+`GetMetrics` returns an in-memory snapshot. The request update increments
+the total and outcome counters, updates the smoothed latency, and records the
+last request time. The fixed-plan execution path emits
+`workflow.execution.total` with a bounded `status` label.
+[Orchestrator implementation](orchestrator.go)
 
 ---
 
@@ -2868,12 +2816,13 @@ func (o *AIOrchestrator) HealthCheck() HealthStatus {
 ### Pattern 1: Simple Q&A System
 
 ```go
-func createQAOrchestrator() *orchestration.AIOrchestrator {
-    // Minimal setup for Q&A
-    discovery := core.NewLocalDiscovery()
-    aiClient, _ := ai.NewClient()
-
-    return orchestration.CreateSimpleOrchestrator(discovery, aiClient)
+func createQAOrchestrator() (*orchestration.AIOrchestrator, error) {
+    discovery := core.NewMockDiscovery() // In-process fixture for this Q&A example
+    aiClient, err := ai.NewClient()
+    if err != nil {
+        return nil, err
+    }
+    return orchestration.CreateSimpleOrchestratorWithError(discovery, aiClient)
 }
 
 func handleQuestion(orchestrator *orchestration.AIOrchestrator, question string) string {

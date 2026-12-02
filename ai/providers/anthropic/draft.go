@@ -3,7 +3,9 @@ package anthropic
 import (
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/truvaagents/truva-g3/ai/internal/wirevalue"
 	"github.com/truvaagents/truva-g3/ai/requestpolicy"
 )
 
@@ -12,6 +14,7 @@ type anthropicDraft struct {
 	explicit map[string]struct{}
 	profile  requestProfile
 	stream   bool
+	output   anthropicOutputConfig
 }
 
 func (d *anthropicDraft) HasExplicitIntent(path string) bool {
@@ -20,7 +23,30 @@ func (d *anthropicDraft) HasExplicitIntent(path string) bool {
 }
 
 func (d *anthropicDraft) PolicyFingerprintIdentity() string {
-	return d.profile.fingerprintIdentity
+	if d.output.unversionedSchema {
+		return ""
+	}
+	if value, present := d.Get("/thinking"); present {
+		thinking, ok := wirevalue.Object(value)
+		if _, manualBudget := thinking["budget_tokens"]; !ok || manualBudget {
+			// Legacy or opaque thinking settings can change generation independently of type.
+			return ""
+		}
+	}
+	var parts []string
+	for _, path := range []string{"/output_config/effort", "/thinking/type", "/speed"} {
+		if value, ok := d.Get(path); ok {
+			text, _ := wirevalue.String(value)
+			switch {
+			case knownClaudeEffort(text), text == "adaptive", text == "between_tools",
+				text == "disabled", text == "enabled", servedClaudeSpeed(text) != "":
+				parts = append(parts, path+"="+text)
+			default:
+				return ""
+			}
+		}
+	}
+	return d.profile.fingerprintIdentity + "\n" + strings.Join(parts, "\n")
 }
 
 func (d *anthropicDraft) EffectiveGenerationPaths() (string, string) {
@@ -87,6 +113,27 @@ func (d *anthropicDraft) Validate() error {
 		}
 	default:
 		return errors.New("anthropic version placement is invalid")
+	}
+	return d.validateOutputConfig()
+}
+
+// The last scoped edit to the effort leaf can resolve an explicit conflict.
+func (d *anthropicDraft) Set(path string, value interface{}) error {
+	if err := d.Document.Set(path, value); err != nil {
+		return err
+	}
+	if path == "/output_config/effort" || path == "/output_config" {
+		d.output.conflictingEffort = false
+	}
+	return nil
+}
+
+func (d *anthropicDraft) Remove(path string) error {
+	if err := d.Document.Remove(path); err != nil {
+		return err
+	}
+	if path == "/output_config/effort" || path == "/output_config" {
+		d.output.conflictingEffort = false
 	}
 	return nil
 }

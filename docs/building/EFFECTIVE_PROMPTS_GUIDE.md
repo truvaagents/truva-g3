@@ -514,19 +514,21 @@ If your system supports multiple LLM providers, prompt design must be validated 
 
 ### 5.1 Provider Feature Matrix
 
-> **This guide targets a spectrum, not specific models.** Model names churn; the "Model Class" column describes durable categories (proprietary vs. open-weight, with/without a reasoning mode) so the matrix stays valid as models evolve. Current examples are parenthetical and as of mid-2026 — verify against provider docs.
+The table shows how system prompts and JSON output are expressed on each
+provider. Prompt caching is a provider feature. Availability and limits depend
+on the model and endpoint.
 
-| Provider | Alias | Model Class (mid-2026 examples) | System Prompt | Guaranteed JSON | Prompt Caching |
+| Provider | Alias | Model examples | System prompt | JSON output | Prompt caching |
 |---|---|---|---|---|---|
-| OpenAI | `openai` | Frontier proprietary; chat + reasoning (GPT-5.x, o-series) | Yes (`developer` msg) | Structured Outputs (`json_schema`, `strict`) | Auto, 1024+ tokens; 5-10 min default (up to 1 hr), or extended retention up to 24 hr on newer models |
-| Anthropic | `anthropic` | Frontier proprietary; chat + extended thinking (Claude Opus/Sonnet/Haiku, Fable) | Yes (`system` prompt) | Structured Outputs (GA) | Explicit `cache_control`, 4 breakpoints, 5 min + 1 hr TTL |
-| Google Gemini | `gemini` | Frontier proprietary; chat + thinking (Gemini 3 family) | Yes (`system_instruction`) | `responseJsonSchema` | Implicit + explicit; ~1K–4K token min per model; TTL configurable (default 1 hr) |
-| DeepSeek | `openai.deepseek` | Open-weight; chat + reasoning (DeepSeek-V3.x / V4 / R-series) | Yes | JSON mode (no schema enforcement) | No |
-| Groq | `openai.groq` | Open-weight host, fast inference (Llama, Qwen, Mixtral…) | Yes (OpenAI-compat) | Yes | No |
-| xAI | `openai.xai` | Frontier proprietary (Grok) | Yes (OpenAI-compat) | Varies | No |
-| Qwen | `openai.qwen` | Open-weight (Qwen family) | Yes (OpenAI-compat) | Varies | No |
-| Together | `openai.together` | Open-weight, multi-model host | Yes (OpenAI-compat) | Yes | No |
-| Ollama | `openai.ollama` | Local open-weight (Llama, Mistral, Gemma, Qwen, Phi…) | Yes (OpenAI-compat) | Varies by model | No |
+| OpenAI | `openai` | GPT-6, GPT-5, and o-series | Leading `system` message on Chat Completions, leading `developer` message on Ultrafast Responses | `response_format` on Chat Completions, `text.format` on Responses | Model-specific. GPT-6.2 uses `prompt_cache_options.ttl`. |
+| Anthropic | `anthropic` | Claude Opus, Sonnet, Haiku, and Fable | Top-level `system` | Native schema in `output_config.format` | Top-level `cache_control` or explicit block breakpoints. [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) |
+| Google Gemini | `gemini` | Gemini 4 and 3.x GenerateContent | `systemInstruction` | Native `responseFormat.text` schema or legacy `responseJsonSchema` | Gemini 4 uses implicit caching. Supported Gemini 3 and 2.5 models also offer explicit caching. [GenerateContent caching](https://aistudio.google.com/docs/caching?generate-content=true) |
+| DeepSeek | `openai.deepseek` | The direct adapter's built-in aliases name retired models. [Model selection and limits](AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases) | Yes | JSON object mode | Automatic prefix caching. [DeepSeek context caching](https://api-docs.deepseek.com/guides/kv_cache/) |
+| Groq | `openai.groq` | Hosted open-weight models | OpenAI-compatible system message | Model-dependent | Automatic on supported models. [Groq prompt caching](https://console.groq.com/docs/prompt-caching) |
+| xAI | `openai.xai` | Grok | OpenAI-compatible system message | Model-dependent | Automatic for matching message prefixes. [xAI prompt caching](https://docs.x.ai/developers/advanced-api-usage/prompt-caching) |
+| Qwen | `openai.qwen` | Qwen family | OpenAI-compatible system message | Model-dependent | Implicit or explicit, depending on the model. [Model Studio context cache](https://www.alibabacloud.com/help/en/model-studio/context-cache) |
+| Together | `openai.together` | Hosted open-weight models | OpenAI-compatible system message | Model-dependent | Depends on the deployment. [Together dedicated inference](https://www.together.ai/dedicated-model-inference) |
+| Ollama | `openai.ollama` | Local models such as Llama, Mistral, and Gemma | OpenAI-compatible system message | Model-dependent | Managed by the local inference server |
 
 ### 5.2 Broadly Portable Practices
 
@@ -563,20 +565,44 @@ When your system routes to reasoning models (o-series, DeepSeek-R1-style, Gemini
 
 #### 4. Structured Output API vs. Prompt-Based JSON
 
-Several providers support API-level JSON enforcement (`response_format: json_schema`). Prompt-based JSON instruction ("Start with `{` and end with `}`") is the most portable approach — it works with all 9 providers including Ollama. The two approaches are complementary: use API-level enforcement where available, and keep the prompt-based instruction as a universal fallback.
+The wire shape for schema enforcement depends on the provider and API surface.
+Use the provider-scoped schema paths in the table above. For portable JSON
+without a schema, the Gemini and OpenAI adapters translate `ResponseFormat="json"`.
+Claude requires a native schema for that portable intent. To request JSON
+through the prompt alone, leave `ResponseFormat` unset and validate the answer
+in the application. Check the finish reason before parsing capped output.
+
+For an existing Gemini request-aware client, set JSON intent explicitly:
+
+```go
+request := core.NewAIRequest("Return a JSON object with the country containing Paris.", "country-extraction")
+request.Generation.ResponseFormat = core.SetAIParameter("json")
+result, err := client.Generate(ctx, request)
+if err != nil {
+    return err
+}
+if result.Response.FinishReason != "STOP" {
+    return fmt.Errorf("incomplete extraction: %s", result.Response.FinishReason)
+}
+var answer struct {
+    Country string `json:"country"`
+}
+if err := json.Unmarshal([]byte(result.Response.Content), &answer); err != nil {
+    return err
+}
+```
+
+The fragment uses `core`, `fmt`, and `encoding/json`. For schema enforcement,
+see the [versioned Gemini and Claude patches](CUSTOM_AI_PROVIDER_GUIDE.md#versioned-schema-patches).
 
 #### 5. Prompt Caching Differences
 
-Static-prefix prompt structure benefits caching, but the mechanism varies wildly:
-
-| Provider | Mechanism | Minimum Tokens | Notes |
-|---|---|---|---|
-| OpenAI | Automatic prefix matching | 1,024 | Works well with static-prefix strategy; up to ~90% cached-input discount |
-| Anthropic | Explicit `cache_control` breakpoints | 1,024 / 2,048 / 4,096 (per model) | Requires code-level integration; cache reads ~90% off |
-| Gemini | Implicit (default on 2.5+) **and** explicit caching | ~1,024–4,096 (per model) | No longer 32K. Implicit: automatic, no code, but savings only on cache hits (not guaranteed). Explicit: guaranteed ~90% discount on 2.5+ |
-| Others | None | N/A | No caching benefit |
-
-**Recommendation**: Frame static-prefix ordering as benefiting the **U-shaped attention curve** (universal) with prompt caching as a **bonus for providers that support it**. The principle stays the same regardless of caching support.
+Place repeated instructions and examples before request-specific content so
+that successive calls can reuse the same prefix. Check the model's minimum
+cacheable length and use its reported cache-read tokens to measure reuse.
+For Gemini 4 Neon, the framework's default Gemini model, prefix caching is
+automatic. See the [provider feature matrix](#51-provider-feature-matrix)
+for model-specific caching options.
 
 ### 5.4 Provider Terminology Reference
 
@@ -1333,7 +1359,8 @@ The audit record JSON is stable — adding a registry-viewer card that surfaces 
 - [Does Prompt Formatting Have Any Impact on LLM Performance?](https://arxiv.org/abs/2411.10541) — He et al., 2024. The strongest peer-reviewed evidence that optimal prompt format is model-dependent. Use this for the format-impact claim.
 - [Efficient Structuring Methods for LLMs (Frontiers in AI, 2025)](https://www.frontiersin.org/journals/artificial-intelligence/articles/10.3389/frai.2025.1558938/full) — Elnashar, White & Schmidt. Compares JSON, CSV, YAML, prefix, function-calling, hybrid (note: did **not** test XML). Claude leads accuracy; GPT-4o leads token efficiency. (Cite the primary paper, not the press-release republishes earlier editions linked.)
 - Anthropic and Google Gemini official docs (linked under *Provider-Specific Guides*) are the authoritative sources for XML/structured-delimiter recommendations — preferred over the third-party blogs earlier editions cited.
-- Provider prompt-caching docs (OpenAI, Anthropic, Gemini) — implementation and minimums differ per provider and change frequently; consult the official pages rather than a static comparison (mid-2026: ~90% cached-input discount is common; per-model minimums are ~1K–4K tokens).
+- Provider prompt-caching guides give model-specific minimums, retention, and pricing.
+  [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) · [Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) · [Gemini GenerateContent](https://aistudio.google.com/docs/caching?generate-content=true)
 
 ### Dynamic Tool Selection — Academic Papers
 

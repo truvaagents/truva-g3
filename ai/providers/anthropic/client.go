@@ -33,6 +33,7 @@ type Client struct {
 	providerAlias    string
 	defaultHeaders   map[string]string
 	defaultExtra     map[string]interface{}
+	defaultReasoning string
 	requestPolicy    *requestpolicy.Engine
 	credentialSource ai.CredentialSource
 	endpointResolver ai.EndpointResolver
@@ -199,39 +200,23 @@ func (c *Client) Generate(ctx context.Context, request *core.AIRequest) (result 
 		return resultWithReport(prepared, nil), fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	// Extract text content from response
-	var content string
+	var content strings.Builder
 	for _, item := range anthropicResp.Content {
 		if item.Type == "text" {
-			content += item.Text
+			content.WriteString(item.Text)
 		}
 	}
-
-	if content == "" {
-		return resultWithReport(prepared, nil), errors.New("no text content in Anthropic response")
+	if content.Len() == 0 {
+		switch anthropicResp.StopReason {
+		case "refusal", "max_tokens", "model_context_window_exceeded":
+			// A completed refusal or limit can leave no visible answer.
+		default:
+			return resultWithReport(prepared, nil), errors.New("no text content in Anthropic response")
+		}
 	}
-
-	response := &core.AIResponse{
-		Content:  content,
-		Model:    anthropicResp.Model,
-		Provider: "anthropic",
-		Usage: core.TokenUsage{
-			PromptTokens:     anthropicResp.Usage.InputTokens,
-			CompletionTokens: anthropicResp.Usage.OutputTokens,
-			TotalTokens:      anthropicResp.Usage.InputTokens + anthropicResp.Usage.OutputTokens,
-		},
-	}
-
-	// Add token usage to span for cost tracking and debugging
-	c.LogResponseMetadata(ctx, providers.ResponseObservation{
-		Provider:      "anthropic",
-		ProviderAlias: c.observationAlias(),
-		SemanticModel: prepared.Model,
-		Usage:         response.Usage,
-		Duration:      time.Since(started),
-	})
-
-	return resultWithReport(prepared, response), nil
+	response := claudeResponse(content.String(), anthropicResp.Model, anthropicResp.StopReason, anthropicResp.Usage)
+	c.observeCompletedResponse(ctx, span, prepared, response, anthropicResp.Usage.Speed, started)
+	return resultWithUsage(prepared, response, anthropicResp.Usage), nil
 }
 
 // StreamResponse preserves the legacy StreamingAIClient surface by adapting it
@@ -315,199 +300,107 @@ func (c *Client) Stream(
 		return resultWithReport(prepared, nil), apiErr
 	}
 
-	// Parse SSE stream
 	reader := bufio.NewReader(resp.Body)
-	var fullContent strings.Builder
-	var model string
-	var inputTokens, outputTokens int
-	chunkIndex := 0
+	var content strings.Builder
+	model := prepared.Model
+	var usage Usage
 	var finishReason string
+	chunkIndex := 0
+	currentResponse := func() *core.AIResponse {
+		return claudeResponse(content.String(), model, finishReason, usage)
+	}
+	streamFailure := func(cause error) (*core.AIResult, error) {
+		if content.Len() == 0 && finishReason == "" {
+			return resultWithReport(prepared, nil), cause
+		}
+		span.SetAttribute("ai.stream_partial", true)
+		return resultWithUsage(prepared, currentResponse(), usage), errors.Join(core.ErrStreamPartiallyCompleted, cause)
+	}
 
+stream:
 	for {
-		// Check context cancellation
-		select {
-		case <-ctx.Done():
-			if fullContent.Len() > 0 {
-				streamErr := core.ErrStreamPartiallyCompleted
-				return resultWithReport(prepared, &core.AIResponse{
-					Content:  fullContent.String(),
-					Model:    model,
-					Provider: "anthropic",
-					Usage: core.TokenUsage{
-						PromptTokens:     inputTokens,
-						CompletionTokens: outputTokens,
-						TotalTokens:      inputTokens + outputTokens,
-					},
-				}), streamErr
-			}
-			contextErr := ctx.Err()
-			return resultWithReport(prepared, nil), contextErr
-		default:
+		if ctx.Err() != nil {
+			return streamFailure(ctx.Err())
 		}
-
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			if fullContent.Len() > 0 {
-				span.SetAttribute("ai.stream_partial", true)
-				streamErr := core.ErrStreamPartiallyCompleted
-				return resultWithReport(prepared, &core.AIResponse{
-					Content:  fullContent.String(),
-					Model:    model,
-					Provider: "anthropic",
-					Usage: core.TokenUsage{
-						PromptTokens:     inputTokens,
-						CompletionTokens: outputTokens,
-						TotalTokens:      inputTokens + outputTokens,
-					},
-				}), streamErr
-			}
-			return resultWithReport(prepared, nil), fmt.Errorf("error reading stream: %w", err)
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return streamFailure(fmt.Errorf("error reading Anthropic stream: %w", readErr))
 		}
-
 		line = strings.TrimSpace(line)
-
-		// Skip empty lines
-		if line == "" {
-			continue
-		}
-
-		// Parse event type
-		if strings.HasPrefix(line, "event: ") {
-			// Just continue to the data line
-			continue
-		}
-
-		// Parse data line
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-
-		data := strings.TrimPrefix(line, "data: ")
-
-		var event StreamEvent
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
-			if c.Logger != nil {
-				errorType, safeError := providers.SanitizedObservationError(err, "decode")
-				fields := map[string]interface{}{
-					"operation":  "ai_stream_parse",
-					"provider":   "anthropic",
-					"error":      safeError.Error(),
-					"error_type": errorType,
-				}
-				providers.AddObservationRequestID(ctx, fields)
-				c.Logger.DebugWithContext(ctx, "Anthropic stream - failed to parse event", fields)
+		data, isData := strings.CutPrefix(line, "data:")
+		if !isData {
+			if readErr != nil {
+				return streamFailure(io.ErrUnexpectedEOF)
 			}
 			continue
+		}
+
+		var event struct {
+			StreamEvent
+			CumulativeUsage *streamUsageDelta `json:"usage"`
+		}
+		if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(data)), &event); decodeErr != nil {
+			return streamFailure(fmt.Errorf("parse Anthropic stream event: %w", decodeErr))
 		}
 
 		switch event.Type {
 		case "message_start":
 			if event.Message != nil {
-				model = event.Message.Model
+				if event.Message.Model != "" {
+					model = event.Message.Model
+				}
+				finishReason = event.Message.StopReason
 				if event.Message.Usage != nil {
-					inputTokens = event.Message.Usage.InputTokens
+					usage = *event.Message.Usage
 				}
 			}
-
 		case "content_block_delta":
 			if event.Delta != nil && event.Delta.Text != "" {
-				fullContent.WriteString(event.Delta.Text)
-
-				chunk := core.StreamChunk{
+				content.WriteString(event.Delta.Text)
+				callbackErr := callback(core.StreamChunk{
 					Content: event.Delta.Text,
 					Delta:   true,
 					Index:   chunkIndex,
 					Model:   model,
-				}
+				})
 				chunkIndex++
-
-				if err := callback(chunk); err != nil {
+				if callbackErr != nil {
 					span.SetAttribute("ai.stream_stopped_by_callback", true)
 					span.SetAttribute("ai.stream_status", "callback_stop")
-					response := &core.AIResponse{
-						Content:  fullContent.String(),
-						Model:    model,
-						Provider: "anthropic",
-						Usage: core.TokenUsage{
-							PromptTokens:     inputTokens,
-							CompletionTokens: outputTokens,
-							TotalTokens:      inputTokens + outputTokens,
-						},
-					}
-					span.SetAttribute("ai.response_length", len(response.Content))
-					span.SetAttribute("ai.chunks_sent", chunkIndex)
-					c.LogResponseMetadata(ctx, providers.ResponseObservation{
-						Provider:      "anthropic",
-						ProviderAlias: c.observationAlias(),
-						SemanticModel: prepared.Model,
-						Usage:         response.Usage,
-						Duration:      time.Since(started),
-					})
-					return resultWithReport(prepared, response), nil
+					return resultWithUsage(prepared, currentResponse(), usage), callbackErr
 				}
 			}
-
 		case "message_delta":
 			if event.Delta != nil && event.Delta.StopReason != "" {
 				finishReason = event.Delta.StopReason
 			}
-			if event.Usage != nil {
-				outputTokens = event.Usage.OutputTokens
-			}
-
+			mergeClaudeStreamUsage(&usage, event.CumulativeUsage)
 		case "message_stop":
-			// End of stream
+			break stream
+		case "error":
+			return streamFailure(errors.New("anthropic stream returned an error event"))
+		}
+		if readErr != nil {
+			return streamFailure(io.ErrUnexpectedEOF)
 		}
 	}
-
-	// Send final chunk with finish reason
-	if finishReason != "" {
-		usage := core.TokenUsage{
-			PromptTokens:     inputTokens,
-			CompletionTokens: outputTokens,
-			TotalTokens:      inputTokens + outputTokens,
-		}
-		finalChunk := core.StreamChunk{
-			Delta:        false,
-			Index:        chunkIndex,
-			FinishReason: finishReason,
-			Model:        model,
-			Usage:        &usage,
-		}
-		_ = callback(finalChunk)
+	if finishReason == "" {
+		return streamFailure(io.ErrUnexpectedEOF)
 	}
-
-	response := &core.AIResponse{
-		Content:  fullContent.String(),
-		Model:    model,
-		Provider: "anthropic",
-		Usage: core.TokenUsage{
-			PromptTokens:     inputTokens,
-			CompletionTokens: outputTokens,
-			TotalTokens:      inputTokens + outputTokens,
-		},
-	}
-
-	// Add token usage to span
-	span.SetAttribute("ai.prompt_tokens", response.Usage.PromptTokens)
-	span.SetAttribute("ai.completion_tokens", response.Usage.CompletionTokens)
-	span.SetAttribute("ai.total_tokens", response.Usage.TotalTokens)
-	span.SetAttribute("ai.response_length", len(response.Content))
-	span.SetAttribute("ai.chunks_sent", chunkIndex)
-
-	// Log response
-	c.LogResponseMetadata(ctx, providers.ResponseObservation{
-		Provider:      "anthropic",
-		ProviderAlias: c.observationAlias(),
-		SemanticModel: prepared.Model,
-		Usage:         response.Usage,
-		Duration:      time.Since(started),
+	response := currentResponse()
+	callbackErr := callback(core.StreamChunk{
+		Index:        chunkIndex,
+		FinishReason: finishReason,
+		Model:        model,
+		Usage:        &response.Usage,
 	})
-
-	return resultWithReport(prepared, response), nil
+	if callbackErr != nil {
+		span.SetAttribute("ai.stream_stopped_by_callback", true)
+		span.SetAttribute("ai.stream_status", "callback_stop")
+	}
+	span.SetAttribute("ai.chunks_sent", chunkIndex)
+	c.observeCompletedResponse(ctx, span, prepared, response, usage.Speed, started)
+	return resultWithUsage(prepared, response, usage), callbackErr
 }
 
 func preparedFromInvocation(invocation *preparedInvocation) *preparedRequest {

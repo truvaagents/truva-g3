@@ -194,7 +194,7 @@ func TestPhase1_ConfigurationPrecedence(t *testing.T) {
 			}
 
 			factory := &Factory{}
-			apiKey, baseURL := factory.resolveCredentials(config)
+			apiKey, baseURL, _ := factory.resolveCredentials(config)
 
 			if apiKey != tt.expectedAPIKey {
 				t.Errorf("%s\nExpected API key %q, got %q", tt.description, tt.expectedAPIKey, apiKey)
@@ -240,7 +240,7 @@ func TestPhase1_AllProvidersConfiguration(t *testing.T) {
 			}
 
 			factory := &Factory{}
-			apiKey, baseURL := factory.resolveCredentials(config)
+			apiKey, baseURL, _ := factory.resolveCredentials(config)
 
 			if tt.envKeyName != "" && apiKey != "test-key" {
 				t.Errorf("With env vars: Expected API key 'test-key', got %q", apiKey)
@@ -251,7 +251,7 @@ func TestPhase1_AllProvidersConfiguration(t *testing.T) {
 
 			// Test 2: With defaults only
 			clearAllProviderEnvVars()
-			apiKey, baseURL = factory.resolveCredentials(config)
+			apiKey, baseURL, _ = factory.resolveCredentials(config)
 			if baseURL != tt.defaultURL {
 				t.Errorf("With defaults: Expected URL %q, got %q", tt.defaultURL, baseURL)
 			}
@@ -326,7 +326,7 @@ func TestPhase1_AutoDetectionBackwardCompatibility(t *testing.T) {
 			config := &ai.AIConfig{
 				ProviderAlias: "",
 			}
-			apiKey, baseURL := factory.resolveCredentials(config)
+			apiKey, baseURL, _ := factory.resolveCredentials(config)
 
 			if apiKey != tt.expectedAPIKey {
 				t.Errorf("Expected API key %q, got %q", tt.expectedAPIKey, apiKey)
@@ -510,7 +510,7 @@ func TestPhase2_MultiProviderCoexistence(t *testing.T) {
 				ProviderAlias: cfg.alias,
 			}
 
-			apiKey, baseURL := factory.resolveCredentials(config)
+			apiKey, baseURL, _ := factory.resolveCredentials(config)
 
 			if apiKey != cfg.expectedAPIKey {
 				t.Errorf("Provider %s: Expected API key %q, got %q",

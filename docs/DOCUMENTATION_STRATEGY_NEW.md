@@ -484,10 +484,9 @@ Sequenced for a solo maintainer. Phases are independent enough that pausing betw
    ```
 
    Confirmed reference sites (as of 2026-05-16):
-   - [README.md:8](../README.md#L8) — microagents link in the "About this framework" blockquote
-   - [README.md:587](../README.md#L587) — microagents link in the Guides section
-   - [README.md:588](../README.md#L588) — link to the *Introduction to TruvaG3* blog. (The file was added to `main` after this strategy doc was written; Phase 1 moved it to `www/blogs/truvag3-introduction.html` alongside the other blog content.)
-   - [README.md:681](../README.md#L681) — microagents link in Next Steps
+   - [README introduction](../README.md) — microagents link in the "About this framework" blockquote
+   - [README guides](../README.md#guides) — links to the microagents article and *Introduction to TruvaG3*. Phase 1 moved the introduction to `www/blogs/truvag3-introduction.html`.
+   - [README next steps](../README.md#next-steps) — microagents link
    
    Update each to point at the new website URL (`https://truvag3.dev/blogs/microagents-architecture` once live — no trailing slash, since Cloudflare Pages serves the `.html` file at its extensionless path; GitHub blob URL for the interim).
 

@@ -42,7 +42,11 @@ type requestSemantics struct {
 	RequireParameters      bool
 }
 
-const openRouterProviderAlias = "openai.openrouter"
+const (
+	openRouterProviderAlias = "openai.openrouter"
+	chatCompletionsSurface  = "chat-completions"
+	responsesSurface        = "responses"
+)
 
 var openRouterEfforts = map[string]struct{}{
 	"max": {}, "xhigh": {}, "high": {}, "medium": {},
@@ -227,13 +231,29 @@ func (c *Client) prepareSemantics(
 	if err != nil {
 		return nil, fmt.Errorf("clone OpenAI client request defaults: %w", err)
 	}
+	extras := providers.MergeAnyMaps(clientDefaults.Extra, options.Extra)
+	surface := chatCompletionsSurface
+	if providerAlias == "openai" {
+		if tier, exists := extras["service_tier"]; exists {
+			if err := validateServiceTierValue(tier); err != nil {
+				return nil, err
+			}
+			if tier == "ultrafast" {
+				surface = responsesSurface
+				if !supportsUltrafast(options.Model) {
+					return nil, &core.AIRequestFeatureError{ClientType: "*openai.Client", Feature: "service_tier.ultrafast"}
+				}
+			}
+		}
+	}
 	options.Extra = filterOpenAIExtraFields(
 		ctx,
 		c.Logger,
 		providerAlias,
+		surface,
 		options.Model,
 		caps,
-		providers.MergeAnyMaps(clientDefaults.Extra, options.Extra),
+		extras,
 	)
 	requireParameters := options.ReasoningEffort != "" || options.ResponseFormat != ""
 	if providerAlias == openRouterProviderAlias {
@@ -267,7 +287,7 @@ func (c *Client) prepareSemantics(
 		RequestedModel:         requestedModel,
 		SemanticModel:          options.Model,
 		ProviderAlias:          providerAlias,
-		Surface:                "chat-completions",
+		Surface:                surface,
 		Operation:              operation,
 		Purpose:                request.Purpose,
 		Capabilities:           caps,
@@ -432,6 +452,9 @@ func (c *Client) requestProfile(
 		return profile, profile.Validate()
 	}
 	profile = existingProfileDecision(profile, semantics)
+	if semantics.Surface == responsesSurface {
+		profile.ReasoningEffort = openaiwire.ReasoningEffortNestedObject
+	}
 	return profile, profile.Validate()
 }
 
@@ -484,8 +507,13 @@ func (c *Client) buildPolicyRequest(
 	wireRequest := core.NewAIRequestFromLegacy(request.Prompt, request.Purpose, &wireOptions)
 	wireRequest.Generation = request.Generation
 	wireRequest.Patches = request.Patches
+	surfaceVersion := openaiwire.DefaultSurfaceVersion
+	if semantics.Surface == responsesSurface {
+		surfaceVersion = openaiwire.ResponsesSurfaceVersion
+	}
 	codec, err := openaiwire.NewProfiledCodec(openaiwire.Config{
-		SurfaceVersion:           openaiwire.DefaultSurfaceVersion,
+		SurfaceVersion:           surfaceVersion,
+		ResponsesAPI:             semantics.Surface == responsesSurface,
 		ReasoningTokenMultiplier: c.ReasoningTokenMultiplier,
 		DefaultReasoningEffort:   options.ReasoningEffort,
 		MaxSSEEventBytes:         c.sseEventMaxBytes,
@@ -514,8 +542,16 @@ func (c *Client) buildPolicyRequest(
 		return prepared, errors.New("OpenAI request policy engine is not configured")
 	}
 	var policyDraft requestpolicy.Draft = draft
-	if semantics.ProviderAlias == "openai" && openaimodel.IsGPT6(semantics.SemanticModel) {
-		policyDraft = &gpt6Draft{Draft: draft}
+	if semantics.ProviderAlias == "openai" {
+		native := &nativeDraft{Draft: draft}
+		if semantics.Surface == chatCompletionsSurface {
+			// Policy rules and patches supply their own versioned identity.
+			native.chatFormat = openaimodel.OutputFormatIdentity(draft.Get("/response_format"))
+		}
+		policyDraft = native
+		if openaimodel.IsGPT6(semantics.SemanticModel) {
+			policyDraft = &gpt6Draft{nativeDraft: native}
+		}
 	}
 	if semantics.ProviderAlias == openRouterProviderAlias && semantics.Capabilities.ModelPrefix == "openai/gpt-6.1-sol" {
 		policyDraft = &openRouterSolDraft{Draft: draft}

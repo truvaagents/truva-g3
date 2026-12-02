@@ -1039,7 +1039,8 @@ func main() {
 
 ### Pattern 3: Context Propagation (Distributed Tracing)
 
-**Scenario**: Request flows across multiple services.
+A request flows across two services. The examples use
+`go.opentelemetry.io/otel` and `go.opentelemetry.io/otel/attribute`.
 
 ```go
 // Service A (Entry point)
@@ -1057,12 +1058,12 @@ func (a *ServiceA) HandleRequest(ctx context.Context, req Request) error {
     }
 
     // Start span for this service
-    ctx, span := telemetry.StartSpan(ctx, "service-a.handle-request")
+    ctx, span := otel.Tracer("service-a").Start(ctx, "service-a.handle-request")
     defer span.End()
 
-    span.SetAttribute("request.size", len(req.Data))
+    span.SetAttributes(attribute.Int("request.size", len(req.Data)))
 
-    // Call Service B (context propagates automatically)
+    // Use a traced HTTP client to inject trace context into the request.
     _, err := a.callServiceB(ctx, req)
 
     if err != nil {
@@ -1073,16 +1074,17 @@ func (a *ServiceA) HandleRequest(ctx context.Context, req Request) error {
 
 // Service B (Downstream)
 func (b *ServiceB) ProcessRequest(ctx context.Context, data []byte) {
-    // Extract baggage automatically
-    requestID := telemetry.GetBaggage(ctx, "request_id")
-    userID := telemetry.GetBaggage(ctx, "user_id")
+    // Read baggage from the context restored by tracing middleware.
+    baggage := telemetry.GetBaggage(ctx)
 
     // Start span (parent span is in context)
-    ctx, span := telemetry.StartSpan(ctx, "service-b.process-request")
+    _, span := otel.Tracer("service-b").Start(ctx, "service-b.process-request")
     defer span.End()
 
-    span.SetAttribute("request_id", requestID)
-    span.SetAttribute("user_id", userID)
+    span.SetAttributes(
+        attribute.String("request_id", baggage["request_id"]),
+        attribute.String("user_id", baggage["user_id"]),
+    )
 
     // Correlation belongs in spans/logs, not metric labels.
     telemetry.Counter("service-b.requests",
@@ -1658,11 +1660,10 @@ if err := telemetry.Initialize(config); err != nil {
 
 3. **Test trace submission**:
    ```go
-   // In application code
-   ctx, span := telemetry.StartSpan(ctx, "test-operation")
+   // After telemetry initialization, using go.opentelemetry.io/otel.
+   _, span := otel.Tracer("my-service").Start(ctx, "test-operation")
    defer span.End()
 
-   span.SetAttribute("test", "value")
    time.Sleep(100 * time.Millisecond)
    ```
 

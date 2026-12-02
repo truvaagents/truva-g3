@@ -30,8 +30,8 @@ A backend autonomous agent that explores websites, generates Playwright test scr
 | **Docker Desktop** | Latest | [Download](https://www.docker.com/products/docker-desktop/) | [Download](https://www.docker.com/products/docker-desktop/) |
 | **Kind** | v0.20+ | `brew install kind` | `choco install kind` |
 | **kubectl** | v1.28+ | `brew install kubectl` | `choco install kubernetes-cli` |
-| **Go** | 1.27+ | `brew install go` | `choco install golang` |
-| **AI Provider API Key** | - | At least one: [OpenAI](https://platform.openai.com/api-keys), [Anthropic](https://console.anthropic.com/), [OpenRouter](https://openrouter.ai/settings/keys), or [Groq](https://console.groq.com/keys) | Same as macOS |
+| **Go** | 1.27.3+ for standalone builds | `brew install go` | `choco install golang` |
+| **AI Provider API Key** | - | One configured provider for live QA queries | Same as macOS |
 
 > **Note:** The qa-agent is a backend agent — it does not have a chat UI. Interact with it via its REST API or trigger it through event-driven integrations.
 
@@ -54,43 +54,37 @@ cd examples/qa-agent
 nano .env    # or: code .env / vim .env
 ```
 
-At minimum, uncomment and set ONE of these in your `.env` file:
-- `OPENAI_API_KEY=sk-your-key`
-- `ANTHROPIC_API_KEY=sk-ant-your-key`
-- `OPENROUTER_API_KEY=sk-or-your-key`
+Set a key for your chosen provider in `.env`. The template includes OpenAI,
+Anthropic, OpenRouter, Gemini, and Groq. [.env.example](.env.example)
 
 ```bash
-# 2. Build and deploy the qa-agent
-./setup.sh deploy
-
-# 3. Deploy the required tools (from the examples directory)
+# 2. Deploy the required tools
 cd ../playwright-tool && ./setup.sh deploy
 cd ../jira-tool && ./setup.sh deploy
 cd ../slack-tool && ./setup.sh deploy
 
-# 4. Port forward the qa-agent
-cd ../qa-agent && ./setup.sh forward
+# 3. Build and deploy the QA agent
+cd ../qa-agent && ./setup.sh deploy
 ```
 
 Once complete:
 
 | Service | URL | Description |
 |---------|-----|-------------|
-| **QA Agent API** | http://localhost:8358 | Backend REST API |
-| **Registry Viewer** | http://localhost:8361 | Execution DAGs, LLM debug, HITL |
-| **Jaeger** | http://localhost:16686 | Distributed tracing |
-| **Grafana** | http://localhost:3000 | Metrics dashboard (admin/admin) |
+| **QA Agent API** | http://qa-agent.localhost | Backend REST API |
+| **Registry Viewer** | http://registry.localhost | Execution DAGs, LLM debug, HITL |
+| **Jaeger** | http://jaeger.localhost | Distributed tracing |
+| **Grafana** | http://grafana.localhost | Metrics dashboard (admin/admin) |
 
 ### Step-by-Step Deployment
 
 #### Step 1: Ensure Cluster and Infrastructure Are Running
 
-The qa-agent needs a Kind cluster with shared infrastructure. If not already running:
+Run these commands from the repository root. If the Kind cluster and shared
+infrastructure are down, bootstrap them with the travel chat agent.
 
 ```bash
-# Use any agent with a full-deploy command to bootstrap the cluster
-cd examples/travel-chat-agent
-./setup.sh full-deploy
+(cd examples/travel-chat-agent && ./setup.sh full-deploy)
 ```
 
 Or deploy infrastructure manually — see [k8-deployment/README.md](../k8-deployment/README.md).
@@ -98,9 +92,9 @@ Or deploy infrastructure manually — see [k8-deployment/README.md](../k8-deploy
 #### Step 2: Deploy the Required Tools
 
 ```bash
-cd examples/playwright-tool && ./setup.sh deploy
-cd ../jira-tool && ./setup.sh deploy
-cd ../slack-tool && ./setup.sh deploy
+(cd examples/playwright-tool && ./setup.sh deploy)
+(cd examples/jira-tool && ./setup.sh deploy)
+(cd examples/slack-tool && ./setup.sh deploy)
 ```
 
 #### Step 3: Deploy the QA Agent
@@ -113,11 +107,14 @@ cp .env.example .env
 ./setup.sh deploy
 ```
 
-#### Step 4: Set Up Port Forwarding
+#### Step 4: Check the Deployment
 
 ```bash
-./setup.sh forward
+curl -fsS http://qa-agent.localhost/health
 ```
+
+The response reports the Redis discovery check, orchestrator status, and
+local AI client configuration.
 
 ---
 
@@ -260,10 +257,10 @@ qa-agent
 
 | Layer | What's captured | Where to look |
 |-------|----------------|---------------|
-| **Distributed traces** | End-to-end request flow across all tools | Jaeger (http://localhost:16686) |
+| **Distributed traces** | End-to-end request flow across all tools | Jaeger (http://jaeger.localhost) |
 | **Execution DAGs** | Plan steps, dependencies, per-step results and timing | Registry Viewer → Execution DAG tab |
 | **LLM debug** | Full prompts/responses for plan generation, synthesis | Registry Viewer → LLM Debug tab |
-| **Metrics** | Request counts, duration histograms, tool call counts | Grafana (http://localhost:3000) |
+| **Metrics** | QA request outcomes and successful request durations | Grafana (http://grafana.localhost) |
 | **Structured logs** | Trace-correlated JSON logs with component attribution | `./setup.sh logs` or log aggregator |
 
 ---
@@ -303,7 +300,7 @@ Submit a QA testing request. The agent runs the full 4-step workflow and returns
 
 **Example with curl:**
 ```bash
-curl -X POST http://localhost:8358/query \
+curl -X POST http://qa-agent.localhost/query \
   -H "Content-Type: application/json" \
   -d '{"data": {"query": "Test https://example.com"}}'
 ```
@@ -382,9 +379,11 @@ The `.env.example` file contains comprehensive documentation for all options inc
 
 ### Tracing (Jaeger)
 
-All requests are traced end-to-end across the qa-agent and all downstream tools. Each handler emits span events (`request_received`, `orchestration_started`, completion) with the request_id for searchability.
+The query handler adds `request_received` and `orchestration_started` span
+events and sets the `request_id` span attribute after successful
+orchestration. Requests propagate trace context to downstream services.
 
-Access at http://localhost:16686 — search by service `qa-agent` or `playwright-tool`.
+Open Jaeger and search for `qa-agent` or `playwright-tool`. [Local Jaeger](http://jaeger.localhost)
 
 ### LLM Debug Payload Store
 
@@ -394,7 +393,7 @@ Enable to capture complete LLM prompts and responses (Jaeger truncates large pay
 export TRUVAG3_LLM_DEBUG_ENABLED=true
 ```
 
-Records are stored in the versioned LLM-debug subspace of the shared Redis/Valkey DB 0 keyspace with configurable TTL. View them in Registry Viewer (http://localhost:8361).
+Records are stored in the versioned LLM-debug subspace of the shared Redis/Valkey DB 0 keyspace with configurable TTL. [Local Registry Viewer](http://registry.localhost)
 
 ### Execution DAG Store
 
@@ -410,9 +409,8 @@ Records are stored in the versioned execution-debug subspace of the shared Redis
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `qa.requests` | Counter | Total QA requests by status |
-| `qa.request.duration_ms` | Histogram | End-to-end request duration |
-| `qa.orchestration.tool_calls` | Counter | Tool calls by tool name |
+| `qa.requests` | Counter | Orchestration outcomes by `status` |
+| `qa.request.duration_ms` | Histogram | End-to-end duration of successful QA queries |
 
 All metrics flow through the OTEL SDK → OTEL Collector → configured backend (Prometheus in dev, Datadog/New Relic in production).
 

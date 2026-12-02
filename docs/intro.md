@@ -77,7 +77,7 @@ control plane isn't an option.
 
 ## What you need
 
-- **Go 1.27.3+** (every framework module declares 1.27.3)
+- **Go 1.27.4 or later for the source workspace**, as declared in `go.work`
 - **Docker** (or [Podman](https://podman.io/) as a drop-in)
 - **Kind + kubectl** — for the local Kubernetes cluster
 - **One AI provider API key** — OpenAI, Anthropic, OpenRouter, Gemini, Groq, and other compatible providers are supported
@@ -87,10 +87,10 @@ Step-by-step install commands for macOS, Linux, and Windows are in
 
 ## Quick start
 
-Two complete examples deploy end-to-end via a single `./setup.sh full-deploy`.
-Each provisions a Kind cluster, the shared infrastructure (Redis, OpenTelemetry
-Collector, Loki, Prometheus, Jaeger, Grafana, ingress-nginx), the agent, and
-its chat UI. The Travel and DevOps agents also validate and conditionally
+Both quickstarts use `./setup.sh full-deploy` for the Kind cluster, shared
+infrastructure, and agent. The travel script also deploys the chat UI.
+For a DevOps-only cluster, the quickstart deploys the chat UI separately.
+The Travel and DevOps agents validate and conditionally
 publish their developer-bound example skills through the Registry Viewer.
 First run takes about 5–15 minutes; subsequent examples on the same cluster
 finish in 1–2 minutes.

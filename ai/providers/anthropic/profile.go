@@ -19,8 +19,8 @@ const (
 )
 
 const (
-	directProfileIdentity = "anthropic-messages-v1"
-	vertexProfileIdentity = "anthropic-vertex-predict-v1"
+	directProfileIdentity = "anthropic-messages-v5"
+	vertexProfileIdentity = "anthropic-vertex-predict-v5"
 	vertexAPIVersion      = "vertex-2023-10-16"
 )
 
@@ -28,6 +28,7 @@ type requestProfile struct {
 	fingerprintIdentity string
 	semanticModel       string
 	wireModel           string
+	custom              bool
 	modelField          modelFieldMode
 	versionPlacement    versionPlacement
 	version             string
@@ -64,6 +65,7 @@ func (c *Client) requestProfile(
 			fingerprintIdentity: directProfileIdentity,
 			semanticModel:       semantics.SemanticModel,
 			wireModel:           semantics.SemanticModel,
+			custom:              route.custom || strings.TrimRight(c.baseURL, "/") != DefaultBaseURL,
 			modelField:          modelInBody,
 			versionPlacement:    versionInHeader,
 			version:             APIVersion,

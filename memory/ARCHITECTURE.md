@@ -18,7 +18,7 @@
 3. [Design Philosophy](#design-philosophy)
    - [1. Micro-Kernel: Core Defines Contracts, Memory Provides Implementations](#1-micro-kernel-core-defines-contracts-memory-provides-implementations)
    - [2. One Backend Per Concern, Not One Backend For All](#2-one-backend-per-concern-not-one-backend-for-all)
-   - [3. Backend Selection at Import Time](#3-backend-selection-at-import-time)
+   - [3. Backend Selection in the Application](#3-backend-selection-in-the-application)
    - [4. Fail-Open, Never Block the Pipeline](#4-fail-open-never-block-the-pipeline)
    - [5. Domain-Scoped by Default, Physically Isolated When Required](#5-domain-scoped-by-default-physically-isolated-when-required)
    - [6. Agents Stay Lightweight](#6-agents-stay-lightweight)
@@ -334,62 +334,44 @@ Each memory concern uses the **best-fit backend**, not a single backend forced t
 
 This is not a framework opinion — it's the default. Users can swap any backend via the `core` interfaces.
 
-### 3. Backend Selection at Import Time
+### 3. Backend Selection in the Application
 
-Following the `ai` module's import-driven provider pattern, applications choose backends at compile time:
+Applications construct the backends they need and pass the resulting
+`core` interfaces to orchestration. The `memory` module contains the
+Redis/Valkey episodic and coordination stores as well as the Qdrant vector
+store. Episodic-only applications can use the Redis/Valkey stores without
+configuring a Qdrant endpoint.
+
+Given an application-owned `redis.UniversalClient`, a validated deployment
+`core.RedisKeyspace`, and a domain, construct both stores explicitly:
 
 ```go
-// main.go — Application decides which backends to use
-
-import (
-    "github.com/truvaagents/truva-g3/core"
-    "github.com/truvaagents/truva-g3/memory"          // Imports Qdrant backend
-    "github.com/truvaagents/truva-g3/orchestration"
-)
-
-func main() {
-    // Valkey implementations from core (no extra import needed)
-    episodic := memory.NewStreamEpisodicMemory(
-        memory.WithEpisodicRedisClient(redisClient),
+func newMemoryStores(client redis.UniversalClient, keyspace core.RedisKeyspace, domain string) (
+    core.EpisodicMemory, core.InvestigationCoordinator, error,
+) {
+    episodic, err := memory.NewStreamEpisodicMemory(
+        memory.WithEpisodicRedisClient(client),
+        memory.WithEpisodicKeyspace(keyspace),
         memory.WithEpisodicDomain(domain),
     )
-    coordinator := memory.NewAtomicLockCoordinator(
-        memory.WithCoordinatorRedisClient(redisClient),
-        memory.WithCoordinatorDomain(domain),
-    )
-
-    // Qdrant implementation from memory module
-    knowledge := memory.NewVectorSharedKnowledge(qdrantAddr, knowledgeConfig)
-
-    // Wire into orchestration hooks (hooks use core interfaces, not memory module)
-    hooks := []core.PipelineHook{
-        orchestration.NewMemoryEnrichmentHook(episodic, coordinator, knowledge, ...),
-        orchestration.NewMemoryRecordHook(episodic, ...),
+    if err != nil {
+        return nil, nil, err
     }
-}
-```
-
-**If an application doesn't need Qdrant** (e.g., Phase 1 only — episodic + coordination), it never imports `memory/` and never pulls in gRPC/protobuf:
-
-```go
-// Phase 1 only — no memory module import, no Qdrant dependency
-import (
-    "github.com/truvaagents/truva-g3/core"
-    "github.com/truvaagents/truva-g3/orchestration"
-)
-
-func main() {
-    episodic := memory.NewStreamEpisodicMemory(
-        memory.WithEpisodicRedisClient(redisClient),
-        memory.WithEpisodicDomain(domain),
-    )
-    coordinator := memory.NewAtomicLockCoordinator(
-        memory.WithCoordinatorRedisClient(redisClient),
+    coordinator, err := memory.NewAtomicLockCoordinator(
+        memory.WithCoordinatorRedisClient(client),
+        memory.WithCoordinatorKeyspace(keyspace),
         memory.WithCoordinatorDomain(domain),
     )
-    // SharedKnowledge stays nil → hooks gracefully skip knowledge queries
+    if err != nil {
+        return nil, nil, err
+    }
+    return episodic, coordinator, nil
 }
 ```
+
+Import `github.com/redis/go-redis/v9` plus the framework `core` and `memory`
+packages. The application closes its Redis client after the hooks stop using
+it. Pass these stores to the [integration example](#integration-pattern).
 
 ### 4. Fail-Open, Never Block the Pipeline
 
@@ -417,7 +399,9 @@ func (q *VectorSharedKnowledge) SearchKnowledge(ctx context.Context, ...) ([]cor
 
 **Rationale**: Per FRAMEWORK_DESIGN_PRINCIPLES.md — "Missing optional dependencies should not break core functionality." An LLM can still generate a reasonable plan without memory context. It just won't benefit from cross-agent visibility or institutional learning.
 
-**Error propagation rule**: Memory implementations return `(nil, nil)` on infrastructure failure, never `(nil, error)`. Errors are logged with context (trace ID, agent name, operation) for debugging. The calling hook treats `nil` results as "no memory available" and continues.
+**Error propagation rule**: Optional runtime enrichment can continue with no
+memory results when a backend is unavailable. Log backend failures with request
+context. Constructors still return configuration and startup errors.
 
 ### 5. Domain-Scoped by Default, Physically Isolated When Required
 
@@ -438,18 +422,9 @@ filter := &qdrant.Filter{
 
 ### 6. Agents Stay Lightweight
 
-No memory implementation in this module runs **in-process** within the agent. All backends are external services. Agents maintain their 8-20MB runtime footprint. The memory module adds dependencies to the compiled binary (~5-10MB for gRPC), but not to the agent's runtime memory.
-
-```
-Agent memory budget:
-  Base agent:     8-20MB (unchanged)
-  + gRPC client:  ~2MB heap (connection pool, buffers)
-  = Total:        10-22MB
-
-NOT acceptable:
-  + In-process HNSW index: 4-388MB depending on fragments
-  = Total:        12-408MB  ← violates lightweight agent principle
-```
+Redis/Valkey and Qdrant own persistent memory storage. Agents hold client
+connections and bounded working data. Size the pod for the selected backends,
+connection pools, and workload.
 
 ---
 
@@ -462,9 +437,9 @@ NOT acceptable:
 module github.com/truvaagents/truva-g3/memory
 
 require (
-    github.com/truvaagents/truva-g3/core v0.5.0        // Required: interfaces and types
-    github.com/truvaagents/truva-g3/telemetry v0.5.0   // Allowed: observability
-    github.com/qdrant/go-client v1.19.0                // Qdrant gRPC client (Apache 2.0)
+    github.com/truvaagents/truva-g3/core v0.6.2        // Required: interfaces and types
+    github.com/truvaagents/truva-g3/telemetry v0.6.2   // Allowed: observability
+    github.com/qdrant/go-client v1.20.1                // Qdrant gRPC client (Apache 2.0)
 )
 ```
 
@@ -555,16 +530,19 @@ memory/
 // cross-agent shared memory interfaces defined in core.
 //
 // This package exists to isolate heavy client dependencies (gRPC, protobuf)
-// from the core module. Applications that don't use shared knowledge
-// (Phase 2) never need to import this package.
+// from the core module. This package also provides Redis/Valkey memory
+// backends for applications that use episodic memory without Qdrant.
 //
 // Default backend: Qdrant (Apache 2.0, gRPC).
 //
 // Usage:
 //
 //	knowledge, err := memory.NewVectorSharedKnowledge(
-//	    memory.WithAddress("qdrant:6334"),
+//	    memory.WithVectorAddress("qdrant:6334"),
 //	)
+//	if err != nil {
+//	    return err
+//	}
 //	defer knowledge.Close()
 //
 // See ARCHITECTURE.md for design decisions and integration patterns.
@@ -684,40 +662,26 @@ Collection: truvag3_knowledge (configurable)
 
 ### Adding New Backends
 
-New backends follow the same contract. Example for a pgvector implementation:
+An application can supply its own pgvector adapter by implementing
+`core.SharedKnowledge`. Use the `SearchKnowledge` contract for namespace and
+domain filtering and enforce the visibility rules below. Add a compile-time
+interface assertion to the application's adapter and pass it to
+`orchestration.WithEnrichmentKnowledge`. The included vector implementation
+uses Qdrant.
+
+For an application-defined `PgvectorSharedKnowledge` type, verify the contract
+at compile time and wire its instance through the same option:
 
 ```go
-// Step 1: Implement the core interface + backend contract
-type PgvectorSharedKnowledge struct {
-    pool *pgxpool.Pool
-    // ...
+var _ core.SharedKnowledge = (*PgvectorSharedKnowledge)(nil)
+
+func knowledgeOption(store core.SharedKnowledge, embedder core.EmbeddingClient) orchestration.MemoryEnrichmentOption {
+    return orchestration.WithEnrichmentKnowledge(store, embedder)
 }
-
-func (p *PgvectorSharedKnowledge) StoreKnowledge(ctx context.Context, fragment core.KnowledgeFragment) error {
-    if fragment.Scope == core.ScopePrivate {
-        return fmt.Errorf("private fragments cannot be stored in shared knowledge")
-    }
-    // INSERT INTO knowledge_fragments (embedding, content, scope, agent_domain, ...) VALUES ($1, $2, ...)
-}
-
-func (p *PgvectorSharedKnowledge) SearchKnowledge(ctx context.Context, callerDomain string, ...) ([]core.ScoredKnowledge, error) {
-    // SELECT * FROM knowledge_fragments
-    // WHERE embedding <=> $1
-    //   AND (scope = 'global' OR (scope = 'shared_domain' AND agent_domain = $2))
-    // ORDER BY distance LIMIT $3
-}
-
-func (p *PgvectorSharedKnowledge) Close() error { return p.pool.Close() }
-
-// Step 2: Constructor with option functions
-func NewPgvectorSharedKnowledge(opts ...PgvectorOption) (*PgvectorSharedKnowledge, error)
-
-// Step 3: Application wires it (1-line swap from Qdrant)
-knowledge, _ := memory.NewPgvectorSharedKnowledge(memory.WithPgConnString("postgres://..."))
-agent.SharedKnowledge = knowledge  // Same interface, different backend
 ```
 
-Backends that target the same `core` interface are **interchangeable with zero application code changes** beyond the constructor line in `main.go`.
+`PgvectorSharedKnowledge` is an application implementation, not a constructor
+provided by this module.
 
 ---
 
@@ -797,51 +761,43 @@ When Agent A delegates to Agent B (an orchestrator agent), Agent B runs its own 
 
 ## Integration Pattern
 
-The memory module is **never imported by orchestration**. The wiring happens in the application:
+The application constructs the memory backends and passes the resulting
+`core` interfaces to the orchestration hooks. The example below accepts
+an optional knowledge store and embedding client for semantic recall.
 
 ```go
-// main.go — the ONLY place where memory/ and orchestration/ meet
+package main
 
 import (
     "github.com/truvaagents/truva-g3/core"
-    "github.com/truvaagents/truva-g3/memory"
     "github.com/truvaagents/truva-g3/orchestration"
-    "github.com/truvaagents/truva-g3/ai"
-    _ "github.com/truvaagents/truva-g3/ai/providers/openai"
 )
 
-func main() {
-    // --- Storage backends ---
-    episodic := memory.NewStreamEpisodicMemory(
-        memory.WithEpisodicRedisClient(redisClient),
-        memory.WithEpisodicDomain(domain),
-    )
-    coordinator := memory.NewAtomicLockCoordinator(
-        memory.WithCoordinatorRedisClient(redisClient),
-        memory.WithCoordinatorDomain(domain),
-    )
-    knowledge := memory.NewVectorSharedKnowledge("qdrant:6334", knowledgeConfig)
-
-    // --- AI ---
-    aiClient, _ := ai.NewClient(ai.WithProvider("openai"))
-    embedder := ai.NewEmbeddingClient(ai.WithEmbeddingProvider("ollama"))
-
-    // --- Orchestration hooks (use core interfaces, unaware of backends) ---
-    enrichHook := orchestration.NewMemoryEnrichmentHook(
-        episodic, coordinator, knowledge, embedder, "infrastructure",
-        core.RetrievalWeights{Recency: 0.5, Relevance: 0.3, Importance: 0.2},
-    )
-    recordHook := orchestration.NewMemoryRecordHook(episodic, "my-agent", "infrastructure")
-
-    // --- Wire into orchestrator ---
-    deps := orchestration.OrchestratorDependencies{
-        Discovery:     discovery,
-        AIClient:      aiClient,
-        PipelineHooks: []core.PipelineHook{enrichHook, recordHook},
+func memoryHooks(episodic core.EpisodicMemory, coordinator core.InvestigationCoordinator,
+    knowledge core.SharedKnowledge, embedder core.EmbeddingClient,
+    agentName, domain string,
+) ([]core.PipelineHook, error) {
+    var opts []orchestration.MemoryEnrichmentOption
+    if knowledge != nil && embedder != nil {
+        opts = append(opts, orchestration.WithEnrichmentKnowledge(knowledge, embedder))
     }
-    orchestrator, _ := orchestration.CreateOrchestrator(config, deps)
+    enrich, err := orchestration.NewMemoryEnrichmentHook(episodic, coordinator, agentName, domain, opts...)
+    if err != nil {
+        return nil, err
+    }
+    record, err := orchestration.NewMemoryRecordHook(episodic, coordinator, agentName, domain)
+    if err != nil {
+        return nil, err
+    }
+    return []core.PipelineHook{enrich, record}, nil
 }
 ```
+
+Pass the returned hooks as `OrchestratorDependencies.PipelineHooks`. Use
+`memory.NewStreamEpisodicMemory` and `memory.NewAtomicLockCoordinator` with the
+deployment's Redis/Valkey client and keyspace. For vector search, use
+`memory.NewVectorSharedKnowledge` and an embedding client configured for the
+same vector dimension. The application owns the clients and their cleanup.
 
 ---
 
@@ -854,150 +810,67 @@ Following the framework's configuration pattern (FRAMEWORK_DESIGN_PRINCIPLES §I
 ```go
 // ✅ Good: Option functions with smart defaults and env var detection
 knowledge, err := memory.NewVectorSharedKnowledge(
-    memory.WithAddress("qdrant:6334"),           // Explicit takes priority
+    memory.WithVectorAddress("qdrant:6334"),           // Explicit takes priority
     memory.WithCollectionName("truvag3_knowledge"),
     memory.WithVectorSize(768),
 )
 
-// ✅ Good: Zero-config — auto-detects from environment variables
-knowledge, err := memory.NewVectorSharedKnowledge()    // Uses TRUVAG3_VECTOR_DB_URL, etc.
+if err != nil {
+    return err
+}
+defer knowledge.Close()
 ```
 
-### VectorDBConfig (Internal)
+Alternatively, read the vector settings entirely from the environment:
 
 ```go
-type VectorDBConfig struct {
-    // Connection
-    Address        string        // "qdrant:6334" (gRPC)
-    APIKey         string        // Optional API key
-    TLS            bool          // Enable TLS for gRPC connection
-
-    // Collection
-    CollectionName string        // Default: "truvag3_knowledge"
-    VectorSize     int           // Default: 768 (nomic-embed-text)
-    Distance       string        // Default: "Cosine"
-
-    // Timeouts
-    ConnectTimeout time.Duration // Default: 5s
-    SearchTimeout  time.Duration // Default: 3s
-
-    // Auto-create collection if not exists
-    AutoCreateCollection bool    // Default: true
-
-    // Observability (injected, not configured)
-    Logger    core.Logger        // Optional, NoOp default
-    Telemetry core.Telemetry     // Optional, NoOp default
+knowledge, err := memory.NewVectorSharedKnowledge()
+if err != nil {
+    return err
 }
+defer knowledge.Close()
 ```
 
-### Option Functions
+### Qdrant Configuration
 
-```go
-type Option func(*VectorDBConfig) error
-
-func WithAddress(addr string) Option {
-    return func(c *VectorDBConfig) error {
-        c.Address = addr
-        return nil
-    }
-}
-
-func WithCollectionName(name string) Option {
-    return func(c *VectorDBConfig) error {
-        c.CollectionName = name
-        return nil
-    }
-}
-
-func WithVectorSize(size int) Option {
-    return func(c *VectorDBConfig) error {
-        if size <= 0 {
-            return fmt.Errorf("invalid vector size %d: must be positive", size)
-        }
-        c.VectorSize = size
-        return nil
-    }
-}
-
-func WithLogger(logger core.Logger) Option {
-    return func(c *VectorDBConfig) error {
-        c.Logger = logger
-        return nil
-    }
-}
-
-func WithTelemetry(telemetry core.Telemetry) Option {
-    return func(c *VectorDBConfig) error {
-        c.Telemetry = telemetry
-        return nil
-    }
-}
-```
+`memory.VectorConfig` contains the connection, collection, timeout, and
+observability settings. Use functional options such as `WithVectorAddress`,
+`WithCollectionName`, and `WithVectorSize`. The default address is
+`localhost:6334`. The included client uses plaintext gRPC and rejects
+`WithVectorTLS(true)`. [Vector configuration source](vector_config.go)
 
 ### Environment Variable Precedence
 
-Following FRAMEWORK_DESIGN_PRINCIPLES §Configuration System Rules:
+Explicit vector options take precedence over the `TRUVAG3_VECTOR_DB_*`
+environment variables. Defaults fill in the remaining values. The constructor
+applies options before creating the Qdrant client and checking the collection.
+[Constructor source](vector_shared_knowledge.go)
 
-1. **Explicit option functions** (highest priority)
-2. **Standard environment variables** (`QDRANT_URL` if one existed — N/A for Qdrant)
-3. **`TRUVAG3_*` prefixed variables**
-4. **Sensible defaults** (lowest priority)
-
-```go
-func NewVectorSharedKnowledge(opts ...Option) (*VectorSharedKnowledge, error) {
-    // Start with defaults
-    config := &VectorDBConfig{
-        Address:              "localhost:6334",
-        CollectionName:       "truvag3_knowledge",
-        VectorSize:           768,
-        Distance:             "Cosine",
-        ConnectTimeout:       5 * time.Second,
-        SearchTimeout:        3 * time.Second,
-        AutoCreateCollection: true,
-    }
-
-    // Override with TRUVAG3_* env vars (lower priority than explicit options)
-    if addr := os.Getenv("TRUVAG3_VECTOR_DB_URL"); addr != "" && config.Address == "localhost:6334" {
-        config.Address = addr
-    }
-    if key := os.Getenv("TRUVAG3_QDRANT_API_KEY"); key != "" {
-        config.APIKey = key
-    }
-    // ... other env vars
-
-    // Apply explicit options (highest priority)
-    for _, opt := range opts {
-        if err := opt(config); err != nil {
-            return nil, fmt.Errorf("invalid configuration: %w", err)
-        }
-    }
-
-    // Set NoOp defaults for optional dependencies
-    if config.Logger == nil {
-        config.Logger = &core.NoOpLogger{}
-    }
-    if config.Telemetry == nil {
-        config.Telemetry = &core.NoOpTelemetry{}
-    }
-
-    // Connect to Qdrant (fail-fast on configuration errors)
-    conn, err := grpc.Dial(config.Address, ...)
-    if err != nil {
-        return nil, fmt.Errorf("failed to connect to Qdrant at %s: %w (check TRUVAG3_VECTOR_DB_URL)", config.Address, err)
-    }
-
-    return &VectorSharedKnowledge{...}, nil
-}
+```dotenv
+TRUVAG3_VECTOR_DB_URL=qdrant:6334
+TRUVAG3_VECTOR_DB_COLLECTION=truvag3_knowledge
+TRUVAG3_VECTOR_DB_VECTOR_SIZE=768
 ```
 
-### Environment Variables
+```go
+// Override the environment's collection for this client.
+knowledge, err := memory.NewVectorSharedKnowledge(
+    memory.WithCollectionName("support_knowledge"),
+)
+if err != nil {
+    return err
+}
+defer knowledge.Close()
+```
+
+Use an embedding client with the same vector dimension as the collection.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `TRUVAG3_VECTOR_DB_URL` | Qdrant gRPC address | `"localhost:6334"` |
-| `TRUVAG3_QDRANT_API_KEY` | Qdrant API key (optional) | `""` |
-| `TRUVAG3_QDRANT_COLLECTION` | Collection name | `"truvag3_knowledge"` |
-| `TRUVAG3_QDRANT_VECTOR_SIZE` | Embedding dimension | `768` |
+| `TRUVAG3_VECTOR_DB_API_KEY` | Qdrant API key (optional) | `""` |
+| `TRUVAG3_VECTOR_DB_COLLECTION` | Collection name | `"truvag3_knowledge"` |
+| `TRUVAG3_VECTOR_DB_VECTOR_SIZE` | Embedding dimension | `768` |
 
 ---
 
@@ -1096,41 +969,27 @@ fail-open behavior. Clients are borrowed and context is preserved.
 
 ### Fail-Open Principle
 
-All methods follow the same pattern:
-
-```go
-func (q *VectorSharedKnowledge) SearchKnowledge(ctx context.Context, ...) ([]core.ScoredKnowledge, error) {
-    // 1. Build query with scope filters
-    // 2. Call Qdrant
-    results, err := q.client.Search(ctx, request)
-    if err != nil {
-        // 3a. Log with full context for debugging
-        q.logger.WarnWithContext(ctx, "Qdrant search failed", map[string]interface{}{
-            "operation": "search_knowledge",
-            "error":     err.Error(),
-        })
-        // 3b. Emit metric for monitoring
-        if q.telemetry != nil {
-            q.telemetry.RecordMetric("memory.knowledge.search.errors", 1, nil)
-        }
-        // 3c. Return empty — never propagate error to pipeline
-        return nil, nil
-    }
-    // 4. Map Qdrant results to core.ScoredKnowledge
-    return mapResults(results), nil
-}
-```
+`VectorSharedKnowledge.SearchKnowledgeByVector` queries Qdrant with a
+precomputed embedding, a scope filter, and a search timeout. If the query
+fails, it logs a warning with the request context, increments
+`memory.knowledge.search.errors` with `module=memory`, and returns empty
+results. The text-only `SearchKnowledge` method logs a warning and returns
+empty results without querying Qdrant.
+[Vector search implementation](vector_shared_knowledge.go)
 
 ### Startup Errors
 
-Connection failures at startup are **not** fail-open. If Qdrant is configured but unreachable, the constructor returns an error. This follows FRAMEWORK_DESIGN_PRINCIPLES.md: "Fail-fast for configuration errors, resilient for runtime errors."
+The constructor returns errors for invalid configuration, unsupported TLS,
+or failure to create the gRPC client. The client connects lazily. With
+automatic collection creation enabled, a failed initialization RPC logs a
+warning and construction continues.
 
 ```go
 knowledge, err := memory.NewVectorSharedKnowledge(
-    memory.WithAddress("qdrant:6334"),
+    memory.WithVectorAddress("qdrant:6334"),
 )
 if err != nil {
-    // Configuration/connection error — fail fast
+    // Configuration or gRPC client setup error.
     log.Fatalf("Failed to initialize shared knowledge: %v", err)
 }
 defer knowledge.Close()

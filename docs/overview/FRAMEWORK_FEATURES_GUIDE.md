@@ -203,7 +203,7 @@ Common generated or framework-managed endpoints include:
 - `/api/capabilities/{name}/schema` when schema metadata is available
 - `/openapi.json` when OpenAPI generation is enabled
 
-See [core/README.md](https://github.com/truvaagents/truva-g3/blob/main/core/README.md#registering-capabilities-making-your-components-useful) and [Tool Development Guide](../building/TOOL_DEVELOPMENT_GUIDE.md#9-testing-your-tool).
+See [Core capability registration](https://github.com/truvaagents/truva-g3/blob/main/core/README.md#5-registering-capabilities-making-your-components-useful) and the [Tool Development Guide](../building/TOOL_DEVELOPMENT_GUIDE.md#9-testing-your-tool).
 
 #### CORS And Middleware
 
@@ -361,6 +361,18 @@ See [AI Providers Setup Guide](../building/AI_PROVIDERS_SETUP_GUIDE.md#provider-
 #### Model Aliases
 
 Model aliases provide portable names, including `default`, `fast`, `smart`, `premium`, `code`, and `vision`, that resolve differently per provider. This lets application code request a model role without hardcoding provider-specific model IDs.
+
+Processing modes are independent of model aliases and require supported
+models and routes.
+
+| Provider | Processing modes | Configuration example |
+|---|---|---|
+| OpenAI | Fast, Ultrafast | `ai.WithExtra("service_tier", "ultrafast")` |
+| Gemini | Standard, Flex, Priority | `ai.WithExtra("service_tier", "priority")` |
+| Claude | Fast | `ai.WithExtra("speed", "fast")` |
+
+[OpenAI setup](../building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing) ·
+[Gemini and Claude setup](../building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls)
 
 See [AI Providers Setup Guide](../building/AI_PROVIDERS_SETUP_GUIDE.md#model-aliases-portable-model-names).
 
@@ -708,7 +720,10 @@ Memory and context features let agents avoid starting from zero on every request
 
 #### Component Key-Value Memory
 
-The core module defines a simple component memory interface with `Get`, `Set`, `Delete`, and `Exists`. Components can use this for small state, cached values, and local context. In-memory storage supports development and tests, while Redis-backed memory is the production path for distributed instances.
+The core module provides an in-process store with `Get`, `Set`, `Delete`, and
+`Exists` for small caches and local state. A tool opts in by owning its store.
+Applications wire shared backends explicitly when state needs to survive
+restarts or be visible to other replicas. [Core memory patterns](https://github.com/truvaagents/truva-g3/blob/main/core/README.md#-memory-interface-giving-your-components-a-brain)
 
 This is separate from shared agent memory and user memory: it is the lightweight per-component storage primitive.
 
@@ -1010,7 +1025,7 @@ See [Environment Variables Guide](../reference/ENVIRONMENT_VARIABLES_GUIDE.md).
 
 TruvaG3 is intended for teams that want agents, tools, discovery, traces, and runtime data inside their own environment. This supports restricted, regulated, and air-gapped-friendly deployments.
 
-See [README.md](https://github.com/truvaagents/truva-g3/blob/main/README.md#25-enterprise-deployment-model-run-agent-ecosystems-inside-your-existing-kubernetes-platform).
+See the [Kubernetes deployment model](https://github.com/truvaagents/truva-g3/blob/main/README.md#25-deployment-model-agents-run-as-ordinary-kubernetes-workloads).
 
 #### Runtime Backends
 

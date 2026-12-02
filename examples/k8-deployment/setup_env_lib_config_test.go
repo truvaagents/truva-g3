@@ -20,6 +20,7 @@ func TestSetupEnvLibraryCapturesOpenRouterConfiguration(t *testing.T) {
 		"TRUVAG3_OPENROUTER_MODEL_DEFAULT=openrouter/auto",
 		"TRUVAG3_AI_SSE_EVENT_MAX_BYTES=2097152",
 		"TRUVAG3_AI_RETRY_DELAY=250ms",
+		"TRUVAG3_SCHEDULE_RECEIVER_TOKEN=fixture-token",
 		"TRUVAG3_SETUP_AI_PROVIDER=together",
 		"TRUVAG3_EMBEDDING_API_KEY=embedding-fixture",
 		"OPENROUTER_API_KEY=must-not-enter-configmap",
@@ -49,8 +50,11 @@ kubectl() {
 source "$env_file"
 export OPENROUTER_API_KEY="test-openrouter-key"
 unset TRUVAG3_SETUP_AI_PROVIDER
-truvag3_create_secret "test-provider-keys" "test-namespace" TRUVAG3_EMBEDDING_API_KEY TRUVAG3_REDIS_USERNAME TRUVAG3_REDIS_PASSWORD TRUVAG3_REDIS_SENTINEL_USERNAME TRUVAG3_REDIS_SENTINEL_PASSWORD
-truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file" TRUVAG3_REDIS_PASSWORD
+truvag3_create_secret "test-provider-keys" "test-namespace" \
+    TRUVAG3_EMBEDDING_API_KEY TRUVAG3_REDIS_USERNAME TRUVAG3_REDIS_PASSWORD \
+    TRUVAG3_REDIS_SENTINEL_USERNAME TRUVAG3_REDIS_SENTINEL_PASSWORD TRUVAG3_SCHEDULE_RECEIVER_TOKEN
+truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file" \
+    TRUVAG3_REDIS_PASSWORD TRUVAG3_SCHEDULE_RECEIVER_TOKEN
 `, "setup-env-contract", skillSetupLibraryPath(t), filepath.Join(tempDir, "kubectl.log"), envFile)
 	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := command.CombinedOutput()
@@ -76,6 +80,10 @@ truvag3_create_configmap "test-provider-config" "test-namespace" "$env_file" TRU
 		if !strings.Contains(secretArgs, secret) || strings.Contains(configArgs, secret) || strings.Contains(string(output), secret) {
 			t.Error("credential must reach only the Secret and remain absent from setup output")
 		}
+	}
+	const receiverToken = "--from-literal=TRUVAG3_SCHEDULE_RECEIVER_TOKEN=fixture-token"
+	if !strings.Contains(secretArgs, receiverToken) || strings.Count(captured, "fixture-token") != 1 || strings.Contains(string(output), "fixture-token") {
+		t.Fatal("scheduler token must appear only in the Secret command")
 	}
 	for _, expected := range []string{
 		"--from-literal=OPENROUTER_API_KEY=test-openrouter-key",

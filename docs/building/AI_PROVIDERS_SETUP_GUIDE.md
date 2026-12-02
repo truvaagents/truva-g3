@@ -1,9 +1,15 @@
 # AI Providers Setup Guide
 
-Welcome to the TruvaG3 AI providers guide! This document explains how to configure AI providers for your agents and tools, from simple single-provider setups to production-ready multi-provider failover systems. Think of this as your complete reference for doing AI integration the right way.
+Use this guide to choose a provider, configure model aliases and generation
+options, and set up failover. It describes the source checkout. Native OpenAI
+Ultrafast, the Gemini Neon default, and the Claude effort and Fast controls
+require an AI module build newer than `ai/v0.6.2`.
+[AI module changelog](https://github.com/truvaagents/truva-g3/blob/main/ai/CHANGELOG.md)
 
 ## Table of Contents
 
+- [Developer workflow](#developer-workflow)
+- [Configuration map](#configuration-map)
 - [Why This Guide Exists](#why-this-guide-exists)
 - [The Two Types of AI Clients](#the-two-types-of-ai-clients)
   - [Single Client: The Simple Path](#single-client-the-simple-path)
@@ -50,11 +56,15 @@ Welcome to the TruvaG3 AI providers guide! This document explains how to configu
   - [Tracing AI Requests in Jaeger](#tracing-ai-requests-in-jaeger)
 - [Advanced Configuration](#advanced-configuration)
   - [Portable Fields vs Provider-Specific Escape Hatches](#portable-fields-vs-provider-specific-escape-hatches)
+  - [Stream answers and handle partial results](#stream-answers-and-handle-partial-results)
   - [Request-Aware and Custom Integrations](#request-aware-and-custom-integrations)
+  - [OpenAI Fast and Ultrafast processing](#openai-fast-and-ultrafast-processing)
+  - [Gemini and Claude generation controls](#gemini-and-claude-generation-controls)
   - [AWS Bedrock SDK-Native Routing](#aws-bedrock-sdk-native-routing)
   - [Anthropic Sampling Compatibility](#anthropic-sampling-compatibility)
   - [Request Timeouts](#request-timeouts)
   - [Reasoning Model Support](#reasoning-model-support)
+  - [Wire the client into an agent](#wire-the-client-into-an-agent)
   - [Orchestration Model Overrides](#orchestration-model-overrides)
 - [Quick Reference](#quick-reference)
   - [Environment Variable Cheat Sheet](#environment-variable-cheat-sheet)
@@ -62,6 +72,70 @@ Welcome to the TruvaG3 AI providers guide! This document explains how to configu
   - [Error Classification Reference](#error-classification-reference)
 
 ---
+
+## Developer workflow
+
+For native OpenAI, Gemini, and Claude, follow this path. Advanced enterprise
+integration stays in the linked guide; you do not need to implement a provider
+to use the options below.
+
+| Step | What to do | Example or reference |
+|---|---|---|
+| 1. Register and authenticate | Blank-import the provider package; set its key in the process environment. A Go client does not load `.env` automatically. | [Single client](#single-client-the-simple-path), [provider aliases](#complete-provider-alias-reference) |
+| 2. Choose the model | Use a portable alias for failover or a concrete ID for a specific provider. Check example `.env` pins before assuming a framework default. | [Model aliases](#standard-model-aliases) |
+| 3. Set generation defaults | Choose effort, output budget, and processing tier independently. A model alias named `fast` is not Fast processing. | [OpenAI](#openai-fast-and-ultrafast-processing), [Gemini and Claude](#gemini-and-claude-generation-controls) |
+| 4. Make a request | Set the prompt and system instruction; add JSON or a versioned schema when needed. Check completion before parsing. | [Request-aware calls](#request-aware-and-custom-integrations), [Claude schema function](#claude-json-from-request-to-parsed-answer), [Gemini schema](CUSTOM_AI_PROVIDER_GUIDE.md#versioned-schema-patches) |
+| 5. Stream or use failover | Keep partial responses on interruption; scope native settings to their provider. | [Streaming](#stream-answers-and-handle-partial-results), [entry-specific chain](#configure-claude-effort-and-fast-processing) |
+| 6. Integrate and deploy | Inject the configured client into orchestration; use the example's `setup.sh`. | [Agent wiring](#wire-the-client-into-an-agent), [travel-agent configuration](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/README.md#ai-provider-settings) |
+
+### Supported scope
+
+These adapters expose text/JSON generation, streaming, model selection,
+provider-specific generation controls, usage/completion facts, and the
+request-policy integrations documented below. The common request is a prompt
+plus generation options; it is not the provider's full SDK.
+
+| Need | Framework path or boundary |
+|---|---|
+| Discover and call framework tools | The orchestration module owns planning and HTTP tool dispatch; a model's native function-calling API is a separate integration |
+| Provider-native tools, multimodal input, managed conversations or background jobs | The common text request/result contract does not implement these lifecycles; an accepted native extra does not establish end-to-end support |
+| Embeddings for retrieval | A separate OpenAI-compatible `ai.NewEmbeddingClient` API; generation provider selection does not configure embeddings. See the [embedding API](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md#provider-capabilities) |
+| Claude on Google-managed Vertex | Existing `anthropic.vertex` request-aware profile with explicit endpoint/credentials; [hosted setup](CUSTOM_AI_PROVIDER_GUIDE.md). Live verification is unavailable in this workspace |
+| Provider prompt caching versus framework AI-output caching | Different mechanisms; [prompt caching](EFFECTIVE_PROMPTS_GUIDE.md#5-prompt-caching-differences) and [output-cache identity](CUSTOM_AI_PROVIDER_GUIDE.md#ai-output-caches) |
+
+## Configuration map
+
+Use this map to locate the supported knobs. Model-specific validation still
+applies; a typed field does not imply every model accepts it. The source contracts
+are [client options](https://github.com/truvaagents/truva-g3/blob/main/ai/provider.go)
+and [request options](https://github.com/truvaagents/truva-g3/blob/main/core/ai_request.go).
+
+| Concern | Client/deployment setting | Per-request setting and details |
+|---|---|---|
+| Provider, key, base URL | `WithProviderAlias`, `WithAPIKey`, `WithBaseURL`; provider environment variables | Provider selection belongs to the client/chain. Enterprise hooks own dynamic credentials and routing |
+| Model | `WithModel`; `TRUVAG3_<PROVIDER>_MODEL_<ALIAS>` | `AIOptions.Model` or `Generation.Model` |
+| System instruction | Set it on the request | `AIOptions.SystemPrompt` or presence-aware `Generation.SystemPrompt` |
+| Sampling | `WithTemperature` on compatible models | `Generation.Temperature`, `TopP`, `TopK`; native extras in the legacy API. Modern reasoning models may reject or remove these fields |
+| Output budget | `WithMaxTokens` | `AIOptions.MaxTokens` or `Generation.MaxTokens`; [budget and headroom rules](#reasoning-shares-the-output-budget) |
+| Reasoning effort | `WithReasoningEffort`; OpenAI/Gemini effort environment defaults | `AIOptions.ReasoningEffort` or `Generation.ReasoningEffort`; use the model's supported vocabulary |
+| Output format | Native defaults through `WithExtra`, where supported | Portable `ResponseFormat="json"`; provider schemas through versioned patches. Claude JSON requires a schema |
+| Processing tier or speed | OpenAI/Gemini tier environment defaults or `WithExtra`; Claude `speed` extra | Legacy per-call `Extra`, or a scoped patch where route selection permits it; [one-call examples](#change-processing-for-one-call) |
+| Native body fields and headers | `WithExtra`, `WithHeaders` | Legacy `Extra`/`Headers`, or request patch `Set`/`Remove`/`SetHeaders`/`RemoveHeaders`; protected routing/auth fields cannot be overridden |
+| Timeouts and retries | `WithTimeout`, `WithMaxRetries`; `TRUVAG3_AI_TIMEOUT`, `TRUVAG3_AI_RETRY_ATTEMPTS`, `TRUVAG3_AI_RETRY_DELAY` | Caller context can shorten the deadline. Retry delay defaults to one second; [timeout/retry behavior](#request-timeouts) |
+| Streaming event size | `TRUVAG3_AI_SSE_EVENT_MAX_BYTES` (default 1 MiB) | Bounds a complete SSE event on supporting HTTP adapters, not the total response |
+| Reasoning headroom | `WithReasoningTokenMultiplier`; `TRUVAG3_AI_REASONING_TOKEN_MULTIPLIER` | Scaling profiles only; `1` keeps the requested output cap exact. Gemini/Claude use their native shared output budgets |
+| Reasoning as answer fallback | `WithReasoningContentFallback` for compatible codecs | Inspect `ContentSource`; final-answer and reasoning channels are separate. It is not a reasoning-effort control |
+| Logs and traces | `WithLogger`, `WithTelemetry` | Pass the incoming context to generation/streaming; inspect `AIResult.RequestReport` and `UsageDetails` |
+| Circuit breaking and failover | `WithCircuitBreaker`, `WithChainCircuitBreakerFactory`; `NewChain`/`NewChainClient` | Breakers are application-composed, not automatically enabled. See [chain APIs](../reference/API_REFERENCE.md#newchainclient) |
+| HTTP transport | `WithHTTPClient` on supporting request-aware adapters | Inject a caller-owned client for transport instrumentation or tests; its deadlines can shorten the framework timeout |
+| Request policy | `WithRequestRules`, `WithRequestMiddleware`, `WithCompatibilityMode` | `AIRequest.Patches`; [policy order, protected fields and Strict mode](CUSTOM_AI_PROVIDER_GUIDE.md#policy-order-and-protected-fields) |
+| Credential/route integration | `WithCredentialSource`, `WithAuthHeader`, `WithEndpointResolver` | [Enterprise integration walkthrough](CUSTOM_AI_PROVIDER_GUIDE.md#4-scenario-1-add-enterprise-credentials-and-routing) |
+
+`RetryDelay` and `SSEEventMaxBytes` also have programmatic fields on `ai.AIConfig`,
+set through an `ai.AIOption`; there are no dedicated `WithRetryDelay` or
+`WithSSEEventMaxBytes` functions. For the normal deployment path, use their
+listed environment variables. Claude has no dedicated effort/speed environment
+variables in these factories; use client options or provider-scoped patches.
 
 ## Why This Guide Exists
 
@@ -94,16 +168,19 @@ A Single Client connects directly to one provider. It's the simplest approach an
 import (
     "github.com/truvaagents/truva-g3/ai"
     _ "github.com/truvaagents/truva-g3/ai/providers/openai"
+    "github.com/truvaagents/truva-g3/core"
 )
 
-// The simplest possible setup - auto-detects from environment
-client, err := ai.NewClient()
+func newDetectedClient() (core.AIClient, error) {
+    return ai.NewClient()
+}
 
-// Or explicitly choose a provider
-client, err := ai.NewClient(
-    ai.WithProviderAlias("openai.groq"),
-    ai.WithModel("smart"),
-)
+func newGroqClient() (core.AIClient, error) {
+    return ai.NewClient(
+        ai.WithProviderAlias("openai.groq"),
+        ai.WithModel("smart"),
+    )
+}
 ```
 
 **Behind the scenes**, when you call `ai.NewClient()` without arguments:
@@ -248,11 +325,13 @@ The framework knows that `openai.groq` means:
 | `openai.together` | OpenAI-compatible | Together AI | `TOGETHER_API_KEY` | `TOGETHER_BASE_URL` | `https://api.together.ai/v1` |
 | `openai.ollama` | OpenAI-compatible | Ollama (local) | _(none)_ | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` |
 
-Gemini credentials are sent in the `x-goog-api-key` header and never in the
-request URL. Use an AI Studio auth key: Google rejects unrestricted Standard
-keys and has announced that all Standard keys stop working in September 2026.
-See Google's
-[Gemini API-key guide](https://ai.google.dev/gemini-api/docs/api-key).
+Gemini sends the key in the `x-goog-api-key` header. Google AI Studio issues
+authorization keys by default. Restricted Standard keys continue to work
+under Google's current policy. [Gemini API-key guide](https://aistudio.google.com/docs/api-key)
+
+The `gemini` alias calls the Gemini Developer API. The `anthropic.vertex`
+alias runs Claude on Google Cloud and uses a Google bearer token plus a
+resolver that supplies the project, location and publisher model.
 
 The Azure and Vertex aliases are request-aware-only, never auto-detected, and
 do not accept a static base URL. Their resolver and credential recipes are in
@@ -301,7 +380,7 @@ for `fast`:
 OPENROUTER_API_KEY=...
 TRUVAG3_OPENROUTER_MODEL_DEFAULT=openai/gpt-5.6-sol
 TRUVAG3_OPENROUTER_MODEL_SMART=moonshotai/kimi-k3
-TRUVAG3_OPENROUTER_MODEL_FAST=google/gemini-2.5-flash
+TRUVAG3_OPENROUTER_MODEL_FAST=google/gemini-3.5-flash-lite
 TRUVAG3_OPENROUTER_MODEL_CODE=moonshotai/kimi-k3
 ```
 
@@ -338,8 +417,11 @@ model or alias in `AIOptions`:
 
 ```go
 response, err := client.GenerateResponse(ctx, prompt, &core.AIOptions{
-    Model: "google/gemini-2.5-flash",
+    Model: "google/gemini-3.5-flash-lite",
 })
+if err != nil {
+    return err
+}
 ```
 
 The request-aware equivalent sets `Generation.Model`:
@@ -362,7 +444,7 @@ provider-owned and can change, so confirm production slugs in OpenRouter's
 [model browser](https://openrouter.ai/models). The concrete Kimi and Gemini
 examples above correspond to OpenRouter's current
 [Kimi K3](https://openrouter.ai/moonshotai/kimi-k3) and
-[Gemini 2.5 Flash](https://openrouter.ai/google/gemini-2.5-flash) entries.
+[Gemini 3.5 Flash-Lite](https://openrouter.ai/google/gemini-3.5-flash-lite) entries.
 
 Every OpenRouter request protects `provider.data_collection="deny"` and
 `provider.zdr=true`; portable reasoning or JSON output also protects
@@ -403,8 +485,8 @@ names after policy. Shared codec validation still runs before policy, so explici
 sampling with active effort can fail before the removal rule; use explicit
 temperature omission when constructing a presence-aware request. The routed
 contract is separate from native OpenAI's tool restrictions. OpenRouter owns
-upstream tool/API translation; this support does not add a native Responses
-adapter. See the [AI module's GPT-6.1 Sol setup and verification scope](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md#gpt-6-family-support).
+upstream tool/API translation. Native OpenAI's Ultrafast Responses profile
+handles text and JSON. See the [AI module's GPT-6.1 Sol setup and verification scope](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md#gpt-6-family-support).
 
 For this routed Sol contract, `reasoning.enabled:false` is also rejected.
 `enabled` and `exclude` require booleans; `exclude:true` hides reasoning output
@@ -478,8 +560,9 @@ No code changes needed. The proxy gets all Groq traffic for logging/monitoring.
 
 Every AI provider has different model names:
 
-- OpenAI: `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol`; native GPT-6 Astra/Sol/Luna and GPT-6.1 Sol are also supported explicitly
-- Anthropic: `claude-sonnet-5`, `claude-opus-5-5`, `claude-haiku-5-5`
+- OpenAI: `gpt-6.1-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`
+- Anthropic: `claude-sonnet-5`, `claude-opus-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`
+- Gemini: `gemini-4-neon`, `gemini-3.5-flash-lite`, `gemini-3.1-pro-preview`
 - Groq: `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`
 
 If you hardcode model names, switching providers means changing code everywhere. And when providers release new models? More code changes.
@@ -491,9 +574,9 @@ Other alias mappings are unchanged. See the
 for effort/sampling restrictions, explicit model selection and verification
 scope. Native OpenAI and OpenRouter are separate capability routes.
 
-Anthropic's cost-focused refresh selects Haiku 5.5 for `fast` and Opus 5.5 for
-`smart`/`code`/`vision`, preserving Sonnet 5 for `default` and Fable 5 for
-`premium`. These new selections use adaptive thinking; budget and native-extra
+Anthropic selects Haiku 5.5 for `fast`, Opus 5.5 for
+`smart`/`code`/`vision`, Sonnet 5 for `default`, and Fable 5.2 for
+`premium`. These models use adaptive thinking by default. Budget and native-extra
 migration requirements are documented in the
 [Anthropic alias refresh](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md#anthropic-october-2026-alias-refresh).
 Existing environment overrides still win; Vertex publisher mappings remain
@@ -515,8 +598,9 @@ per-request model. Native hyphen-suffixed Sol variants/snapshots are recognized;
 OpenRouter row applies only to its exact reviewed ID. Alias selection does not
 clear an inherited reasoning effort: replace an incompatible `none` with a
 supported effort, or explicitly omit it through `AIRequest.Generation`.
-Native reasoning budgets retain the configured multiplier; OpenRouter budgets
-remain exact. No automatic model-output-limit clamp is applied.
+Reviewed native and routed GPT-6.1 Sol requests apply reasoning headroom on
+their scaling profiles. The adapter enforces the 128,000-token ceiling on
+the reviewed exact IDs. [Token budgets](../reference/LIMITS_CHEATSHEET.md#llm-token-limits)
 This default is shared by any call that inherits it, including planning and
 synthesis. Existing `.env` pins remain in force; set
 `TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-5.6-terra` to retain the previous model.
@@ -540,12 +624,12 @@ client, _ := ai.NewClient(
 
 | Alias | Purpose | OpenAI | Anthropic | OpenRouter | Gemini | Groq | DeepSeek | Together |
 |-------|---------|--------|-----------|------------|--------|------|----------|----------|
-| `default` | General catalog choice | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-2.5-flash` | `openai/gpt-oss-120b` | `deepseek-chat` | `deepseek-ai/DeepSeek-V4-Flash-0731` |
+| `default` | General catalog choice | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-4-neon` | `openai/gpt-oss-120b` | `deepseek-chat` | `deepseek-ai/DeepSeek-V4-Flash-0731` |
 | `fast` | Latency-oriented catalog choice | `gpt-6-luna` | `claude-haiku-5-5` | `openai/gpt-6-luna` | `gemini-3.5-flash-lite` | `llama-3.1-8b-instant` | `deepseek-chat` | `google/gemma-4-31B-it` |
 | `smart` | Reasoning-oriented catalog choice | `gpt-5.6-sol` | `claude-opus-5-5` | `z-ai/glm-5.3` | `gemini-3.1-pro-preview` | `openai/gpt-oss-120b` | `deepseek-reasoner` | `moonshotai/Kimi-K3` |
-| `premium` | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ |
+| `premium` | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5-2` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ |
 | `code` | Code-oriented catalog choice | `gpt-5.6-sol` | `claude-opus-5-5` | `openrouter/pareto-code` | `gemini-3.1-pro-preview` | `openai/gpt-oss-120b` | `deepseek-chat` | `moonshotai/Kimi-K3` |
-| `vision` | Image-capable catalog choice | `gpt-4.1` | `claude-opus-5-5` | _(N/A)_ | `gemini-2.5-flash` | _(N/A)_ | _(N/A)_ | _(N/A)_ |
+| `vision` | Image-capable catalog choice | `gpt-4.1` | `claude-opus-5-5` | _(N/A)_ | `gemini-3.5-flash-lite` | _(N/A)_ | _(N/A)_ | _(N/A)_ |
 
 > **Note**: The `premium` alias is available for OpenAI, Anthropic, and Gemini.
 > Other built-in catalogs use `smart` for their reasoning-oriented choice.
@@ -555,37 +639,23 @@ every model is enabled in every account or region. Provider lifecycle and
 availability can change independently; verify the current provider docs and
 override an alias with `TRUVAG3_<PROVIDER>_MODEL_<ALIAS>` when needed.
 
-> **Provider lifecycle alert (verified July 22, 2026):** This branch still maps
-> the DeepSeek aliases to `deepseek-chat` and `deepseek-reasoner`. DeepSeek will
-> retire both model names after July 24, 2026 at 15:59 UTC and replaces them
-> with `deepseek-v4-flash` and `deepseek-v4-pro`. Do not treat a model override
-> as a complete migration: the framework capability catalog does not yet model
-> V4's `thinking` object or its reasoning-effort contract. Update and unit-test
-> the model catalog, capability rows, and request translation before using the
-> V4 reasoning controls in production. See DeepSeek's
-> [V4 announcement](https://api-docs.deepseek.com/news/news260424/) and
-> [thinking-mode contract](https://api-docs.deepseek.com/guides/thinking_mode).
->
-> The Gemini `premium` catalog entry names `gemini-3.1-pro-preview` directly.
-> Google shut down its predecessor, `gemini-3-pro-preview`, on March 9, 2026;
-> the catalog does not rely on Google's redirect from that retired ID. See the
-> official [Gemini release notes](https://ai.google.dev/gemini-api/docs/changelog).
-> Live GenerateContent validation on August 17, 2026 found that Google rejects
-> `gemini-2.5-flash-lite` and `gemini-2.5-pro` for new users and names
-> `gemini-3.5-flash-lite` and `gemini-3.1-pro-preview` as their replacements.
-> The portable `fast`, `smart`, and `code` aliases use those current targets;
-> exact Gemini 2.5 IDs remain available to grandfathered projects where Google
-> still permits them.
-> The provider's dated GenerateContent capability snapshot also covers current
-> in-scope models independently of the portable alias map. A model is removed
-> only when Google's same-surface schedule gives an authoritative shutdown less
-> than 45 calendar days away; refresh the snapshot and tests together.
+The direct DeepSeek catalog still contains `deepseek-chat` and
+`deepseek-reasoner`, which DeepSeek retired on July 24, 2026. Its current API
+documents `deepseek-flash` and `deepseek-v4-pro`. The stock direct adapter has
+no reviewed V4 thinking translation. The separate OpenRouter alias has
+its own reviewed DeepSeek V4.1 Flash capability row. [DeepSeek retirement notice](https://api-docs.deepseek.com/news/news260424/) · [Current DeepSeek models](https://api-docs.deepseek.com/quick_start/pricing/)
+
+For Gemini account access and the December 1 reroutes, see the
+[Gemini and Claude generation controls](#gemini-and-claude-generation-controls).
 
 Portable aliases are catalog-backed, not universal. The built-in OpenAI,
 Anthropic, Gemini, and registered OpenAI-compatible aliases above resolve them;
 Bedrock and an arbitrary custom provider do not unless that provider implements
 equivalent resolution. In a failover chain, use an alias only when every entry
 can resolve it.
+
+The `vision` alias selects a model. The available request modalities still
+come from the selected adapter's public request contract.
 
 ### Environment Variable Overrides
 
@@ -606,8 +676,7 @@ export TRUVAG3_GROQ_MODEL_DEFAULT=llama-3.1-8b-instant
 # Override OpenRouter's built-in DeepSeek default with a different concrete model
 export TRUVAG3_OPENROUTER_MODEL_DEFAULT=openai/gpt-5.6-sol
 
-# Do not override DeepSeek to V4 until the framework's V4 capability and
-# thinking-mode translation has been updated and tested; see the alert above.
+# For direct DeepSeek lifecycle and V4 compatibility, see Standard Model Aliases.
 ```
 
 **Why this matters for ops**:
@@ -1130,8 +1199,8 @@ metadata:
 data:
   TRUVAG3_OPENAI_MODEL_SMART: "gpt-5.6-terra"
   TRUVAG3_ANTHROPIC_MODEL_SMART: "claude-haiku-5-5"
-  TRUVAG3_OPENROUTER_MODEL_DEFAULT: "google/gemini-2.5-flash"
-  TRUVAG3_OPENROUTER_MODEL_SMART: "google/gemini-2.5-flash"
+  TRUVAG3_OPENROUTER_MODEL_DEFAULT: "google/gemini-3.5-flash-lite"
+  TRUVAG3_OPENROUTER_MODEL_SMART: "google/gemini-3.5-flash-lite"
   TRUVAG3_GROQ_MODEL_DEFAULT: "llama-3.1-8b-instant"
 
 ---
@@ -1442,12 +1511,15 @@ the generic `rate_limit` failover reason in that case.
 
 If you have telemetry enabled, AI requests create spans:
 
-1. Open Jaeger: `http://localhost:16686`
+1. Open Jaeger at `http://jaeger.localhost` in the local Kind stack.
 2. Select your service
 3. Find traces with `ai.generate` or `ai.stream` spans
 4. Expand to see:
    - `ai.provider`: Which provider handled the request
    - `ai.model`: Resolved model name
+   - `ai.surface`: API surface when reported by the adapter
+   - `ai.service_tier`: Provider-reported serving tier when available
+   - `ai.speed`: Claude's reported processing speed when available
    - `ai.prompt_tokens`, `ai.completion_tokens`: Token usage
    - `ai.request.prepared`: Sanitized request-policy preparation event
    - `ai.generate_response` / `ai.stream_response`: Provider execution
@@ -1478,26 +1550,33 @@ When a provider exposes a feature TruvaG3 does not model directly yet, use:
 Example:
 
 ```go
+// With a native Gemini client, select Standard for this call.
 resp, err := client.GenerateResponse(ctx, prompt, &core.AIOptions{
-    Model:          "smart",
-    ResponseFormat: "json",
+    Model:           "gemini-3.5-flash-lite",
+    ReasoningEffort: "low",
+    ResponseFormat:  "json",
+    MaxTokens:       256,
     Extra: map[string]interface{}{
-        "top_p": 0.9,
-    },
-    Headers: map[string]string{
-        "anthropic-beta": "context-1m-2025-08-07",
+        "service_tier": "standard",
     },
 })
+if err != nil {
+    return err
+}
 ```
 
 Precedence rules:
 
-- Framework-managed request fields win over everything else
+- Structural fields (model, prompt/messages and streaming mode) are owned by the adapter. Use their typed settings rather than native extras
 - Per-request `Extra` / `Headers` override client defaults
 - Protected headers such as auth and content type are not user-overridable
 - The same resolved custom headers are applied to sync and streaming requests
 
 Use escape hatches sparingly. If a field is portable, prefer the typed option.
+Provider-specific merge and conflict rules still apply. For example, explicit
+Claude portable effort conflicting with per-call `output_config.effort` fails;
+Gemini's new and legacy format envelopes cannot coexist. Request policy runs
+before final provider validation, not after it.
 
 ### Request-Aware and Custom Integrations
 
@@ -1555,16 +1634,28 @@ Here are three concrete examples:
 ```go
 client, err := ai.NewRequestClient(
     ai.WithProvider("openai"),
-    ai.WithModel("smart"),
+    ai.WithModel("gpt-6.2-sol"),
+    ai.WithExtra("service_tier", "default"),
 )
+if err != nil {
+    return err
+}
 
-request := core.NewAIRequest("Extract the entities", "entity_extraction")
-request.Generation.Temperature = core.SetAIParameter(float32(0))
+request := core.NewAIRequest("Extract the entities as a JSON object", "entity_extraction")
+request.Generation.SystemPrompt = core.SetAIParameter("Return only the requested JSON object.")
+request.Generation.ReasoningEffort = core.SetAIParameter("low")
+request.Generation.Temperature = core.OmitAIParameter[float32]()
 request.Generation.TopP = core.OmitAIParameter[float32]()
 request.Generation.ResponseFormat = core.SetAIParameter("json")
 
 result, err := core.GenerateAI(ctx, client, request)
+if err != nil {
+    return err
+}
 ```
+
+Use `SetAIParameter(float32(0))` to request an actual zero temperature only on a
+model that supports sampling. The GPT-6.2 example deliberately omits sampling.
 
 The zero value of `AIParameter` means inherit, `SetAIParameter` means send the
 value even when it is zero, and `OmitAIParameter` means the provider field must
@@ -1586,6 +1677,555 @@ starts with the second example and shows when it becomes necessary to move to
 the third. It explains policy and middleware, enterprise credential and route
 hooks, heterogeneous chains, custom factories, reusable OpenAI-compatible
 codecs, retry-body requirements, and semantic cache fingerprints.
+
+### OpenAI Fast and Ultrafast processing
+
+| Requested processing | `service_tier` value | Framework route |
+|---|---|---|
+| Project default | Unset or `auto` | Chat Completions |
+| Standard | `default` | Chat Completions |
+| Fast | `fast` or `priority` | Chat Completions on supported models |
+| Flex | `flex` | Chat Completions on supported models. GPT-6.2 rejects Flex. |
+| Scale | `scale` | Passed through to Chat Completions. Availability depends on the OpenAI project. |
+| Ultrafast | `ultrafast` | HTTP Responses on GPT-6.2 Sol/Astra, GPT-6.1 Sol, and GPT-6 Astra |
+
+Set a deployment default in `.env`, then recreate the client or roll out the
+agent to apply it.
+
+```dotenv
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.2-sol
+TRUVAG3_OPENAI_REASONING_EFFORT=low
+TRUVAG3_OPENAI_SERVICE_TIER=default
+# To request Fast or Ultrafast, replace the tier above with fast or ultrafast.
+```
+
+**Select Ultrafast in code**
+
+Import `ai/providers/openai` to register the provider. This example uses a
+4,000-token total output cap, including reasoning.
+
+```go
+client, err := ai.NewRequestClient(
+    ai.WithProviderAlias("openai"),
+    ai.WithModel("gpt-6.2-sol"),
+    ai.WithExtra("service_tier", "ultrafast"),
+    ai.WithReasoningEffort("low"),
+    ai.WithMaxTokens(4000),
+    ai.WithReasoningTokenMultiplier(1),
+)
+if err != nil {
+    return err
+}
+request := core.NewAIRequest("Return a JSON object with the country containing Paris.", "country-extraction")
+request.Generation.ResponseFormat = core.SetAIParameter("json")
+result, err := client.Generate(ctx, request)
+if err != nil {
+    return err
+}
+fmt.Printf("served tier=%s finish=%s\n", result.Response.ServiceTier, result.Response.FinishReason)
+```
+
+| Setting | Behavior |
+|---|---|
+| Tier precedence | Per-call `AIOptions.Extra["service_tier"]` → client `ai.WithExtra` → environment |
+| Endpoint selection | Choose the tier before request policy runs. Ultrafast selects Responses. |
+| Model alias `fast` | Selects a model independently of the processing tier |
+| Served Fast tier | Read `AIResponse.ServiceTier`. GPT-5.6 and earlier report `priority` for Fast; do not assume that spelling for every model. |
+| Responses output | Buffered or streamed text and JSON, with published summaries in `ReasoningContent` |
+| GPT-6.2 restrictions | Use an active effort or the model default. Remove sampling controls, logprobs, and `message.output_text.logprobs` from `include`. |
+
+Responses uses `max_output_tokens`, `text.format`, and a leading `developer`
+message for system guidance. Interrupted or contradictory streams return a
+partial-stream error after delivery. Provider-native tool execution requires
+an application-owned integration. [OpenAI processing contract](https://github.com/truvaagents/truva-g3/blob/main/ai/ARCHITECTURE.md#openai-fast-and-ultrafast-processing)
+
+For a GPT-6.2 prompt-cache TTL override, add this client option.
+
+```go
+ai.WithExtra("prompt_cache_options", map[string]any{"ttl": "30m"})
+```
+
+See the provider references for tier behavior and migration requirements.
+[OpenAI Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) ·
+[OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) ·
+[GPT-6.2 migration](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)
+
+#### OpenAI schema output on either surface
+
+Use this fragment with the Ultrafast client above. The schema is an application
+contract; increment the patch version when changing it. This constructs a request
+without making a paid call; invoke `client.Generate(ctx, request)` when ready.
+
+```go
+schema := map[string]any{
+    "type": "object",
+    "properties": map[string]any{"country": map[string]any{"type": "string"}},
+    "required": []string{"country"},
+    "additionalProperties": false,
+}
+request := core.NewAIRequest("Which country contains Paris?", "country-extraction")
+request.Patches = []core.AIProviderPatch{{
+    Name: "country-schema", Version: "1",
+    Selector: core.AIProviderSelector{ProviderAlias: "openai", Surface: "responses"},
+    Set: map[string]any{
+        "/text/format": map[string]any{
+            "type": "json_schema", "name": "country", "strict": true, "schema": schema,
+        },
+    },
+}}
+```
+
+For a Chat Completions client, select `Surface: "chat-completions"` and replace
+the patch's `Set` with this envelope, reusing the same `schema`:
+
+```go
+request.Patches[0].Set = map[string]any{
+    "/response_format": map[string]any{
+        "type": "json_schema",
+        "json_schema": map[string]any{"name": "country", "strict": true, "schema": schema},
+    },
+}
+```
+
+Set the selector and body together; changing a patch does not select the
+client's processing tier. Check `completed` on Responses or `stop` on Chat
+Completions and final-answer provenance before JSON parsing. Refusals and
+truncated responses still require application handling.
+
+#### Change processing for one call
+
+For OpenAI, select the tier before policy selects a surface. This legacy per-call
+option can also be used on a request-aware client because it implements
+`core.AIClient`. Use a native OpenAI client; the cap is multiplied if its
+reasoning multiplier is greater than one.
+
+```go
+response, err := client.GenerateResponse(ctx, "Reply with OK.", &core.AIOptions{
+    Model:           "gpt-6.2-sol",
+    ReasoningEffort: "low",
+    MaxTokens:       256,
+    Extra:          map[string]interface{}{"service_tier": "default"},
+})
+if err != nil {
+    return err
+}
+```
+
+Replace `default` with `fast` or `ultrafast` only when intentionally requesting
+those paid modes. A `/service_tier` policy patch cannot move a prepared OpenAI
+request between Chat Completions and Responses.
+
+Gemini's tiers share the GenerateContent surface, so a scoped request patch
+can select a tier for one request without changing client defaults:
+
+```go
+request := core.NewAIRequest("Reply with OK.", "tier-check")
+request.Generation.MaxTokens = core.SetAIParameter(96)
+request.Generation.ReasoningEffort = core.SetAIParameter("low")
+request.Patches = []core.AIProviderPatch{{
+    Name: "standard-for-check", Version: "1",
+    Selector: core.AIProviderSelector{ProviderAlias: "gemini", Surface: "generate-content"},
+    Set: map[string]any{"/service_tier": "standard"},
+}}
+result, err := client.Generate(ctx, request)
+if err != nil {
+    return err
+}
+```
+
+Use `flex` or `priority` in that patch only on a supported model. Update its
+name/version when its meaning changes, and inspect the served tier afterward.
+In a heterogeneous chain, this patch matches only Gemini; other entries retain
+their own configuration.
+
+### Gemini and Claude generation controls
+
+#### Configure Gemini defaults
+
+The Gemini `default` alias selects `gemini-4-neon`. Neon requires paid API
+access and defaults to `high` thinking. Use these settings for low effort and
+Standard processing.
+
+```dotenv
+TRUVAG3_GEMINI_REASONING_EFFORT=low
+TRUVAG3_GEMINI_SERVICE_TIER=standard
+# Optional model override
+# TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite
+```
+
+| Setting | Accepted values and precedence |
+|---|---|
+| Environment effort | `minimal`, `low`, `medium`, `high`, `xhigh`, subject to model support |
+| Environment tier | `standard`, `flex`, `priority` |
+| Per-call effort | `Generation.ReasoningEffort` overrides client defaults |
+| Clear inherited effort | `ai.WithReasoningEffort("")` at construction, or per-call `SetAIParameter("")` / `OmitAIParameter[string]()` |
+| Tier precedence | Per-call `service_tier` extra → client extra → environment |
+| Native tier default | Extras also accept `unspecified` |
+| Environment changes | Defaults are read once at construction. Recreate the client or roll out the agent. |
+
+Misspelled client effort or tier values return `core.ErrInvalidConfiguration`
+at construction. The adapter checks model support on the final request.
+Thinking counts toward the output cap. [Neon model card](https://aistudio.google.com/docs/models/gemini-4-neon) ·
+[Thinking defaults](https://aistudio.google.com/docs/thinking#understanding-thinking-levels)
+
+#### Request Gemini Priority and inspect the served tier
+
+Google offers Priority to Tier 2 and Tier 3 projects and can serve requests at
+Standard during congestion. This complete example sends one short request with
+a 96-token output cap and zero retries. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY`
+in the process environment before running it. [Google Priority guide](https://aistudio.google.com/docs/priority-inference?generate-content=true)
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "time"
+
+    "github.com/truvaagents/truva-g3/ai"
+    _ "github.com/truvaagents/truva-g3/ai/providers/gemini"
+    "github.com/truvaagents/truva-g3/core"
+)
+
+func main() {
+    client, err := ai.NewRequestClient(
+        ai.WithProviderAlias("gemini"),
+        ai.WithModel("gemini-3.8-flash"),
+        ai.WithReasoningEffort("low"),
+        ai.WithExtra("service_tier", "priority"),
+        ai.WithMaxTokens(96),
+        ai.WithMaxRetries(0),
+    )
+    if err != nil {
+        log.Fatal(err)
+    }
+    ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+    defer cancel()
+
+    request := core.NewAIRequest("Reply with only the word OK.", "priority-check")
+    result, err := client.Generate(ctx, request)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Printf("requested=priority served=%s finish=%s\n",
+        result.Response.ServiceTier, result.Response.FinishReason)
+}
+```
+
+To run a bounded Flex probe on Flash-Lite, replace the model, effort, tier,
+and cap options in the same example.
+
+```go
+ai.WithModel("gemini-3.5-flash-lite"),
+ai.WithReasoningEffort("minimal"),
+ai.WithExtra("service_tier", "flex"),
+ai.WithMaxTokens(128),
+```
+
+Change the example's `requested=priority` output label to `requested=flex`.
+In the December 1, 2026 Kind probes, Flash-Lite returned `flex` and Neon
+returned `priority`. The Neon response also carried
+`x-gemini-service-tier: priority`. The November 23 Priority probes were served
+at Standard. Check `AIResponse.ServiceTier` on each request for the actual tier.
+
+#### Override effort and request Gemini JSON
+
+Use an existing request-aware Gemini client and a request context `ctx`.
+Check the finish reason before parsing the answer.
+
+```go
+request := core.NewAIRequest("Return {\"country\":\"France\"}.", "country-extraction")
+request.Generation.ReasoningEffort = core.SetAIParameter("low")
+request.Generation.ResponseFormat = core.SetAIParameter("json")
+request.Generation.MaxTokens = core.SetAIParameter(256)
+result, err := client.Generate(ctx, request)
+if err != nil {
+    return err
+}
+if result.Response.FinishReason != "STOP" {
+    return fmt.Errorf("extraction ended with %q", result.Response.FinishReason)
+}
+var answer struct {
+    Country string `json:"country"`
+}
+if err := json.Unmarshal([]byte(result.Response.Content), &answer); err != nil {
+    return err
+}
+```
+
+For schema enforcement, use a versioned provider patch. Legacy
+`AIOptions.ResponseFormat` also accepts `application/json`, `text/plain`, and
+`text/x.enum`. Plain text, JSON, and enum output have distinct cache identities.
+The following patch returns the selected trip category as unquoted text.
+
+```go
+request := core.NewAIRequest("A traveler is attending a client meeting. Classify the trip.", "")
+request.Patches = []core.AIProviderPatch{{
+    Name: "trip-category", Version: "1",
+    Selector: core.AIProviderSelector{Provider: "gemini"},
+    Set: map[string]any{
+        "/generationConfig/responseMimeType": "text/x.enum",
+        "/generationConfig/responseSchema": map[string]any{
+            "type": "STRING", "enum": []string{"BUSINESS", "LEISURE"},
+        },
+    },
+}}
+```
+
+Bump the patch version when the choices change. A schema supplied through
+raw extras bypasses AI-output caching. [Google enum example](https://github.com/google-gemini/api-examples/blob/main/python/controlled_generation.py) ·
+[Versioned schema examples](CUSTOM_AI_PROVIDER_GUIDE.md#versioned-schema-patches)
+
+#### Gemini model limits and migration
+
+| Gemini GenerateContent model | Accepted effort | Buffered output ceiling | Streaming output ceiling |
+|---|---|---:|---:|
+| `gemini-4-neon`, `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` | 65,536 | 65,536 |
+| `gemini-4-carbon`, `gemini-4-argon` | `low`, `medium`, `high` | 32,768 | 65,536 |
+| `gemini-3.8-flash`, `gemini-3.1-pro-preview` | `low`, `medium`, `high` | 65,536 | 65,536 |
+| `gemini-3.5-flash-lite`, `gemini-3.6-flash` | `minimal`, `low`, `medium`, `high` | 65,536 | 65,536 |
+
+The Gemini adapter uses `thinkingLevel`; numeric `thinkingBudget` is outside
+its approved contract and is rejected. Raising `MaxTokens` is not a substitute
+for selecting a supported thinking level. Long-decode multi-call continuation
+is not enabled merely by selecting a Gemini 4 ID.
+
+Gemini 4, 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite reject sampling controls,
+explicit `candidateCount`, and prefilled model turns in the reviewed profiles.
+[Limits and compatibility](../reference/LIMITS_CHEATSHEET.md#ai-provider-compatibility-boundaries)
+
+| Explicit ID | Successor | Status in the shipped snapshot |
+|---|---|---|
+| `gemini-2.5-flash` | `gemini-3.5-flash-lite` | Rerouted. A December 2 generation reported the successor in `modelVersion`. |
+| `gemini-2.5-pro` | `gemini-3.8-flash` | Google documents an active reroute. Our December 2 request returned HTTP 404. The adapter retains the legacy ID’s capability rules. |
+| `gemini-3.5-flash` | `gemini-3.6-flash` | Rerouted |
+| `gemini-3.7-flash` | `gemini-3.8-flash` | Rerouted |
+
+The native adapter preserves the explicit URL model ID and applies successor
+constraints to verified reroutes. With the same key that received HTTP 404 for
+2.5 Pro, a direct `gemini-3.8-flash` request succeeded with `low` thinking.
+Custom endpoints retain the selected ID’s rules. [Google lifecycle schedule](https://aistudio.google.com/docs/deprecations)
+
+#### Configure Claude effort and Fast processing
+
+Import `ai/providers/anthropic` to register the provider. This client requests
+paid Fast processing on direct Claude Messages.
+
+```go
+client, err := ai.NewRequestClient(
+    ai.WithProviderAlias("anthropic"),
+    ai.WithModel("claude-opus-5-5"),
+    ai.WithReasoningEffort("low"),
+    ai.WithExtra("speed", "fast"),
+    ai.WithMaxTokens(512),
+)
+if err != nil {
+    return err
+}
+```
+
+| Model | Direct Messages Fast | Google-managed Vertex Fast |
+|---|---|---|
+| Fable 5.2 | Supported | Supported |
+| Mythos 5.2 | Supported via native pass-through | Supported via native pass-through |
+| Opus 5.5 | Supported | Rejected locally |
+| Opus 5 | Research preview with the beta header | Unavailable in Anthropic's Vertex Fast matrix |
+| Sonnet 5/5.5, Haiku 5.5, Fable 5 | Rejected locally | Rejected locally |
+
+The adapter forwards the native `speed` field on Mythos 5.2 and Opus 5.
+For the direct Messages preview on Opus 5, also supply
+`ai.WithHeaders(map[string]string{"anthropic-beta": "fast-mode-2026-02-01"})`.
+Anthropic checks preview access and Fast capacity.
+
+The built-in direct Messages and Google-managed Vertex profiles reject
+`speed="fast"` together with `service_tier="priority"`.
+Claude Fast and Priority Tier are different controls.
+
+When Claude reports the served speed, check `speed` in the provider log or
+`ai.speed` on the provider span. `AIResponse.ServiceTier` reports the served
+tier separately when available.
+[Claude Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode)
+
+All models in the Fast table above accept `low`, `medium`, `high`, `xhigh`, and `max`.
+The following model-specific levels apply to direct Messages and
+Google-managed Vertex.
+
+| Model ID | Effort |
+|---|---|
+| `claude-fable-5-1`, `claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `claude-mythos-5`, `claude-mythos-5-1`, `claude-mythos-5-2` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-mythos-preview` | `low`, `medium`, `high`, `max` |
+| `claude-opus-4-5`, `claude-opus-4-5-20251101` | `low`, `medium`, `high` |
+| `claude-haiku-4-5`, `claude-haiku-4-5-20251001` | The adapter omits an inherited client or chain effort and records the adjustment. An explicit nonempty per-call effort fails before HTTP. |
+
+Unknown effort spellings in `ai.WithReasoningEffort` fail client construction.
+A shared default such as `minimal` or `none` is valid configuration for a mixed
+chain. On a Claude entry that sends effort, override or omit it for that call.
+[Claude effort levels and availability](https://platform.claude.com/docs/en/build-with-claude/effort#availability)
+
+Use entry-specific defaults when configuring a chain. Import both provider
+packages for this example.
+
+```go
+client, err := ai.NewChain(
+    ai.ProviderEntry("google", "gemini",
+        ai.WithModel("gemini-3.5-flash-lite"),
+        ai.WithReasoningEffort("minimal"),
+    ),
+    ai.ProviderEntry("claude", "anthropic", ai.WithReasoningEffort("low")),
+)
+if err != nil {
+    return err
+}
+```
+
+#### Claude thinking and structured output
+
+| Model | Thinking configuration |
+|---|---|
+| Sonnet 5 | Adaptive, or `disabled` with any supported effort |
+| Haiku 5.5 | Adaptive, or `disabled` through `high` effort |
+| Sonnet 5.5 | Adaptive, or `between_tools` through `high` effort |
+| Fable 5/5.2, Opus 5.5 | Adaptive |
+
+Set a supported thinking mode through a native extra or scoped patch. For
+example, add this option to a Sonnet 5 client.
+
+```go
+ai.WithExtra("thinking", map[string]any{"type": "disabled"})
+```
+
+The accepted `between_tools` setting does not add a provider-native tool-call
+loop to the framework. Thinking shares the configured `max_tokens` cap. For Claude JSON, supply a
+schema at `/output_config/format`, then optionally set portable
+`ResponseFormat` to `json`. Bare portable JSON requires a schema. Prompt-based
+JSON remains available with the portable format unset.
+[Versioned schema examples](CUSTOM_AI_PROVIDER_GUIDE.md#versioned-schema-patches) ·
+[Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort)
+
+#### Claude JSON from request to parsed answer
+
+This complete function uses an existing native Anthropic request-aware client,
+for example Sonnet 5 with `low` effort. It sends a versioned schema, checks the
+provider completion and content source, parses the answer, and checks that the
+required field is nonempty. Imports are `context`, `encoding/json`, `fmt`,
+and `github.com/truvaagents/truva-g3/core`.
+
+```go
+func extractCountry(ctx context.Context, client core.AIRequestClient) (string, error) {
+    request := core.NewAIRequest("Which country contains Paris?", "country-extraction")
+    request.Generation.ReasoningEffort = core.SetAIParameter("low")
+    request.Generation.MaxTokens = core.SetAIParameter(512)
+    request.Generation.ResponseFormat = core.SetAIParameter("json")
+    request.Patches = []core.AIProviderPatch{{
+        Name: "country-schema", Version: "1",
+        Selector: core.AIProviderSelector{ProviderAlias: "anthropic", Surface: "messages"},
+        Set: map[string]any{
+            "/output_config/format": map[string]any{
+                "type": "json_schema",
+                "schema": map[string]any{
+                    "type": "object",
+                    "properties": map[string]any{"country": map[string]any{"type": "string"}},
+                    "required": []string{"country"},
+                    "additionalProperties": false,
+                },
+            },
+        },
+    }}
+    result, err := client.Generate(ctx, request)
+    if err != nil {
+        return "", err
+    }
+    if result == nil || result.Response == nil {
+        return "", fmt.Errorf("missing model response")
+    }
+    response := result.Response
+    if response.FinishReason != "end_turn" || response.ContentSource != core.AIContentSourceFinal {
+        return "", fmt.Errorf("extraction did not produce a completed final answer")
+    }
+    var answer struct { Country string `json:"country"` }
+    if err := json.Unmarshal([]byte(response.Content), &answer); err != nil {
+        return "", err
+    }
+    if answer.Country == "" {
+        return "", fmt.Errorf("country is required")
+    }
+    return answer.Country, nil
+}
+```
+
+For Gemini, use the [GenerateContent schema envelope](CUSTOM_AI_PROVIDER_GUIDE.md#versioned-schema-patches)
+and require `STOP`. For OpenAI, the native schema paths are `/response_format`
+on Chat Completions and `/text/format` on Responses; the latter keeps schema
+fields directly inside the format object. See the
+[OpenAI schema examples](#openai-schema-output-on-either-surface).
+
+Versioned schema policy contributes to output-cache identity; change the version
+when the schema changes. Unversioned schema extras bypass framework AI-output
+caches. This does not provision a cache or control provider prompt-cache billing.
+
+#### Handle completion and streaming results
+
+| Result | Caller behavior |
+|---|---|
+| Claude `refusal` | Inspect the finish reason even when the answer is empty |
+| Claude `max_tokens` or `model_context_window_exceeded` | Treat the output as incomplete before parsing JSON |
+| Completed Claude refusal or token-limit result | Usage is retained and the chain returns that result |
+| Claude stream | Success requires `message_stop` |
+| Gemini stream | Uses candidate zero and collects trailing usage |
+| Stream interrupted after text, Claude stop reason, or Gemini prompt block/candidate finish | Inspect the partial result and `core.ErrStreamPartiallyCompleted` |
+
+See the provider contracts for stop reasons and event sequences.
+[Claude stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) ·
+[Claude streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) ·
+[Gemini GenerateContent](https://aistudio.google.com/api-reference/generate-content)
+
+### Stream answers and handle partial results
+
+Use `core.StreamAI` with the same configured client and `AIRequest`. It selects
+the request-aware streaming interface when available. This function displays
+final-answer deltas; the returned response remains the authoritative complete
+answer. Imports are `context`, `errors`, `fmt`, and
+`github.com/truvaagents/truva-g3/core`.
+
+```go
+func streamAnswer(ctx context.Context, client core.AIClient, request *core.AIRequest) (*core.AIResult, error) {
+    result, err := core.StreamAI(ctx, client, request, func(chunk core.StreamChunk) error {
+        if chunk.Delta && chunk.ContentSource == core.AIContentSourceFinal {
+            fmt.Print(chunk.Content)
+        }
+        // ReasoningContent is a separate channel, not final-answer text.
+        // Return an application error here to stop delivery early.
+        return nil
+    })
+    if err != nil {
+        if errors.Is(err, core.ErrStreamPartiallyCompleted) {
+            // Retain result and already-delivered text; do not replay automatically.
+            return result, fmt.Errorf("stream interrupted after provider progress: %w", err)
+        }
+        return result, err
+    }
+    return result, nil
+}
+```
+
+| Surface | Normal completed text finish | Other results to inspect |
+|---|---|---|
+| OpenAI Chat Completions | `stop` | `length`, content filtering, empty or non-final content |
+| OpenAI Responses | `completed` | `max_output_tokens`, other incomplete reasons, refusal content |
+| Gemini GenerateContent | `STOP` | `MAX_TOKENS`, candidate safety/block reasons, prompt blocking |
+| Claude Messages | `end_turn` | `max_tokens`, `model_context_window_exceeded`, `refusal` |
+
+A nil error and a terminal stream event do not prove the answer satisfies the
+application. Inspect the final `Response`, `FinishReason`, `ContentSource`,
+`Usage`, optional `ServiceTier`, and `UsageDetails`. Never infer Standard from
+an empty served-tier field. Usage may arrive after visible text. Finish and
+usage callbacks are not necessarily text deltas; do not add cumulative usage
+from every callback together. The framework preserves partial results where
+available and prevents retry/failover after delivery or terminal provider
+progress; the application decides how to show that result to the user.
 
 ### AWS Bedrock SDK-Native Routing
 
@@ -1851,13 +2491,16 @@ resp, err := client.GenerateResponse(ctx, prompt, &core.AIOptions{
 })
 ```
 
-Chain-wide default:
+For a chain with different model requirements, configure effort on each entry.
 
 ```go
-chainClient, err := ai.NewChainClient(
-    ai.WithProviderChain("openai", "anthropic"),
-    ai.WithChainReasoningEffort("none"),
+chainClient, err := ai.NewChain(
+    ai.ProviderEntry("openai", "openai", ai.WithReasoningEffort("low")),
+    ai.ProviderEntry("claude", "anthropic", ai.WithReasoningEffort("medium")),
 )
+if err != nil {
+    return err
+}
 ```
 
 Notes:
@@ -1865,27 +2508,28 @@ Notes:
 - Native `openai` supports `ReasoningEffort` directly.
 - `openai.ollama` now allows reasoning controls to pass through as well.
 - For unsupported OpenAI-compatible aliases, advanced reasoning fields may be stripped conservatively.
-- Anthropic does not expose this portable control. A request-aware `ReasoningEffort` set returns `core.ErrAIRequestFeatureUnsupported` instead of being silently dropped.
-- There is currently no env-var shortcut for `ReasoningEffort`; use code or orchestration overrides.
+- Claude maps supported portable effort to `output_config.effort`. Set different defaults on independent chain entries when providers use different effort vocabularies.
+- Native OpenAI reads `TRUVAG3_OPENAI_REASONING_EFFORT` as a client default. Explicit code and per-request options take precedence.
+- Set `TRUVAG3_OPENAI_SERVICE_TIER` to `default` for Standard, `fast` or `priority` for Fast, or `ultrafast` for the HTTP Responses API. Ultrafast supports GPT-6.2 Sol/Astra, GPT-6.1 Sol, and GPT-6 Astra. The `fast` model alias independently selects a model.
 
 OpenAI reasoning profiles (GPT-5, GPT-6, o1, o3 and o4) require model-specific
 translation:
 
-1. **Completion budget** — The OpenAI reasoning wire profile uses `max_completion_tokens`.
-2. **Sampling controls** — Active/default reasoning restricts sampling; support with effort `none` depends on the model. Original GPT-6 Sol and GPT-6 Luna support `none`; GPT-6 Astra and GPT-6.1 Sol do not. Native GPT-6 validation and the exact OpenRouter Luna/Sol adaptation rules have separate contracts.
+1. **Completion budget** — Chat Completions uses `max_completion_tokens`. Ultrafast uses `max_output_tokens`.
+2. **Sampling controls** — Active/default reasoning restricts sampling. Original GPT-6 Sol, GPT-6 Luna and GPT-6.1 Terra support `none`. GPT-6 Astra, GPT-6.1 Sol and both GPT-6.2 models require active effort when supplied. OpenRouter has separate Luna/Sol rules.
 3. **Reasoning consumption** — Internal reasoning can consume the completion budget. Available provider-reported reasoning is returned separately as `ReasoningContent`; it is not automatically substituted for final answer text.
 
 The adapter selects the wire profile and validates supported controls. On a
 scaling profile, the token multiplier reserves additional budget when the
 effective effort is nonempty and not `none`, including an inherited client/chain
-effort. Reviewed exact native GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed
+effort. Reviewed exact native GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra and routed
 Luna/Sol also receive headroom with absent effort because their defaults reason;
 the adapter does not inject effort. Unknown defaults, explicit omission, `none`
 and native-extra-only reasoning do not multiply it. This is a budget
 allocation, not a guarantee of visible answer length or provider acceptance.
 
 The shared `openaiwire.IsReasoningModel` helper now recognizes names exactly at
-the GPT-6 family boundary (`gpt-6` or `gpt-6-*`) plus `gpt-6.1-sol` and its
+the GPT-6 family boundary (`gpt-6` or `gpt-6-*`) plus the reviewed GPT-6.1 and GPT-6.2 families and their
 hyphen-suffixed variants/snapshots. Matching is case-insensitive; unrelated `gpt-6.1-*`,
 `gpt-6.10-*`, `gpt-60` and `vendor/gpt-6-sol` do not match. Direct Azure adapters
 use it on the resolved **semantic model**. Azure v1 selects its reasoning
@@ -1936,7 +2580,62 @@ chainClient, err := ai.NewChainClient(
 | Preserve the previous implicit scaling | Explicit 5x; check the resulting model output limit |
 | Truncated reasoning-heavy responses | Raise the exact output cap first; evaluate effort, latency and cost |
 
-> **Note**: Scaling profiles apply the multiplier for active effort (including client/chain defaults) or the reviewed native/routed defaults listed above. Unknown defaults, explicit omission, `none`, native-extra-only controls and non-scaling profiles stay exact. Reviewed exact native GPT-5.6 Sol/GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol have a 128000 output capacity. The GPT-5.6 entries add capacity only. Headroom for a valid base is bounded in both modes (50000 × 3 → 128000); only over-cap base budgets require a built-in clamp in Compatible mode or application acknowledgement in Strict mode. Final capacity checks still cover patches. Other model/route limits remain the application's responsibility; metadata support is separate work. Configure the multiplier in code or with `TRUVAG3_AI_REASONING_TOKEN_MULTIPLIER`; invalid explicit settings fail construction.
+Scaling profiles apply the multiplier for active effort or reviewed model
+defaults. See the [limits cheatsheet](../reference/LIMITS_CHEATSHEET.md#llm-token-limits)
+for model capacities and the [API reference](../reference/API_REFERENCE.md#withreasoningtokenmultiplier)
+for scaling, clamping, and override precedence.
+
+### Wire the client into an agent
+
+The AI client satisfies `core.AIClient`, which orchestration accepts as a
+dependency. This function belongs in an application package. Pass the agent's
+initialized discovery/logger and the telemetry provider after constructing its
+framework host. Keep the component lifecycle in the application's `main`.
+
+```go
+package main
+
+import (
+    "github.com/truvaagents/truva-g3/ai"
+    _ "github.com/truvaagents/truva-g3/ai/providers/gemini"
+    "github.com/truvaagents/truva-g3/core"
+    "github.com/truvaagents/truva-g3/orchestration"
+)
+
+func newAgentOrchestrator(discovery core.Discovery, logger core.Logger, observer core.Telemetry) (*orchestration.AIOrchestrator, error) {
+    client, err := ai.NewRequestClient(
+        ai.WithProviderAlias("gemini"),
+        ai.WithModel("default"),
+        ai.WithReasoningEffort("low"),
+        ai.WithExtra("service_tier", "standard"),
+        ai.WithLogger(logger),
+        ai.WithTelemetry(observer),
+    )
+    if err != nil {
+        return nil, err
+    }
+    return orchestration.CreateOrchestrator(nil, orchestration.OrchestratorDependencies{
+        Discovery: discovery,
+        AIClient: client,
+        Logger: logger,
+        Telemetry: observer,
+    })
+}
+```
+
+The nil orchestration config selects the constructor's environment-enabled
+defaults. Orchestration's phase options may override client model, effort and
+budgets; see the table below. This example chooses Standard explicitly, so the
+Gemini tier environment variable does not override it. Omit that `WithExtra`
+option when deployment configuration should own the tier.
+
+For a runnable deployment, the [travel example](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/README.md)
+already constructs a failover chain and injects it into orchestration. Its
+provider-selector setup option limits which credentials reach the deployment;
+model/effort/tier variables configure clients inside the process. Check all
+active phase aliases before enabling a paid tier across the agent. Use
+`setup.sh rollout` for environment-only changes and `setup.sh rebuild` for code
+changes, following the example's instructions.
 
 ### Orchestration Model Overrides
 
@@ -1988,14 +2687,13 @@ TRUVAG3_OPENAI_MODEL_FAST=gpt-5.6-luna
 Or programmatically:
 
 ```go
-orch, _ := orchestration.CreateOrchestratorWithOptions(deps,
+orch, err := orchestration.CreateOrchestratorWithOptions(deps,
     orchestration.WithPlanAIOptions(&orchestration.AIOptionsOverride{
         Model: orchestration.StringPtr("smart"),
     }),
     orchestration.WithSynthesisAIOptions(&orchestration.AIOptionsOverride{
         Model:           orchestration.StringPtr("default"),
-        ReasoningEffort: orchestration.StringPtr("none"),
-        Temperature:     orchestration.Float32Ptr(0.7),
+        ReasoningEffort: orchestration.StringPtr("low"),
     }),
     orchestration.WithMicroResolutionAIOptions(&orchestration.AIOptionsOverride{
         Model: orchestration.StringPtr("fast"),
@@ -2004,6 +2702,9 @@ orch, _ := orchestration.CreateOrchestratorWithOptions(deps,
         Model: orchestration.StringPtr("fast"),
     }),
 )
+if err != nil {
+    return err
+}
 ```
 
 Concrete model names are normally appropriate for a single-provider
@@ -2012,12 +2713,19 @@ same literal model ID:
 
 ```go
 // Safe — single provider, no failover chain
-client, _ := ai.NewClient(ai.WithProviderAlias("openai"))
-orch, _ := orchestration.CreateOrchestratorWithOptions(deps,
+client, err := ai.NewClient(ai.WithProviderAlias("openai"))
+if err != nil {
+    return err
+}
+deps.AIClient = client
+orch, err := orchestration.CreateOrchestratorWithOptions(deps,
     orchestration.WithPlanAIOptions(&orchestration.AIOptionsOverride{Model: orchestration.StringPtr("o3")}),
     orchestration.WithSynthesisAIOptions(&orchestration.AIOptionsOverride{Model: orchestration.StringPtr("gpt-4.1")}),
     orchestration.WithMicroResolutionAIOptions(&orchestration.AIOptionsOverride{Model: orchestration.StringPtr("gpt-4.1-mini")}),  // OK, no chain
 )
+if err != nil {
+    return err
+}
 ```
 
 ---
@@ -2064,6 +2772,14 @@ TRUVAG3_GROQ_MODEL_DEFAULT=openai/gpt-oss-120b
 TRUVAG3_OLLAMA_MODEL_DEFAULT=llama3.2
 # For openai.deepseek, strip prefix → TRUVAG3_DEEPSEEK_MODEL_*
 ```
+
+**Native generation defaults**
+
+| Provider | Effort | Processing |
+|---|---|---|
+| OpenAI | `TRUVAG3_OPENAI_REASONING_EFFORT` | `TRUVAG3_OPENAI_SERVICE_TIER` |
+| Gemini | `TRUVAG3_GEMINI_REASONING_EFFORT` | `TRUVAG3_GEMINI_SERVICE_TIER` |
+| Claude | `ai.WithReasoningEffort(...)` | `ai.WithExtra("speed", "fast")` on eligible models |
 
 ### Decision Tree: Which Client Type?
 

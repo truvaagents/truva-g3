@@ -12,8 +12,8 @@ const (
 	candidateAdjustmentRule = "gemini-3-candidate-count-v1"
 )
 
-func newRequestPolicyEngine() *requestpolicy.Engine {
-	engine, err := newRequestPolicyEngineWithIntegration(nil, nil, requestpolicy.CompatibilityCompatible)
+func newRequestPolicyEngine(native bool) *requestpolicy.Engine {
+	engine, err := newRequestPolicyEngineWithIntegration(nil, nil, requestpolicy.CompatibilityCompatible, native)
 	if err != nil {
 		panic(fmt.Sprintf("invalid built-in Gemini request policy: %v", err))
 	}
@@ -24,9 +24,13 @@ func newRequestPolicyEngineWithIntegration(
 	appRules []core.AIProviderPatch,
 	middleware []requestpolicy.RequestMiddleware,
 	mode requestpolicy.CompatibilityMode,
+	native bool,
 ) (*requestpolicy.Engine, error) {
 	rules := make([]core.AIProviderPatch, 0)
 	for _, capabilities := range capabilitySnapshot {
+		if native {
+			capabilities = nativeCapabilities(capabilities)
+		}
 		var removeSampling []string
 		if capabilities.ForbidTemperature {
 			removeSampling = append(removeSampling, "/generationConfig/temperature")

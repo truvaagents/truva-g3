@@ -391,7 +391,9 @@ func (c *InstrumentedAIClient) finishLogicalSpan(
 		}
 		span.SetAttribute("ai.response.content_source", source)
 		span.SetAttribute("ai.response.finish_reported", response.FinishReason != "")
-		span.SetAttribute("ai.response.token_limit_reached", response.FinishReason == "length" || response.FinishReason == "max_tokens")
+		span.SetAttribute("ai.response.token_limit_reached", response.FinishReason == "length" ||
+			response.FinishReason == "max_tokens" || response.FinishReason == "max_output_tokens" ||
+			response.FinishReason == "MAX_TOKENS")
 		span.SetAttribute("ai.response.content_bytes", len(response.Content))
 		span.SetAttribute("ai.response.reasoning_bytes", len(response.ReasoningContent))
 		if report == nil || report.Provider == "" {

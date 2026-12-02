@@ -1307,17 +1307,21 @@ usage may be absent if the service ignores it.
 ### Google-hosted Anthropic Claude
 
 Use the exact `anthropic.vertex` alias for Anthropic's Messages-compatible
-Claude surface on Vertex AI. This is a first-class TruvaG3 profile, not an
-OpenAI-compatibility recipe: it preserves the semantic Claude model for
-capability checks and policy, while the resolver supplies Google's opaque
-publisher-model ID for the route.
+Claude surface on Vertex AI. It preserves the semantic Claude model for
+capability checks and policy. The resolver supplies Google's publisher-model
+ID for the route. Use the separate `gemini` alias and a Gemini Developer API
+key for Google's Gemini models.
 
 Google documents the partner-model endpoint in
 [Use Claude models](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude)
 and the shared authentication and IAM requirements in
 [Use partner models](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-partner-models).
 Model availability and publisher-model IDs vary by release and location, so
-verify both against Google's current model table before deployment.
+verify both against Google's current model table before deployment. For Claude
+models newer than Sonnet 4.6, use `global`, `us`, or `eu`; regional endpoints
+serve Sonnet 4.6 and earlier. The host helper below supports all endpoint
+shapes, but does not validate model availability in a location.
+[Google-managed endpoint availability](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed#global-multi-region-and-regional-endpoints)
 
 The resolver map is keyed by `EndpointRequest.ResolvedModel`: the concrete
 semantic Claude model after TruvaG3 alias and environment resolution, not an
@@ -1517,6 +1521,18 @@ The token source must request a credential with the
 `https://www.googleapis.com/auth/cloud-platform` scope and an identity whose
 IAM permissions cover prediction. Keep token refresh application-owned and
 contract-test both sync and streaming against the selected model and location.
+
+The Vertex profile shares the schema and completion contracts and applies
+effort and sampling rules to its reviewed semantic IDs. Set portable effort
+with `ai.WithReasoningEffort("high")` when constructing a Vertex client for
+Sonnet 4.6, using `claude-sonnet-4-6` as the resolver-map key. The adapter
+sends the selected level in `output_config.effort`.
+
+The Google-managed route supports Fast for Fable 5.2 and forwards the native
+`speed` field for provider validation on Mythos 5.2. The adapter accepts Fast
+on Opus 5.5 through direct Messages and rejects it on the Google-managed route.
+[Claude generation controls](AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls) ·
+[Google-managed Claude](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed)
 
 ### AWS Bedrock SDK-Native Routing
 
@@ -1857,6 +1873,27 @@ without adding cloud-specific OAuth or SDK dependencies to TruvaG3.
 ---
 
 ## 5. Scenario 2: Apply Request Rules and Middleware
+
+For native OpenAI, select Ultrafast in client or per-call extras before
+endpoint resolution. Scope its policy to the Responses surface:
+
+```go
+selector := core.AIProviderSelector{
+    ProviderAlias: "openai",
+    Surface:       "responses",
+}
+```
+
+| Responses path | Policy contract |
+|---|---|
+| `/max_output_tokens` | Positive integer within model capacity |
+| `/reasoning/effort` | Model-supported effort string |
+| `/text/format` | Native format object |
+| `/model`, `/input`, `/stream`, `/store`, `/instructions` | Protected by the draft |
+| `/service_tier` | Must remain `ultrafast` on the Responses surface; Chat Completions may change tier only to another supported Chat Completions tier |
+
+Switching between Responses and Chat Completions requires choosing the other
+tier before routing. The example below targets Chat Completions.
 
 **Problem:** Every entity-extraction request must ask OpenAI for JSON, and the
 application should fail construction if that policy is invalid.
@@ -3097,6 +3134,83 @@ openai chat-completions
 
 Changing the prompt does not change this policy fingerprint. Changing the rule
 version, resolved model, deterministic middleware, or semantic route does.
+
+#### Versioned schema patches
+
+Use a provider-scoped patch to give the schema a version in AI-output cache
+identity. These examples use `core` from `github.com/truvaagents/truva-g3/core`.
+
+**Gemini schema request**
+
+```go
+schema := map[string]any{
+    "type": "object",
+    "properties": map[string]any{
+        "country": map[string]any{"type": "string"},
+    },
+    "required": []string{"country"},
+    "additionalProperties": false,
+}
+request := core.NewAIRequest("Which country contains Paris?", "country-extraction")
+request.Generation.ReasoningEffort = core.SetAIParameter("low")
+request.Generation.MaxTokens = core.SetAIParameter(256)
+request.Patches = []core.AIProviderPatch{{
+    Name:    "country-schema",
+    Version: "1",
+    Selector: core.AIProviderSelector{
+        ProviderAlias: "gemini",
+        Surface:       "generate-content",
+    },
+    Remove: []string{
+        "/generationConfig/responseMimeType",
+        "/generationConfig/responseSchema",
+        "/generationConfig/responseJsonSchema",
+    },
+    Set: map[string]any{
+        "/generationConfig/responseFormat/text": map[string]any{
+            "mimeType": "APPLICATION_JSON",
+            "schema":   schema,
+        },
+    },
+}}
+```
+
+**Claude schema request**
+
+Reuse `schema` above with a direct Anthropic client. The patch below selects
+the Messages surface and its native format envelope.
+
+```go
+request := core.NewAIRequest("Which country contains Paris?", "country-extraction")
+request.Generation.ReasoningEffort = core.SetAIParameter("low")
+request.Generation.MaxTokens = core.SetAIParameter(512)
+request.Patches = []core.AIProviderPatch{{
+    Name:    "country-schema",
+    Version: "1",
+    Selector: core.AIProviderSelector{
+        ProviderAlias: "anthropic",
+        Surface:       "messages",
+    },
+    Set: map[string]any{
+        "/output_config/format": map[string]any{
+            "type":   "json_schema",
+            "schema": schema,
+        },
+    },
+}}
+```
+
+Pass either request to the corresponding client's `Generate(ctx, request)`
+or `Stream` method. Check the finish reason before parsing the answer.
+
+| Setting or change | Rule |
+|---|---|
+| Change a schema | Increment the patch's `Version` |
+| Supply a schema through unversioned native extras | AI-output caches bypass the request |
+| Schema property named `candidateCount` | Preserved as a schema property |
+| Conflicting Gemini format envelopes | Remove the legacy fields as shown above |
+
+Both adapters validate the effective format after request policy runs.
 
 ### AI-Output Caches
 

@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Native OpenAI supports GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.1 Terra for
+  buffered and streaming text and JSON. Set `TRUVAG3_OPENAI_SERVICE_TIER` to
+  request Fast or Ultrafast on eligible models. Ultrafast uses the Responses
+  API. `TRUVAG3_OPENAI_REASONING_EFFORT` sets the client's default effort.
+- Gemini GenerateContent supports Gemini 3.8 Flash and Gemini 4 Argon, Carbon,
+  Hydrogen, and Neon. Output limits depend on the model and on whether the
+  response is streamed. Set `TRUVAG3_GEMINI_SERVICE_TIER` to request Standard,
+  Flex, or Priority on a supported model. `TRUVAG3_GEMINI_REASONING_EFFORT`
+  sets the client's default thinking level. `AIResponse.ServiceTier` reports
+  the tier Google actually served when available.
+- Anthropic Messages honors portable reasoning effort for reviewed Claude
+  models on direct Messages and Google-managed Vertex, including Fable 5.1,
+  Opus 4.5/4.6/4.7/4.8/5, Sonnet 4.6, and Mythos 5/5.1/5.2 and Preview.
+  Haiku 4.5 omits inherited effort with a recorded adjustment. An explicit
+  unsupported effort fails the selected entry before transport. Misspelled
+  client or chain effort defaults fail construction. Existing
+  ordered failover can try a compatible entry before output. Native Fast
+  processing is opt-in and observed through provider logs and spans.
+
+### Changed
+
+- Gemini's built-in `default` alias now resolves to `gemini-4-neon`. Use
+  `TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite` to pin Flash-Lite.
+  Neon requires paid Gemini API access and uses high thinking when effort is
+  unset. It supports `low`, `medium`, `high` and `xhigh` effort and excludes
+  temperature, top-p, top-k and candidate-count controls.
+  [Gemini 4 Neon model card](https://aistudio.google.com/docs/models/gemini-4-neon) ·
+  [Thinking defaults](https://aistudio.google.com/docs/thinking#understanding-thinking-levels)
+- Gemini's `vision` alias now selects `gemini-3.5-flash-lite`, the same model
+  used by `fast`. Override the vision mapping with `TRUVAG3_GEMINI_MODEL_VISION`.
+- Anthropic's `premium` alias now selects `claude-fable-5-2`. Set
+  `TRUVAG3_ANTHROPIC_MODEL_PREMIUM=claude-fable-5` to retain Fable 5. For
+  `anthropic.vertex`, map the new semantic ID to an authorized publisher
+  model in the application resolver.
+- Native `gemini-2.5-flash`, `gemini-3.5-flash`, and `gemini-3.7-flash`
+  keep the selected ID in the URL and use successor compatibility rules.
+  Google also lists a `gemini-2.5-pro` reroute. The adapter retains its
+  exact-ID rules pending a successful native generation.
+- Portable bare JSON on Anthropic Messages now returns an unsupported-feature
+  error before transport. Supply a schema in `output_config.format` through
+  native extras or a versioned provider patch, or request JSON through the
+  application prompt.
+- Gemini and Claude populate the aggregate provider finish reason. Claude
+  preserves HTTP 200 refusals and their usage, including empty responses. Claude
+  streaming also surfaces interruption and callback errors with available
+  partial results.
+
+### Fixed
+
+- Gemini prompt blocks retain their reason and usage across buffered and
+  streamed calls and end chain failover. An interrupted stream also preserves
+  a selected candidate's finish reason when its answer is empty.
+- Gemini distinguishes text, JSON and enum output in AI-output caches and
+  accepts `text/x.enum` with a legacy enum `responseSchema` on buffered and
+  streamed requests. Unsupported portable formats fail locally. Client effort and tier typos
+  fail at construction.
+- OpenAI Ultrafast excludes commentary from answers and recovers missing
+  streamed text and published reasoning summaries from completed items and
+  terminal responses. GPT-6.2 rejects `message.output_text.logprobs` in a
+  Responses `include` list before sending the request. Both native OpenAI
+  surfaces distinguish plain text from JSON objects in AI-output caches
+  and bypass caching for unversioned native schemas.
+- Claude includes prompt-cache reads and writes in input totals and exposes
+  cache-read usage. Requests with manual thinking budgets bypass AI-output
+  caching so changes to the budget reach Claude.
+- Gemini applies per-call reasoning overrides and omissions before validating
+  inherited effort. It preserves JSON schema property names such as
+  `candidateCount` and collects usage reported after the candidate finishes.
+- Gemini streaming returns text and the finish reason from candidate zero.
+  Premature EOF or an early `[DONE]` after visible text returns the partial response and
+  `core.ErrStreamPartiallyCompleted`.
+- Claude requires `message_stop` for a successful stream. An interruption
+  after a reported refusal returns the partial result and ends chain failover.
+- Claude preserves usage and the finish reason when a token limit leaves no
+  visible answer. A completed call ends chain failover. Streaming takes the
+  latest reported value of each cumulative token counter.
+- Claude fingerprinting and per-call output overrides preserve client defaults.
+  An empty `output_config` accepts portable effort. Gemini and Claude accept
+  string-keyed Go maps for schemas and bypass caching for unversioned schema extras.
+- Claude validates hosted effort against the semantic model. Reviewed models
+  and routes that exclude Fast processing reject an explicit Fast request before transport.
+
 ## v0.6.2
 
 Requires Go 1.27.3 or newer. See the [root changelog](../CHANGELOG.md)

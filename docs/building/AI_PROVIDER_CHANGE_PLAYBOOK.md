@@ -221,14 +221,14 @@ rolling restart:
 # variables decide which concrete model each alias resolves to, per provider.
 
 # Adopt the new model
-export TRUVAG3_OPENAI_MODEL_SMART=gpt-6
+export TRUVAG3_OPENAI_MODEL_SMART=gpt-6.2-sol
 
 # Roll back after issues
 export TRUVAG3_OPENAI_MODEL_SMART=o3
 
 # Catalog-backed direct providers and OpenAI-compatible aliases use this
 # pattern (strip the "openai." prefix for OpenAI-compatible sub-providers).
-export TRUVAG3_ANTHROPIC_MODEL_SMART=claude-opus-5
+export TRUVAG3_ANTHROPIC_MODEL_SMART=claude-opus-5-5
 export TRUVAG3_GROQ_MODEL_DEFAULT=llama-3.1-8b-instant
 ```
 

@@ -272,7 +272,7 @@ ctx := telemetry.WithBaggage(ctx,
 telemetry.EmitWithContext(ctx, "payment.processed", 99.99)
 ```
 
-### Level 3: Full Control (When You Need It)
+### Level 3: Declared Metrics with Labels and Sampling
 ```go
 // Declare metrics upfront for validation
 telemetry.DeclareMetrics("payment", telemetry.ModuleConfig{
@@ -290,9 +290,9 @@ telemetry.DeclareMetrics("payment", telemetry.ModuleConfig{
 
 // Use advanced emission options
 telemetry.EmitWithOptions(ctx, "payment.amount", 99.99,
-    telemetry.WithUnit(telemetry.UnitDollars),
+    telemetry.WithLabel("currency", "USD"),
+    telemetry.WithLabel("method", "card"),
     telemetry.WithSampleRate(0.1),  // Sample 10% for high-volume metrics
-    telemetry.WithTimestamp(eventTime),
 )
 ```
 

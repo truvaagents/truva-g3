@@ -106,6 +106,7 @@ import "github.com/truvaagents/truva-g3/ai" // NEVER in core
 
 `AIResponse` carries optional `ReasoningContent`, the exact provider
 `FinishReason`, and `ContentSource` (`final`, `reasoning_fallback`, or `mixed`).
+Its optional `ServiceTier` records the provider-reported processing tier when available.
 Empty provenance/finish fields mean unreported by the adapter, not successful
 completion. These are foundational response facts, not an application outcome
 or a retry policy. `StreamChunk.ReasoningContent` is a separate channel;
@@ -719,7 +720,6 @@ type DiscoveryFilter struct {
     Name         string        `json:"name,omitempty"`         // Filter by name
     Capabilities []string      `json:"capabilities,omitempty"` // Filter by capabilities
     Metadata     map[string]interface{} `json:"metadata,omitempty"` // Filter by metadata
-    HealthStatus HealthStatus  `json:"health_status,omitempty"` // Filter by health
 }
 ```
 

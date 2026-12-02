@@ -35,7 +35,7 @@ Standard verbs (most agent/tool examples):
 | `./setup.sh full-deploy` | **Cold start** — first example you run. Creates the Kind cluster, deploys shared infra (Redis, OTEL Collector, Loki, Prometheus, Jaeger, Grafana, Swagger UI, `registry-viewer-app`, ingress-nginx), then builds + deploys this example. |
 | `./setup.sh deploy` | Cluster + infra already up — build + deploy just this example. Use for **every subsequent** example. |
 | `./setup.sh rollout` | You edited only `.env`/config (no code change). Regenerates Secret/ConfigMap and restarts pods. |
-| `./setup.sh rebuild` | You changed code/assets — forces a `--no-cache` image rebuild and redeploy. (A `--build` flag on `rollout` is silently ignored — use `rebuild`.) |
+| `./setup.sh rebuild` | You changed code/assets. Forces a `--no-cache` image rebuild and redeploy. |
 | `./setup.sh logs` / `status` | Follow logs / check deployment. |
 | `./setup.sh <cleanup-verb>` | Remove this deployment. **The verb varies** — it's one of `clean` / `cleanup` / `clean-all` / `cleanup-all`, and it does **not** track agent-vs-tool. Confirm via `./setup.sh help`. |
 
@@ -48,7 +48,8 @@ what it does.
 
 An **agent** deploy that calls an LLM needs an AI provider key in `.env`
 (`cp .env.example .env`). The common quick-start keys are `OPENAI_API_KEY` /
-`ANTHROPIC_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY` (set any one), but the
+`ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY` /
+`GOOGLE_API_KEY` (Gemini also accepts `GEMINI_API_KEY`). Set any one. The
 setup scripts accept more providers (DeepSeek, xAI, Mistral, Qwen, Together AI,
 and other OpenAI-compatible endpoints) — see [GETTING_STARTED.md](GETTING_STARTED.md)
 §6 and each example's `.env.example`. **Tools and static UIs don't need an AI
@@ -64,7 +65,7 @@ before considering the change done: `go vet`, `go build ./...`, `go test ./...`,
 `goimports`, `golangci-lint run`, `gosec`, `govulncheck`. Partial passes are not
 acceptable. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-This is a Go workspace (`go.work`); the framework requires **Go 1.27.3+**.
+The source workspace (`go.work`) requires **Go 1.27.4 or higher**.
 
 ## Post-implementation architecture and guide review
 
@@ -90,8 +91,8 @@ respective testing requirements.
   it overrides the auto-detection (honored even if that engine isn't running). On Podman,
   macOS needs a *rootful* machine and `alias docker=podman` won't reach the scripts —
   see [PODMAN_TROUBLESHOOTING.md](docs/reference/PODMAN_TROUBLESHOOTING.md).
-- Browser-facing components (chat UIs, dashboards, SSE) need `core.WithCORSDefaults()`,
-  not `core.WithCORS(...)` — the strict default rejects browser preflights. See
+- Local browser-facing examples use `core.WithCORSDefaults()`. Production
+  CORS configuration needs explicit origins and the headers used by the browser. See
   [GETTING_STARTED.md](GETTING_STARTED.md) §5.
 - Examples are designed to be **portable** — an example must run without depending on
   sibling example directories (it may rely only on the shared `examples/k8-deployment/`

@@ -43,8 +43,18 @@ type ContentItem struct {
 
 // Usage represents token usage information
 type Usage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int                 `json:"input_tokens"`
+	CacheCreationInputTokens int                 `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     int                 `json:"cache_read_input_tokens,omitempty"`
+	OutputTokens             int                 `json:"output_tokens"`
+	ServiceTier              string              `json:"service_tier,omitempty"`
+	Speed                    string              `json:"speed,omitempty"`
+	OutputDetails            *OutputTokenDetails `json:"output_tokens_details,omitempty"`
+}
+
+// OutputTokenDetails contains token counts explicitly reported by Claude.
+type OutputTokenDetails struct {
+	ThinkingTokens int64 `json:"thinking_tokens"`
 }
 
 // ErrorResponse represents an error from Anthropic API
@@ -92,7 +102,10 @@ type StreamDelta struct {
 
 // StreamUsage contains token usage in streaming responses
 type StreamUsage struct {
-	OutputTokens int `json:"output_tokens"`
+	OutputTokens  int                 `json:"output_tokens"`
+	ServiceTier   string              `json:"service_tier,omitempty"`
+	Speed         string              `json:"speed,omitempty"`
+	OutputDetails *OutputTokenDetails `json:"output_tokens_details,omitempty"`
 }
 
 // modelAliases maps portable names to Anthropic model IDs.
@@ -102,14 +115,13 @@ type StreamUsage struct {
 // Sources: https://platform.claude.com/docs/en/models/overview
 // and https://platform.claude.com/docs/en/about-claude/pricing
 //
-// Sonnet 5 and Fable 5 remain selected: their successors lower cache-read
-// prices, but not standard input/output prices. Explicit model IDs and
-// environment overrides let applications opt into those migrations separately.
+// Sonnet 5 preserves the default's existing native thinking options.
+// Fable 5.2 matched Fable 5 on the travel evaluations at a lower token cost.
 var modelAliases = map[string]string{
 	"default": "claude-sonnet-5",  // Balanced general-purpose tier
 	"fast":    "claude-haiku-5-5", // Lower-cost fast tier
 	"smart":   "claude-opus-5-5",  // Complex analysis and agentic work
-	"premium": "claude-fable-5",   // Premium tier
+	"premium": "claude-fable-5-2", // Premium tier
 	"code":    "claude-opus-5-5",  // Complex agentic coding
 	"vision":  "claude-opus-5-5",  // Image understanding
 }

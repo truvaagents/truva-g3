@@ -121,6 +121,8 @@ type AIResponse struct {
 	Model         string
 	Provider      string // Provider identifier (e.g., "openai", "openai.groq", "anthropic", "gemini", "bedrock")
 	Usage         TokenUsage
+	// ServiceTier is the processing tier reported by the provider, when available.
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // AIContentSource describes response provenance, not application success.

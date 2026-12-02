@@ -486,7 +486,7 @@ This agent requires at least one AI provider API key for AI-powered orchestratio
 
 | Provider | Get API Key | Notes |
 |----------|-------------|-------|
-| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | GPT-4o recommended |
+| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Uses the configured OpenAI model aliases |
 | **Anthropic** | [console.anthropic.com](https://console.anthropic.com/) | Claude models |
 | **OpenRouter** | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | Unified hosted-model routing |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | Fast inference, free tier |

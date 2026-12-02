@@ -662,7 +662,7 @@ The `AfterExecutionHook` is **observe-only** — it cannot mutate the results. T
 
 ## 10. Wiring Hooks into the Orchestrator
 
-Hooks are registered via `OrchestratorDependencies.PipelineHooks` when creating the orchestrator through the factory. They run in the order you register them.
+Pass application-owned hook implementations in `OrchestratorDependencies.PipelineHooks`. Hooks for the same stage run in registration order.
 
 ```go
 package main
@@ -672,15 +672,10 @@ import (
     "github.com/truvaagents/truva-g3/core"
 )
 
-func setupOrchestrator() (*orchestration.AIOrchestrator, error) {
-    // Create your hook implementations
-    embedder := embeddings.NewOpenAIEmbeddingClient(os.Getenv("OPENAI_API_KEY"))
-    convMemory := memory.NewRedisConversationMemory(redisClient)
-
-    ragHook := hooks.NewRAGHook(qdrantClient, embedder, "docs")
-    cacheHook := hooks.NewSemanticCacheHook(redisClient, embedder)
-    guardrails := hooks.NewGuardrailsHook()
-    analytics := hooks.NewAnalyticsHook(kafkaBrokers, "orchestrator-events")
+func setupOrchestrator(
+    discovery core.Discovery, aiClient core.AIClient, logger core.Logger, telemetry core.Telemetry,
+    cacheHook, ragHook, analytics, guardrails core.PipelineHook,
+) (*orchestration.AIOrchestrator, error) {
 
     config := orchestration.DefaultConfig()
     orch, err := orchestration.CreateOrchestrator(config, orchestration.OrchestratorDependencies{

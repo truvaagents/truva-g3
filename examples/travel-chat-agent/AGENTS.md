@@ -11,13 +11,13 @@ This is the recommended **first** example to run from a cold start. Its
 deploys **both this agent and the [chat-ui](../chat-ui/)** in one step.
 
 ```bash
-cp .env.example .env           # then set ONE provider key (quick-start: OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY / GEMINI_API_KEY)
+cp .env.example .env           # then set one provider key: OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY / GOOGLE_API_KEY
 ./setup.sh full-deploy         # cold start (~5–15 min first run)
 ```
 
-Those four are the quick-start keys; this agent's `setup.sh` also accepts
-DeepSeek, xAI, Mistral, Qwen, Together AI, and other OpenAI-compatible providers
-— see `.env.example` and [../../GETTING_STARTED.md](../../GETTING_STARTED.md) §6.
+Gemini also accepts `GEMINI_API_KEY`. For model pins, tier settings, and isolated
+rollouts, see [AI provider settings](README.md#ai-provider-settings). The
+`.env.example` file also lists the supported OpenAI-compatible credentials.
 
 Verbs: `full-deploy`, `deploy`, `rollout`, `rebuild`, `skills-check`, and
 `skills-sync`, plus `cleanup` / `cleanup-all` to tear down (this script happens

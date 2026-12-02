@@ -62,7 +62,7 @@ At least one AI provider API key is required for the agent's intelligent orchest
 
 | Provider | Get API Key | Notes |
 |----------|-------------|-------|
-| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | GPT-4o recommended |
+| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Uses the configured OpenAI model aliases |
 | **Anthropic** | [console.anthropic.com](https://console.anthropic.com/) | Claude models |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | Fast inference, free tier |
 
@@ -798,23 +798,27 @@ The `.env.example` file contains comprehensive documentation for all options inc
 
 ### OpenAI-Compatible Providers
 
-You can use any OpenAI-compatible API (DeepSeek, Together AI, xAI, Qwen, local Ollama, etc.) as a drop-in replacement for OpenAI.
+Use a registered provider's dedicated credentials when available. For a custom
+OpenAI-compatible gateway, set its URL and use model IDs that it serves. These
+examples use the `default`, `smart`, and `fast` aliases across different phases.
+Replace the corresponding assignments in your `.env`.
 
-**Option 1: Override OpenAI endpoint** (simplest)
+**Option 1: Configure an OpenAI-compatible endpoint**
 
 ```bash
-# Use DeepSeek as the "OpenAI" provider
-OPENAI_API_KEY=your-deepseek-api-key
-OPENAI_BASE_URL=https://api.deepseek.com/v1
-TRUVAG3_OPENAI_MODEL_DEFAULT=deepseek-chat
+# Example for a custom OpenAI-compatible endpoint
+OPENAI_API_KEY=your-endpoint-key
+OPENAI_BASE_URL=https://gateway.example.com/v1
+TRUVAG3_OPENAI_MODEL_DEFAULT=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_SMART=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_FAST=your-gateway-model-id
 ```
 
 **Option 2: Use dedicated environment variables**
 
 ```bash
-# DeepSeek
-DEEPSEEK_API_KEY=your-key
-DEEPSEEK_BASE_URL=https://api.deepseek.com  # optional, this is the default
+# OpenRouter
+OPENROUTER_API_KEY=your-key
 
 # xAI (Grok)
 XAI_API_KEY=your-key
@@ -825,7 +829,7 @@ TOGETHER_API_KEY=your-key
 # Qwen (Alibaba)
 QWEN_API_KEY=your-key
 
-# Ollama (local, no API key needed)
+# Ollama auto-detection requires a loopback server. In Kind, localhost is the agent pod.
 OLLAMA_BASE_URL=http://localhost:11434/v1
 ```
 

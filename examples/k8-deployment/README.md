@@ -1,6 +1,8 @@
 # TruvaG3 Kubernetes Infrastructure
 
-Welcome to your production-ready TruvaG3 infrastructure! This guide will walk you through deploying a complete Kubernetes setup that supports all TruvaG3 examples and applications. Think of this as the foundation that makes everything else work seamlessly.
+This directory contains the shared infrastructure for TruvaG3's local
+Kubernetes examples. For production, provision the corresponding storage,
+observability, and network services for your cluster.
 
 ## Table of Contents
 
@@ -72,8 +74,8 @@ That's exactly what this k8-deployment setup provides for your TruvaG3 applicati
 | **OTEL Collector** | `otel/opentelemetry-collector-contrib:latest` | Telemetry routing (traces, metrics, logs) | `otel-collector:4318` | None |
 | **OTEL Collector Logs** | `otel/opentelemetry-collector-contrib:latest` | Pod log collection (DaemonSet) | N/A (node-level) | None |
 | **Prometheus** | `prom/prometheus:latest` | Metrics storage and querying | `prometheus:9090` | 5Gi PVC |
-| **Jaeger** | `jaegertracing/jaeger:2.15.1` | Distributed tracing (v2, OTLP-native) | `jaeger-query:16686` | In-memory (30,000 traces) |
-| **Grafana** | `grafana/grafana:latest` | Visualization (Prometheus + Jaeger + Loki) | `grafana:80` | 2Gi PVC |
+| **Jaeger** | `jaegertracing/jaeger:2.15.1` | Distributed tracing (v2, OTLP-native) | `jaeger-query:80` | In-memory (30,000 traces) |
+| **Grafana** | `grafana/grafana:11.5.0` | Visualization (Prometheus + Jaeger + Loki) | `grafana:80` | 2Gi PVC |
 
 ### Pod Label Requirement for Observability
 
@@ -110,7 +112,7 @@ for the developer-facing contract.
 - Basic Kubernetes knowledge
 
 **For Server/Cloud Kubernetes:**
-- Running Kubernetes cluster (v1.20+)
+- A maintained Kubernetes version supported by your storage and networking providers
 - kubectl configured with cluster access
 - StorageClass available for persistent volumes
 - Ingress controller (recommended)
@@ -412,44 +414,32 @@ For production Kubernetes clusters (AWS EKS, Google GKE, Azure AKS, on-premises)
 
 ### Storage Requirements
 
-Ensure your cluster has a default StorageClass:
+Verify that a StorageClass is available for the example PVCs:
 
 ```bash
-# Check available StorageClasses
 kubectl get storageclass
-
-# If none exists, create one (example for AWS EBS)
-cat <<EOF | kubectl apply -f -
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: gp2-retain
-  annotations:
-    storageclass.kubernetes.io/is-default-class: "true"
-provisioner: kubernetes.io/aws-ebs
-parameters:
-  type: gp2
-  fsType: ext4
-reclaimPolicy: Retain
-allowVolumeExpansion: true
-EOF
 ```
+
+Configure the cluster's CSI driver and StorageClass, then choose that class
+explicitly or set a cluster default. For AWS EBS, use the provisioner
+installed by your EBS CSI deployment. [Kubernetes StorageClasses](https://kubernetes.io/docs/concepts/storage/storage-classes/#aws-ebs)
 
 ### Ingress Configuration (Recommended)
 
-For production access, set up ingress:
+The local Kind bundle still uses Ingress NGINX for its `*.localhost` routes.
+Kubernetes retired that controller in March 2026. For production access,
+configure a maintained Ingress or Gateway API implementation and apply your
+deployment's TLS and access controls. [Kubernetes retirement notice](https://kubernetes.io/blog/2026/04/22/kubernetes-v1-36-release/#ingress-nginx-retirement)
 
-```bash
-# Example Ingress for NGINX Ingress Controller
-cat <<EOF | kubectl apply -f -
+```yaml
+# Example Ingress. Choose the class and hostnames for your cluster.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: truvag3-infrastructure
   namespace: truvag3-examples
-  annotations:
-    nginx.ingress.kubernetes.io/rewrite-target: /
 spec:
+  ingressClassName: your-ingress-class
   rules:
   - host: prometheus.truvag3.local
     http:
@@ -470,7 +460,7 @@ spec:
           service:
             name: grafana
             port:
-              number: 3000
+              number: 80
   - host: jaeger.truvag3.local
     http:
       paths:
@@ -480,24 +470,21 @@ spec:
           service:
             name: jaeger-query
             port:
-              number: 16686
-EOF
+              number: 80
 ```
 
 ### Production Scaling
 
-Scale components based on your needs:
+For Redis/Valkey high availability, provision Sentinel or a cluster and
+configure each application for that topology. The local Redis Deployment has
+one standalone server and one PVC. Increasing its replicas does not configure
+replication or failover.
+[Redis topology configuration](../../docs/reference/ENVIRONMENT_VARIABLES_GUIDE.md#discovery-configuration)
 
-```bash
-# Scale Redis for high availability
-kubectl patch deployment redis -n truvag3-examples -p '{"spec":{"replicas":3}}'
-
-# Scale OTEL Collector for high throughput
-kubectl patch deployment otel-collector -n truvag3-examples -p '{"spec":{"replicas":2}}'
-
-# Scale Prometheus for reliability
-kubectl patch statefulset prometheus -n truvag3-examples -p '{"spec":{"replicas":2}}'
-```
+The bundled Prometheus Deployment uses one PVC. For availability, provision
+independent Prometheus replicas with separate storage and a query path that
+handles duplicate samples. Size the Collector separately for its ingestion
+load and pipeline configuration.
 
 ## Component Configuration Deep Dive
 
@@ -765,7 +752,7 @@ service:
 
 Grafana provides unified dashboards with three pre-provisioned datasources: Prometheus, Jaeger, and Loki. It is the single UI for metrics, traces, and logs with bidirectional correlation.
 
-**Image:** `grafana/grafana:latest` (currently 12.4.0)
+**Image:** `grafana/grafana:11.5.0`, as pinned in the bundled manifest.
 
 **Key Features:**
 - Three auto-provisioned datasources (Prometheus, Jaeger, Loki)
@@ -1253,7 +1240,7 @@ This infrastructure provides the foundation for running TruvaG3 applications at 
 ### What's Next?
 
 1. Deploy TruvaG3 applications using this infrastructure
-2. Explore the [Observability Stack](OBSERVABILITY.md) for monitoring and tracing setup
+2. Explore the [observability guide](OBSERVABILITY.md) for logs, metrics, and traces
 3. Check out example applications in other folders
 4. Set up custom dashboards and alerts
 

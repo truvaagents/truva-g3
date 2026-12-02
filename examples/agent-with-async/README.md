@@ -491,12 +491,12 @@ This agent requires at least one AI provider API key for AI-driven orchestration
 
 | Provider | Get API Key | Notes |
 |----------|-------------|-------|
-| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | GPT-4o recommended |
+| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Uses the configured OpenAI model aliases |
 | **Anthropic** | [console.anthropic.com](https://console.anthropic.com/) | Claude models |
 | **OpenRouter** | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | Unified hosted-model routing |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | Fast inference, free tier |
 | **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | Gemini models |
-| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com/) | Advanced reasoning |
+| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com/) | Built-in direct aliases name retired models. [Catalog notes](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases) |
 
 **Chain Client:** The agent uses Chain Client for automatic failover between AI providers. Configure multiple providers for higher availability.
 
@@ -909,19 +909,22 @@ The agent uses **Chain Client** for automatic failover between AI providers. You
 | **Anthropic** | `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com/) | Excellent reasoning |
 | **OpenRouter** | `OPENROUTER_API_KEY` | [openrouter.ai](https://openrouter.ai/settings/keys) | Unified hosted-model routing |
 | **Groq** | `GROQ_API_KEY` | [console.groq.com](https://console.groq.com/keys) | Ultra-fast, free tier available |
-| **Google Gemini** | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/apikey) | Good multimodal |
-| **DeepSeek** | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com/) | Advanced reasoning |
+| **Google Gemini** | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/apikey) | Text generation through the Gemini Developer API |
+| **DeepSeek** | `DEEPSEEK_API_KEY` | [platform.deepseek.com](https://platform.deepseek.com/) | Built-in direct aliases name retired models. [Catalog notes](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases) |
 
 **Auto-detected order**: OpenAI -> Anthropic -> OpenRouter -> Gemini -> Groq, followed by remaining configured compatible providers (configurable)
 
 **Model Aliases**: Use `TRUVAG3_{PROVIDER}_MODEL_DEFAULT` to override models without code changes:
 ```bash
-# Use cheaper models in development
-TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-4o-mini
-TRUVAG3_ANTHROPIC_MODEL_DEFAULT=claude-3-haiku-20240307
+# Example model overrides for this deployment
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6-luna
+TRUVAG3_ANTHROPIC_MODEL_DEFAULT=claude-haiku-5-5
 ```
 
-See [AI Module Documentation](../../ai/README.md) for full provider configuration details.
+In split deployment mode, explicit model variables in
+`k8-deployment-worker.yaml` take precedence over the ConfigMap on worker pods.
+Update those pins when you need the API and workers to use the same models.
+[AI Providers Setup Guide](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md)
 
 ---
 

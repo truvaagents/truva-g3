@@ -790,8 +790,9 @@ truvag3_create_secret() {
 
 # truvag3_create_configmap <configmap_name> <namespace> <env_file_path> [extra_vars...]
 #
-# Creates a K8s ConfigMap from a .env file. Redis data-node and Sentinel ACL
-# credentials and the embedding API key are always excluded, including from explicit extra_vars.
+# Creates a K8s ConfigMap from a .env file. Redis ACL credentials, the
+# embedding API key, and the scheduler receiver token are always excluded,
+# including from explicit extra_vars.
 # Eligible values include:
 #   - All TRUVAG3_* variables
 #   - Curated non-TRUVAG3 config variables (from TRUVAG3_CONFIG_INCLUDE_VARS)
@@ -850,10 +851,12 @@ truvag3_create_configmap() {
         key=$(echo "$key" | xargs)
         [[ -z "$key" ]] && continue
 
-        # The provider selector is setup-only. Redis ACL credentials belong in
-        # a Secret, including when a caller explicitly lists them as extras.
+        # The provider selector is setup-only. Credentials belong in a
+        # Secret, including when a caller explicitly lists them as extras.
         case "$key" in
-            TRUVAG3_SETUP_AI_PROVIDER|TRUVAG3_EMBEDDING_API_KEY|TRUVAG3_REDIS_USERNAME|TRUVAG3_REDIS_PASSWORD|TRUVAG3_REDIS_SENTINEL_USERNAME|TRUVAG3_REDIS_SENTINEL_PASSWORD) continue ;;
+            TRUVAG3_SETUP_AI_PROVIDER|TRUVAG3_EMBEDDING_API_KEY|TRUVAG3_SCHEDULE_RECEIVER_TOKEN|\
+            TRUVAG3_REDIS_USERNAME|TRUVAG3_REDIS_PASSWORD|\
+            TRUVAG3_REDIS_SENTINEL_USERNAME|TRUVAG3_REDIS_SENTINEL_PASSWORD) continue ;;
         esac
 
         # Include: TRUVAG3_* or in include_vars list

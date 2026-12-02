@@ -550,7 +550,7 @@ logger explicitly. Workers without a framework host need explicit logger setup.
 The code above uses `ai.NewChainClient()` for multi-provider failover. Key concepts:
 
 - **Provider aliases**: One-line identifiers (`"openai"`, `"anthropic"`, `"openai.groq"`, `"openai.ollama"`) that auto-resolve base URL + API key env var
-- **Model aliases**: Portable names (`"default"`, `"fast"`, `"smart"`, `"premium"`, `"code"`, `"vision"`) that resolve per provider. Override a mapping at runtime when needed: `TRUVAG3_OPENAI_MODEL_SMART=gpt-5.6-luna`
+- **Model aliases**: Portable names (`"default"`, `"fast"`, `"smart"`, `"premium"`, `"code"`, `"vision"`) that resolve per provider. Override a mapping at runtime when needed: `TRUVAG3_OPENAI_MODEL_SMART=gpt-6.2-sol`
 - **Explicit vs auto-detect chain**: Use `ai.WithProviderChain("openai", "anthropic")` for deterministic order, or omit for auto-detection from available API keys
 - **Reasoning-capable models**: Reasoning and visible output share the completion cap. Scaling profiles offer a configurable multiplier (default 3x), not a reserved reasoning allowance; follow provider guidance and measure truncation rather than coupling application code to a model family name
 
@@ -2343,6 +2343,10 @@ For the full story on scheduling -- architecture, delivery semantics, observabil
 
 ### go.mod
 
+Use Go **1.27.4 or newer** to build this source workspace, as required by
+`go.work`. The module declaration below mirrors the existing example modules'
+`go 1.27.3` directive; it does not lower the workspace toolchain requirement.
+
 The basic orchestration agent in this guide directly depends on four framework
 modules: `ai`, `core`, `orchestration`, and `telemetry`.
 
@@ -2396,10 +2400,11 @@ OPENAI_API_KEY=sk-...
 # Optional: Model alias overrides (pattern: TRUVAG3_{PROVIDER}_MODEL_{ALIAS})
 # These override the portable model aliases (default, fast, smart, premium, code, vision)
 # without requiring code changes. See AI_PROVIDERS_SETUP_GUIDE.md for full reference.
-# TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-5.6-terra
-# TRUVAG3_OPENAI_MODEL_FAST=gpt-5.6-luna
-# TRUVAG3_OPENAI_MODEL_SMART=gpt-5.6-sol
-# TRUVAG3_ANTHROPIC_MODEL_DEFAULT=claude-sonnet-5
+# TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.2-sol
+# TRUVAG3_OPENAI_MODEL_FAST=gpt-6-luna
+# TRUVAG3_OPENAI_MODEL_SMART=gpt-6.2-astra
+# TRUVAG3_ANTHROPIC_MODEL_DEFAULT=claude-sonnet-5-5
+# TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite
 
 # Telemetry
 APP_ENV=development
@@ -2704,6 +2709,10 @@ cluster and shared infrastructure already exist. Deploy required tools through
 their own setup scripts. After code/assets change, use `./setup.sh rebuild`;
 for configuration-only changes use `./setup.sh rollout`, where those verbs are
 supported. The setup scripts own image loading, manifests and rollout waits.
+
+The shared stack includes Redis, the OpenTelemetry Collector, and Jaeger.
+If you run an agent on your host and need a separate Redis instance, see
+[Standalone Redis](TOOL_DEVELOPMENT_GUIDE.md#standalone-redis).
 
 The requests below use the illustrative ingress `your-agent.localhost`;
 substitute the chosen example's actual ingress and registered routes. Offline

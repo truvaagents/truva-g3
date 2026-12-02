@@ -6,6 +6,7 @@ import (
 )
 
 func TestResolveModel(t *testing.T) {
+	t.Setenv("TRUVAG3_ANTHROPIC_MODEL_PREMIUM", "")
 	tests := []struct {
 		input    string
 		expected string
@@ -15,7 +16,8 @@ func TestResolveModel(t *testing.T) {
 		{"fast", "claude-haiku-5-5"},
 		{"code", "claude-opus-5-5"},
 		{"vision", "claude-opus-5-5"},
-		{"premium", "claude-fable-5"},
+		{"premium", "claude-fable-5-2"},
+		{"claude-fable-5", "claude-fable-5"},                     // Explicit previous-model pin
 		{"claude-opus-4-5-20251101", "claude-opus-4-5-20251101"}, // Pass-through
 		{"unknown-alias", "unknown-alias"},                       // Pass-through
 	}

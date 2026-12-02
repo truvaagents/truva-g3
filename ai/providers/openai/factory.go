@@ -62,7 +62,11 @@ func (f *Factory) Create(config *ai.AIConfig) core.AIClient {
 // CreateValidated creates a legacy client with error-capable configuration
 // validation.
 func (f *Factory) CreateValidated(config *ai.AIConfig) (core.AIClient, error) {
-	return f.createClient(config)
+	client, err := f.createClient(config)
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 // CreateRequestClient creates a request-capable OpenAI-compatible client with
@@ -100,7 +104,7 @@ func (f *Factory) createClient(config *ai.AIConfig) (*Client, error) {
 	// 1. Explicit config (highest priority)
 	// 2. Environment variables with provider-specific overrides
 	// 3. Hardcoded defaults (lowest priority)
-	apiKey, baseURL := f.resolveCredentials(config)
+	apiKey, baseURL, endpointAlias := f.resolveCredentials(config)
 	if err := validateOpenAIBaseURL(baseURL); err != nil {
 		return nil, err
 	}
@@ -115,19 +119,14 @@ func (f *Factory) createClient(config *ai.AIConfig) (*Client, error) {
 	// Note: Model alias resolution moved to request-time in GenerateResponse
 	// This enables Chain Client to pass portable aliases to all providers
 
-	logger.Info("OpenAI provider initialized", map[string]interface{}{
-		"operation":       "ai_provider_init",
-		"provider":        "openai",
-		"provider_alias":  config.ProviderAlias, // Phase 2: Log which alias is used
-		"custom_endpoint": isCustomOpenAIEndpoint(config.ProviderAlias, baseURL),
-		"has_api_key":     apiKey != "",
-		"timeout":         config.Timeout.String(),
-		"max_retries":     config.MaxRetries,
-		"model":           config.Model,
-	})
-
 	// Create the client with resolved configuration
-	client := NewClient(apiKey, baseURL, config.ProviderAlias, logger)
+	alias := config.ProviderAlias
+	if alias == "" && config.BaseURL == "" {
+		// The factory selected this provider's endpoint from its environment.
+		// Use the same provider's request contract and configuration defaults.
+		alias = endpointAlias
+	}
+	client := NewClient(apiKey, baseURL, alias, logger)
 	client.ReasoningContentFallback = config.ReasoningContentFallback
 	if config.SSEEventMaxBytes > 0 {
 		client.sseEventMaxBytes = config.SSEEventMaxBytes
@@ -212,8 +211,53 @@ func (f *Factory) createClient(config *ai.AIConfig) (*Client, error) {
 		}
 		client.defaultExtra = cloned.Extra
 	}
+	if client.getProviderName() == "openai" {
+		if err := configureNativeDefaults(client, config); err != nil {
+			return nil, err
+		}
+	}
 
+	logger.Info("OpenAI provider initialized", map[string]interface{}{
+		"operation":       "ai_provider_init",
+		"provider":        "openai",
+		"provider_alias":  client.getProviderName(),
+		"custom_endpoint": isCustomOpenAIEndpoint(client.getProviderName(), baseURL),
+		"has_api_key":     apiKey != "",
+		"timeout":         config.Timeout.String(),
+		"max_retries":     config.MaxRetries,
+		"model":           config.Model,
+	})
 	return client, nil
+}
+
+func configureNativeDefaults(client *Client, config *ai.AIConfig) error {
+	const effortEnv = "TRUVAG3_OPENAI_REASONING_EFFORT"
+	const tierEnv = "TRUVAG3_OPENAI_SERVICE_TIER"
+	envEffort := strings.TrimSpace(os.Getenv(effortEnv))
+	envTier := strings.TrimSpace(os.Getenv(tierEnv))
+	if envEffort != "" && !knownReasoningEffort(envEffort) {
+		return fmt.Errorf("%w: %s contains an unsupported effort", core.ErrInvalidConfiguration, effortEnv)
+	}
+	if envTier != "" && validateServiceTierValue(envTier) != nil {
+		return fmt.Errorf("%w: %s contains an unsupported tier", core.ErrInvalidConfiguration, tierEnv)
+	}
+	if config.ReasoningEffort != "" && !knownReasoningEffort(config.ReasoningEffort) {
+		return fmt.Errorf("%w: unsupported OpenAI client reasoning effort", core.ErrInvalidConfiguration)
+	}
+	if !config.ReasoningEffortSet && config.ReasoningEffort == "" {
+		client.ReasoningEffort = envEffort
+	}
+	if containsNonCanonicalKey(client.defaultExtra, "service_tier") {
+		return fmt.Errorf("%w: OpenAI client extras require the canonical service_tier field", core.ErrInvalidConfiguration)
+	}
+	if tier, explicit := client.defaultExtra["service_tier"]; explicit {
+		if err := validateServiceTierValue(tier); err != nil {
+			return fmt.Errorf("%w: OpenAI client extras: %w", core.ErrInvalidConfiguration, err)
+		}
+	} else if envTier != "" {
+		client.defaultExtra = providers.MergeAnyMaps(client.defaultExtra, map[string]interface{}{"service_tier": envTier})
+	}
+	return nil
 }
 
 func isCustomOpenAIEndpoint(alias, baseURL string) bool {
@@ -235,7 +279,7 @@ func isCustomOpenAIEndpoint(alias, baseURL string) bool {
 // 1. Explicit configuration (highest priority) - values passed directly in config
 // 2. Environment variable overrides (medium priority) - enables runtime flexibility
 // 3. Hardcoded defaults (lowest priority) - provides zero-config experience
-func (f *Factory) resolveCredentials(config *ai.AIConfig) (apiKey, baseURL string) {
+func (f *Factory) resolveCredentials(config *ai.AIConfig) (apiKey, baseURL, endpointAlias string) {
 	// Explicit alias path: look up subProviders table by alias
 	if config.ProviderAlias != "" {
 		for _, sp := range subProviders {
@@ -246,7 +290,7 @@ func (f *Factory) resolveCredentials(config *ai.AIConfig) (apiKey, baseURL strin
 					apiKey = firstNonEmpty(config.APIKey, os.Getenv(sp.EnvKey))
 				}
 				baseURL = firstNonEmpty(config.BaseURL, os.Getenv(sp.EnvBaseURL), sp.DefaultURL)
-				return apiKey, baseURL
+				return apiKey, baseURL, sp.Alias
 			}
 		}
 		// Unknown alias — log a warning and fall through to auto-detect.
@@ -272,19 +316,19 @@ func (f *Factory) resolveCredentials(config *ai.AIConfig) (apiKey, baseURL strin
 			if os.Getenv(sp.EnvBaseURL) != "" && isLocalServiceAvailable(firstNonEmpty(os.Getenv(sp.EnvBaseURL), sp.DefaultURL)+"/models") {
 				apiKey = config.APIKey
 				baseURL = firstNonEmpty(config.BaseURL, os.Getenv(sp.EnvBaseURL), sp.DefaultURL)
-				return apiKey, baseURL
+				return apiKey, baseURL, sp.Alias
 			}
 		} else if os.Getenv(sp.EnvKey) != "" {
 			apiKey = firstNonEmpty(config.APIKey, os.Getenv(sp.EnvKey))
 			baseURL = firstNonEmpty(config.BaseURL, os.Getenv(sp.EnvBaseURL), sp.DefaultURL)
-			return apiKey, baseURL
+			return apiKey, baseURL, sp.Alias
 		}
 	}
 
 	// Fallback: Use whatever was provided in config, or OpenAI defaults
 	apiKey = firstNonEmpty(config.APIKey, os.Getenv("OPENAI_API_KEY"))
 	baseURL = firstNonEmpty(config.BaseURL, os.Getenv("OPENAI_BASE_URL"), "https://api.openai.com/v1")
-	return apiKey, baseURL
+	return apiKey, baseURL, "openai"
 }
 
 // knownAliasNames returns all alias names from the subProviders table for diagnostics

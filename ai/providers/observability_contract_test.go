@@ -593,6 +593,133 @@ func TestBuiltInProviderObservationContract(t *testing.T) {
 	}
 }
 
+func TestClaudeStreamReportsCumulativeUsage(t *testing.T) {
+	logger := newObservationLogger()
+	tracing := &observationTelemetry{}
+	client := anthropic.NewClient("fixture", "", logger)
+	client.SetTelemetry(tracing)
+	client.HTTPClient = &http.Client{Transport: observationRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		events := []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":2679,"output_tokens":1,"cache_read_input_tokens":5000,"cache_creation_input_tokens":1000}}}`,
+			`{"type":"message_delta","usage":{"input_tokens":10682,"output_tokens":510,"cache_creation_input_tokens":2000}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`,
+			`{"type":"message_stop"}`,
+		}
+		return observationResponse(request, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n"), nil
+	})}
+	want := core.TokenUsage{PromptTokens: 17682, CompletionTokens: 510, TotalTokens: 18192}
+	var terminal *core.TokenUsage
+	result, err := client.Stream(t.Context(), core.NewAIRequest("fixture", ""), func(chunk core.StreamChunk) error {
+		terminal = chunk.Usage
+		return nil
+	})
+	if err != nil || terminal == nil || *terminal != want || result.Response.Usage != want {
+		t.Fatalf("terminal=%v result=%v error=%v", terminal, result, err)
+	}
+	if result.UsageDetails == nil || result.UsageDetails.CachedInputTokens != 5000 {
+		t.Fatalf("cached input details = %+v", result.UsageDetails)
+	}
+	logs := 0
+	for _, entry := range logger.store.entries {
+		if entry.fields["operation"] == "ai_response" {
+			logs++
+			if entry.fields["prompt_tokens"] != want.PromptTokens || entry.fields["completion_tokens"] != want.CompletionTokens || entry.fields["total_tokens"] != want.TotalTokens {
+				t.Errorf("response log usage = %v", entry.fields)
+			}
+		}
+	}
+	if logs != 1 || len(tracing.spans) == 0 {
+		t.Fatalf("response logs=%d spans=%d", logs, len(tracing.spans))
+	}
+	attrs := tracing.spans[0].attributes
+	if attrs["ai.prompt_tokens"] != want.PromptTokens || attrs["ai.completion_tokens"] != want.CompletionTokens || attrs["ai.total_tokens"] != want.TotalTokens {
+		t.Errorf("provider span usage = %v", attrs)
+	}
+}
+
+func TestOpenAIServiceTierObservationsAreBoundedAndProviderLocal(t *testing.T) {
+	const requestID = "service-tier-observation-request"
+	for _, tc := range []struct {
+		name, alias, tier, requested, want string
+		stream                             bool
+	}{
+		{"chat-reported-tier", "openai", "default", "fast", "default", false},
+		{"responses-reported-tier", "openai", "default", "ultrafast", "default", false},
+		{"responses-stream", "openai", "ultrafast", "ultrafast", "ultrafast", true},
+		{"unknown-chat-tier", "openai", "untrusted-tier", "fast", "", false},
+		{"unknown-responses-tier", "openai", "untrusted-tier", "ultrafast", "", true},
+		{"compatible-alias", "openai.together", "fast", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := newObservationLogger()
+			tracing := &observationTelemetry{}
+			client := openai.NewClient("synthetic", "https://endpoint.invalid/v1", tc.alias, logger)
+			client.SetLogger(logger)
+			client.SetTelemetry(tracing)
+			client.MaxRetries = 0
+			client.HTTPClient = &http.Client{Transport: observationRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+				body := `{"service_tier":"` + tc.tier + `","choices":[{"message":{"content":"exact answer"},"finish_reason":"stop"}]}`
+				if tc.requested == "ultrafast" {
+					body = `{"service_tier":"` + tc.tier + `","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"exact answer"}]}]}`
+					if tc.stream {
+						body = "data: {\"type\":\"response.completed\",\"response\":" + body + "}\n\n"
+					}
+				}
+				return observationResponse(request, body), nil
+			})}
+			options := &core.AIOptions{Model: "gpt-6.2-sol", MaxTokens: 32}
+			if tc.requested != "" {
+				options.Extra = map[string]interface{}{"service_tier": tc.requested}
+			}
+			ctx := telemetry.WithBaggage(t.Context(), "request_id", requestID)
+			var response *core.AIResponse
+			var err error
+			if tc.stream {
+				response, err = client.StreamResponse(ctx, "private prompt", options, func(core.StreamChunk) error { return nil })
+			} else {
+				response, err = client.GenerateResponse(ctx, "private prompt", options)
+			}
+			if err != nil || response == nil || response.Content != "exact answer" {
+				t.Fatalf("response=%#v error=%v", response, err)
+			}
+			if len(tracing.spans) != 2 {
+				t.Fatalf("span hierarchy = %#v", tracing.names)
+			}
+			for index, span := range tracing.spans {
+				want := interface{}(nil)
+				if index == 0 && tc.want != "" {
+					want = tc.want
+				}
+				if span.attributes["ai.service_tier"] != want || span.attributes["request_id"] != requestID || span.ended != 1 {
+					t.Fatalf("span %s attributes=%#v ended=%d", span.name, span.attributes, span.ended)
+				}
+			}
+			responseLogs := 0
+			for _, entry := range logger.store.entries {
+				want := interface{}(nil)
+				if entry.fields["operation"] == "ai_response" {
+					responseLogs++
+					if tc.want != "" {
+						want = tc.want
+					}
+					if !entry.contextual || entry.component != "framework/ai" || entry.fields["request_id"] != requestID {
+						t.Fatalf("response log lost framework correlation: %#v", entry)
+					}
+				}
+				if entry.fields["service_tier"] != want {
+					t.Fatalf("unexpected tier in log fields: %#v", entry.fields)
+				}
+			}
+			if responseLogs != 1 {
+				t.Fatalf("response log count = %d", responseLogs)
+			}
+			if telemetry.GetBaggage(ctx)["service_tier"] != "" {
+				t.Fatal("service tier became correlation baggage")
+			}
+		})
+	}
+}
+
 func TestOpenRouterResponseIdentityIsProviderLocalAndMetricIneligible(t *testing.T) {
 	const (
 		requestID         = "openrouter-observation-request"

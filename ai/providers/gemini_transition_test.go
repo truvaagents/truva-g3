@@ -1,6 +1,7 @@
 package providers_test
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -103,5 +104,58 @@ func TestRegisteredGeminiUsesRequestAwareClientAndChainContracts(t *testing.T) {
 	if result == nil || result.Response == nil || result.Response.Content != "ok" ||
 		result.RequestReport == nil || result.RequestReport.Fingerprint != chainFingerprint {
 		t.Fatalf("Gemini chain result = %#v", result)
+	}
+}
+
+func TestGeminiPromptBlockDoesNotFailOver(t *testing.T) {
+	const block = `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":17,"totalTokenCount":17}}`
+	for _, tc := range []struct {
+		name    string
+		payload string
+		stream  bool
+		wantErr error
+	}{
+		{"buffered", block, false, nil},
+		{"streamed", "data: " + block + "\n\n", true, nil},
+		{"interrupted after block", "data: " + block + "\n\ndata: {\n\n", true, core.ErrStreamPartiallyCompleted},
+		{"interrupted after candidate safety finish", "data: " +
+			`{"candidates":[{"index":0,"finishReason":"SAFETY"}],"usageMetadata":{"totalTokenCount":17}}` +
+			"\n\ndata: {\n\n", true, core.ErrStreamPartiallyCompleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &http.Client{Transport: geminiTransitionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.payload)), Request: r}, nil
+			})}
+			fallback := &http.Client{Transport: geminiTransitionRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("fallback received a prompt already blocked by Gemini")
+				return nil, nil
+			})}
+			chain, err := ai.NewChain(
+				ai.ProviderEntry("primary", "gemini", ai.WithAPIKey("fixture"), ai.WithMaxRetries(0), ai.WithHTTPClient(primary)),
+				ai.ProviderEntry("fallback", "gemini", ai.WithAPIKey("fixture"), ai.WithMaxRetries(0), ai.WithHTTPClient(fallback)),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := core.NewAIRequest("fixture", "")
+			var result *core.AIResult
+			if tc.stream {
+				result, err = chain.Stream(t.Context(), request, func(chunk core.StreamChunk) error {
+					if tc.wantErr != nil {
+						t.Fatal("interrupted stream emitted a successful terminal callback")
+					}
+					if chunk.FinishReason != "SAFETY" || chunk.Usage == nil || chunk.Usage.TotalTokens != 17 {
+						t.Errorf("terminal chunk: %+v", chunk)
+					}
+					return nil
+				})
+			} else {
+				result, err = chain.Generate(t.Context(), request)
+			}
+			if !errors.Is(err, tc.wantErr) || result == nil || result.Response == nil ||
+				result.Response.Content != "" || result.Response.FinishReason != "SAFETY" || result.Response.Usage.TotalTokens != 17 {
+				t.Fatalf("result=%+v error=%v", result, err)
+			}
+		})
 	}
 }

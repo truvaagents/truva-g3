@@ -2762,17 +2762,17 @@ the following bounded completion facts:
 |---|---|
 | `ai.response.content_source` | `final`, `reasoning_fallback`, or `mixed` when reported; otherwise `unknown` |
 | `ai.response.finish_reported` | Whether the aggregate response has a nonempty `FinishReason` |
-| `ai.response.token_limit_reached` | True only for an aggregate finish reason exactly equal to `length` or `max_tokens` |
+| `ai.response.token_limit_reached` | True for `length`, `max_tokens`, `max_output_tokens`, or Gemini `MAX_TOKENS` |
 | `ai.response.content_bytes` | Byte length of `AIResponse.Content`, not characters or tokens |
 | `ai.response.reasoning_bytes` | Byte length of the separate `AIResponse.ReasoningContent` channel |
 
-The current stock OpenAI-wire adapters populate aggregate completion facts.
-Native Anthropic, Gemini and Bedrock adapters currently leave those aggregate
-fields unset, although their terminal streaming chunks can carry a finish
-reason. Custom adapters can populate the core fields too. An unreported finish
-reason therefore yields `finish_reported=false` and `token_limit_reached=false`;
-that is missing evidence, not proof that output was complete. If there is no
-response, these response attributes are not emitted.
+Provider spans can record `ai.service_tier` for a recognized served tier.
+Claude provider spans can also record `ai.speed` from the response usage.
+These properties come from provider responses and remain outside metric labels.
+OpenAI-wire, Gemini, and Claude adapters populate aggregate completion facts.
+Use the provider's finish value to distinguish completion, refusal and output
+limits. An unreported finish reason yields `finish_reported=false`. When the
+call has no response, the logical span omits these response attributes.
 
 Exact finish text and separate reasoning are preserved in opt-in LLM debug
 records. The logical AI spans above use bounded flags, not raw reasoning or

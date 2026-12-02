@@ -33,6 +33,16 @@ and [shared memory](#shared-memory).
 
 > `TRUVAG3_MICRO_RESOLUTION_MAX_TOKENS` / `TRUVAG3_MICRO_RESOLUTION_MODEL` are **shared**: they govern both micro-resolution and Layer 4 semantic retry (contextual re-resolution). The base **defaults differ** — micro-resolution is 2000 tokens, semantic retry is 1000 — but setting either env var (or `WithMicroResolutionAIOptions`) overrides **both**. There is no separate `TRUVAG3_SEMANTIC_RETRY_MAX_TOKENS`; raise the micro-resolution token limit if a semantic-retry response is being truncated. `TRUVAG3_SEMANTIC_RETRY_MAX_ATTEMPTS` (see Retry Budgets) controls retry *count*, not output tokens.
 
+| Gemini 4 model | Buffered REST output ceiling | Streaming output ceiling |
+|---|---:|---:|
+| Argon, Carbon | 32,768 | 65,536 |
+| Hydrogen, Neon | 65,536 | 65,536 |
+
+Operator and per-call budgets still apply below these ceilings. The adapter
+validates the final wire limit. Claude thinking shares the request's
+`max_tokens` cap. [Gemini output limits](https://aistudio.google.com/docs/long-decode?generate-content=true) ·
+[Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort)
+
 ## AI Request Policy, Routing, and Construction
 
 | What | Default / Limit | Environment | Programmatic Override |
@@ -112,14 +122,16 @@ and [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/usergu
 
 | Surface / family | Enforced behavior |
 |---|---|
-| Direct Anthropic and Vertex Claude: Haiku 5.5, Opus 4.7/4.8/5 (including 5.5), Sonnet 5, Fable 5, Mythos 5, Mythos Preview | Built-in policy omits `temperature`, `top_p`, and `top_k`; Haiku 4.5 pins retain sampling |
+| Direct Anthropic and Vertex Claude: Haiku 5.5, Opus 4.7/4.8/5/5.5, Sonnet 5/5.5, Fable 5/5.2, Mythos 5 and Mythos Preview | Built-in policy omits `temperature`, `top_p`, and `top_k`. Haiku 4.5 pins retain sampling. |
 | Azure OpenAI v1 reasoning families | Uses `max_completion_tokens`, top-level `reasoning_effort`, and reasoning-restricted sampling |
 | Azure OpenAI classic | Ordinary `max_tokens` profile only; reasoning-family requests are rejected because no classic reasoning contract is verified |
-| Stock OpenAI reasoning families | Uses `max_completion_tokens`; multiplier 3 for active effective effort or reviewed model-default reasoning (exact IDs below) |
-| Native OpenAI GPT-6 family, including GPT-6.1 Sol | Efforts `low`, `medium`, `high`, `xhigh`, `max`; `none` only for original GPT-6 Sol and GPT-6 Luna, not GPT-6.1 Sol. Active/default reasoning rejects sampling/logprob and native Chat Completions tool controls after policy |
+| Stock OpenAI reasoning families | Chat Completions uses `max_completion_tokens`. Ultrafast uses `max_output_tokens`. Both use multiplier 3 for active effective effort or reviewed model-default reasoning |
+| Native GPT-6.2 Sol/Astra | 128,000-token reviewed output ceiling. The adapter rejects Flex and rejects `message.output_text.logprobs` in a Responses `include` list after request policy. |
+| Gemini GenerateContent | Thinking levels and processing tiers depend on the resolved model. Check `FinishReason` before parsing capped JSON output. |
+| Native OpenAI GPT-6 families | Efforts `low`, `medium`, `high`, `xhigh`, `max`. Original GPT-6 Sol, GPT-6 Luna and GPT-6.1 Terra also accept `none`. Active/default reasoning rejects sampling/logprob and native Chat Completions tool controls after policy |
 | Exact OpenRouter `openai/gpt-6-luna` | Built-in temperature removal; Compatible reports adaptation, Strict requires acknowledgement for explicit values. Exact model row declares JSON object/schema and OpenAI-style reasoning |
 | Exact OpenRouter `openai/gpt-6.1-sol` | JSON object/schema and OpenAI-style reasoning; scoped temperature removal with the same Compatible/Strict semantics. Final validation accepts `low`, `medium`, `high`, `xhigh`, `max` or omitted effort; rejects `none`, noncanonical keys and remaining sampling/logprob controls. Supported active effort uses the configured multiplier; native tool restrictions are not copied to this routed contract |
-| Exact OpenRouter DeepSeek v4.1 Flash / GLM 5.3 Flash | JSON object supported by adapter capability rows; schema and reasoning style not declared |
+| Exact OpenRouter DeepSeek V4.1 Flash, GLM 5.3, and GLM 5.3 Flash | The adapter declares JSON object support only. |
 | `openai.ollama` non-reasoning models | Retains `max_tokens` and ordinary sampling; nested reasoning effort is emitted only when effort is set |
 
 Compatible policy mode reports built-in adjustments. Strict mode rejects a
@@ -149,19 +161,22 @@ conflicts involving inherited effort. Application policy may remove a conflict.
 The token multiplier defaults to **3×**; explicit **1×** keeps output caps exact.
 `TRUVAG3_AI_REASONING_TOKEN_MULTIPLIER` supplies the default unless a positive code
 option overrides it. Invalid explicit environment values or negative code values
-fail construction. Explicit
-scaling applies only to a scaling reasoning profile
-with effective nonempty effort other than `none`, including client/chain
-defaults inherited by calls that supply no effort. Reviewed exact native GPT-6
-Astra/Sol/Luna/GPT-6.1 Sol and routed Luna/Sol defaults also scale with absent
-effort, without adding a wire effort. Unknown defaults and `none` remain exact. Explicit request-aware
-`OmitAIParameter[string]()` also suppresses inherited effort and its multiplier;
-it leaves upstream default reasoning in control rather than requesting `none`.
-The OpenAI-compatible adapter uses a reviewed **128000** output-token capacity
-for exact native GPT-5.6 Sol/GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed GPT-5.6 Luna/
-GPT-6 Luna/GPT-6.1 Sol IDs. GPT-5.6 rows add capacity only, not default reasoning.
+fail construction. Profiles that support scaling apply the multiplier when a
+call sets or inherits an active effort. They also apply it when the exact
+model has a reviewed active default and the caller leaves effort unset.
+`OmitAIParameter[string]()` clears inherited effort, keeps the configured
+token budget, and lets the provider choose its effort.
+
+The adapter enforces a **128,000-token output ceiling** on these exact models:
+
+- Native OpenAI GPT-5.6 Sol, GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and
+  Terra, and GPT-6.2 Sol and Astra.
+- OpenRouter `openai/gpt-5.6-luna`, `openai/gpt-6-luna`, and `openai/gpt-6.1-sol`.
+
+The GPT-5.6 entries specify a ceiling only. The other listed models also
+receive headroom for their default reasoning effort.
 Added headroom for an in-capacity base is bounded in both policy modes:
-50000 × 3 → 128000, including Strict. Over-cap caller bases are clamped with a
+50,000 × 3 is capped at 128,000, including in Strict mode. Over-cap caller bases are clamped with a
 built-in report adjustment in Compatible mode; Strict rejects an unacknowledged
 explicit change. Final capacity validation also applies after application patches.
 This is provider capability data, not an operator-adjustable budget. Other models/variants remain unknown;

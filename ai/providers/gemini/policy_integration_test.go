@@ -43,7 +43,7 @@ func TestFactoryWiresGeminiApplicationRulesMiddlewareAndRequestPatches(t *testin
 		},
 	}
 	requestClient, err := (&Factory{}).CreateRequestClient(
-		&ai.AIConfig{APIKey: "key", Model: "gemini-2.5-flash"},
+		&ai.AIConfig{APIKey: "key", Model: "gemini-2.5-flash-lite"},
 		ai.ProviderIntegrationConfig{
 			RequestRules: []core.AIProviderPatch{{
 				Name: "application-top-p", Version: "1",
@@ -59,7 +59,7 @@ func TestFactoryWiresGeminiApplicationRulesMiddlewareAndRequestPatches(t *testin
 	}
 	client := requestClient.(*Client)
 	request := core.NewAIRequest("hello", "application-policy")
-	request.Generation.Model = "gemini-2.5-flash"
+	request.Generation.Model = "gemini-2.5-flash-lite"
 	request.Patches = []core.AIProviderPatch{{
 		Name: "request-top-p", Version: "1",
 		Selector: core.AIProviderSelector{Provider: "gemini"},
@@ -141,7 +141,7 @@ func TestGeminiPoliciesRejectProtectedAndWrongSurfaceMutations(t *testing.T) {
 		Name: "interactions-only", Version: "1",
 		Selector: core.AIProviderSelector{Provider: "gemini", Surface: "interactions"},
 		Remove:   []string{"/generation_config/temperature"},
-	}}, nil, requestpolicy.CompatibilityCompatible)
+	}}, nil, requestpolicy.CompatibilityCompatible, true)
 	if err != nil {
 		t.Fatalf("create nonmatching policy: %v", err)
 	}
@@ -154,10 +154,41 @@ func TestGeminiPoliciesRejectProtectedAndWrongSurfaceMutations(t *testing.T) {
 	}
 }
 
+func TestGeminiDefaultModelOverrideChangesFingerprint(t *testing.T) {
+	t.Setenv("TRUVAG3_GEMINI_MODEL_DEFAULT", "")
+	client := NewClient("fixture-key", "", &core.NoOpLogger{})
+	request := core.NewAIRequest("hello", "default-model")
+	neon, stable := client.RequestFingerprint(t.Context(), request)
+	if !stable || neon == "" {
+		t.Fatal("Neon default has no stable fingerprint")
+	}
+
+	t.Setenv("TRUVAG3_GEMINI_MODEL_DEFAULT", "gemini-3.5-flash-lite")
+	for _, model := range []string{"", "gemini-2.5-flash"} {
+		request.Generation.Model = model
+		invocation, err := client.prepareInvocation(t.Context(), request, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := model
+		if want == "" {
+			want = "gemini-3.5-flash-lite"
+		}
+		report := invocation.Request.Report
+		if report.ResolvedModel != want || !report.Stable || report.Fingerprint == neon {
+			t.Fatalf("model=%q report=%#v; want %s and a distinct stable fingerprint", model, report, want)
+		}
+		fingerprint, ok := client.RequestFingerprint(t.Context(), request)
+		if !ok || fingerprint != report.Fingerprint {
+			t.Fatalf("model=%q preflight did not match the request report", model)
+		}
+	}
+}
+
 func TestGeminiFingerprintIdentityIncludesOnlyContractDimensions(t *testing.T) {
 	client := NewClient("secret-key", "", &core.NoOpLogger{})
 	base := core.NewAIRequest("prompt one", "planning")
-	base.Generation.Model = "gemini-2.5-flash"
+	base.Generation.Model = "gemini-2.5-flash-lite"
 	base.Generation.Temperature = core.SetAIParameter(float32(0.2))
 	base.Patches = []core.AIProviderPatch{{
 		Name: "policy", Version: "1",
@@ -173,7 +204,7 @@ func TestGeminiFingerprintIdentityIncludesOnlyContractDimensions(t *testing.T) {
 	}
 
 	valueOnly := core.NewAIRequest("different secret prompt", "planning")
-	valueOnly.Generation.Model = "gemini-2.5-flash"
+	valueOnly.Generation.Model = "gemini-2.5-flash-lite"
 	valueOnly.Generation.Temperature = core.SetAIParameter(float32(1.4))
 	valueOnly.Patches = []core.AIProviderPatch{{
 		Name: "policy", Version: "1",
@@ -212,7 +243,7 @@ func TestGeminiFingerprintIdentityIncludesOnlyContractDimensions(t *testing.T) {
 	}
 
 	unstable := NewClient("key", "", &core.NoOpLogger{})
-	engine, err := newRequestPolicyEngineWithIntegration(nil, []requestpolicy.RequestMiddleware{&unstableGeminiTestMiddleware{}}, requestpolicy.CompatibilityCompatible)
+	engine, err := newRequestPolicyEngineWithIntegration(nil, []requestpolicy.RequestMiddleware{&unstableGeminiTestMiddleware{}}, requestpolicy.CompatibilityCompatible, true)
 	if err != nil {
 		t.Fatalf("create unstable policy: %v", err)
 	}

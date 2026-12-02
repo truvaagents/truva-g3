@@ -95,7 +95,7 @@ cd ../system-utilities-tool && ./setup.sh deploy && cd ../devops-chat-agent
 
 **What you need to do separately:**
 - Deploy tools using each tool's setup script (Step 3 above).
-- Deploy the Chat UI if you want the web interface — on a fresh cluster run `cd ../chat-ui && ./setup.sh` (no arg = build + load image into Kind + apply manifest). `./setup.sh deploy` alone only re-applies the manifest and will leave the pod stuck pulling a missing image; use `./setup.sh rebuild` to refresh after code changes. Alternatively, running `cd ../travel-chat-agent && ./setup.sh full-deploy` first deploys `chat-ui` into the same cluster; then `chat.localhost/devops.html` and `chat.localhost/hitl.html` resolve.
+- To add the web interface to a DevOps-only cluster, run `cd ../chat-ui && ./setup.sh rebuild`. This builds and loads the image before applying the manifest. The travel quickstart already deploys the UI when it runs on the same cluster.
 
 Once complete, access the application at:
 
@@ -552,27 +552,31 @@ The `.env.example` file contains comprehensive documentation for all options inc
 - **Shared Memory** - Vector DB + embedding endpoint for Phase 2 knowledge retention
 - **Telemetry Configuration** - Environment profiles and OTLP endpoints
 
-At minimum, set one AI provider API key (the variables are already uncommented in `.env.example`).
+Set a provider key in `.env`. Uncomment its entry if needed.
 
 ### OpenAI-Compatible Providers
 
-You can use any OpenAI-compatible API (DeepSeek, Together AI, xAI, Qwen, local Ollama, etc.) as a drop-in replacement for OpenAI.
+Use a registered provider's dedicated credentials when available. For a custom
+OpenAI-compatible gateway, set its URL and use model IDs that it serves. These
+examples use the `default`, `smart`, and `fast` aliases across different phases.
+Replace the corresponding assignments in your `.env`.
 
-**Option 1: Override OpenAI endpoint** (simplest)
+**Option 1: Configure an OpenAI-compatible endpoint**
 
 ```bash
-# Use DeepSeek as the "OpenAI" provider
-OPENAI_API_KEY=your-deepseek-api-key
-OPENAI_BASE_URL=https://api.deepseek.com/v1
-TRUVAG3_OPENAI_MODEL_DEFAULT=deepseek-chat
+# Example for a custom OpenAI-compatible endpoint
+OPENAI_API_KEY=your-endpoint-key
+OPENAI_BASE_URL=https://gateway.example.com/v1
+TRUVAG3_OPENAI_MODEL_DEFAULT=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_SMART=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_FAST=your-gateway-model-id
 ```
 
 **Option 2: Use dedicated environment variables**
 
 ```bash
-# DeepSeek
-DEEPSEEK_API_KEY=your-key
-DEEPSEEK_BASE_URL=https://api.deepseek.com  # optional, this is the default
+# OpenRouter
+OPENROUTER_API_KEY=your-key
 
 # xAI (Grok)
 XAI_API_KEY=your-key
@@ -583,7 +587,7 @@ TOGETHER_API_KEY=your-key
 # Qwen (Alibaba)
 QWEN_API_KEY=your-key
 
-# Ollama (local, no API key needed)
+# Ollama auto-detection requires a loopback server. In Kind, localhost is the agent pod.
 OLLAMA_BASE_URL=http://localhost:11434/v1
 ```
 
