@@ -41,11 +41,12 @@ type SafetyRating struct {
 
 // UsageMetadata represents token usage information
 type UsageMetadata struct {
-	PromptTokenCount        int `json:"promptTokenCount"`
-	CandidatesTokenCount    int `json:"candidatesTokenCount"`
-	TotalTokenCount         int `json:"totalTokenCount"`
-	CachedContentTokenCount int `json:"cachedContentTokenCount"`
-	ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+	PromptTokenCount        int    `json:"promptTokenCount"`
+	CandidatesTokenCount    int    `json:"candidatesTokenCount"`
+	TotalTokenCount         int    `json:"totalTokenCount"`
+	CachedContentTokenCount int    `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      int    `json:"thoughtsTokenCount"`
+	ServiceTier             string `json:"serviceTier,omitempty"`
 }
 
 // StreamChunk represents a streaming response chunk from Gemini API
@@ -64,19 +65,18 @@ type StreamCandidate struct {
 
 // modelAliases maps portable names to Gemini model IDs.
 // These aliases enable portable model names across providers when using Chain Client.
-// Updated August 2026 with Gemini 2.5 and 3 family models.
 //
 // Source: https://ai.google.dev/gemini-api/docs/models/gemini
 //
 // The full dated GenerateContent coverage inventory lives in capabilities.go;
 // aliases are a smaller, independent set of portable product choices.
 var modelAliases = map[string]string{
-	"default": "gemini-2.5-flash",       // Best price-performance for general use
+	"default": "gemini-4-neon",          // General use
 	"fast":    "gemini-3.5-flash-lite",  // Current latency/cost-oriented replacement
 	"smart":   "gemini-3.1-pro-preview", // Current advanced reasoning model
 	"premium": "gemini-3.1-pro-preview", // Highest-tier current catalog choice
 	"code":    "gemini-3.1-pro-preview", // Current advanced reasoning model
-	"vision":  "gemini-2.5-flash",       // Good vision + speed balance
+	"vision":  "gemini-3.5-flash-lite",  // Verified image extraction
 }
 
 // resolveModel returns the actual model name for an alias.

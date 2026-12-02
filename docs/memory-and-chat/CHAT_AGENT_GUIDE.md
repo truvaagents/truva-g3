@@ -613,7 +613,9 @@ Orchestration is how the AI figures out what tools to use and in what order. Whe
 
 ### Setting Up the Orchestrator
 
-The orchestrator needs several components configured:
+This example shows the core orchestration configuration. The travel chat
+agent also wires in its skill registry, memory hooks, and conversation
+compaction. [Travel agent implementation](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/chat_agent.go)
 
 ```go
 func (t *TravelChatAgent) InitializeOrchestrator(discovery core.Discovery) error {
@@ -621,11 +623,15 @@ func (t *TravelChatAgent) InitializeOrchestrator(discovery core.Discovery) error
     defer t.mu.Unlock()
 
     // === CONFIGURATION ===
-    config := orchestration.DefaultConfig()
+    resolved, err := orchestration.ResolveOrchestratorConfig(orchestration.ConfigResolution{
+        Environment: orchestration.EnvironmentCompatible,
+    })
+    if err != nil {
+        return fmt.Errorf("resolve orchestrator configuration: %w", err)
+    }
+    config := resolved.Config
 
-    // ModeAutonomous: AI decides which tools to use
-    // ModeDirected: You specify exactly which tools
-    // ModeHybrid: AI suggests, you approve
+    // Label AI-driven requests for metrics and logs.
     config.RoutingMode = orchestration.ModeAutonomous
 
     // StrategyLLM: Use AI to synthesize final response from tool results
@@ -639,8 +645,8 @@ func (t *TravelChatAgent) InitializeOrchestrator(discovery core.Discovery) error
     // === TIMEOUTS ===
     // These are important! AI calls can be slow.
     // If a tool takes too long, you don't want to hang forever.
-    config.ExecutionOptions.TotalTimeout = 5 * time.Minute  // Overall limit
-    config.ExecutionOptions.StepTimeout = 120 * time.Second // Added to HITL timeout for delegated orchestrator calls
+    config.ExecutionOptions.TotalTimeout = 5 * time.Minute  // Baseline timeout for outbound calls
+    config.ExecutionOptions.StepTimeout = 120 * time.Second // Added to the HITL timeout for delegated orchestrators
 
     // === DOMAIN-SPECIFIC CONFIGURATION ===
     // Help the AI understand your domain's data types

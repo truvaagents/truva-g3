@@ -24,6 +24,8 @@ const (
 	// DefaultSurfaceVersion is the versioned identity of the stock chat
 	// completions adapter.
 	DefaultSurfaceVersion = "openai-chat-completions-v2"
+	// ResponsesSurfaceVersion identifies native OpenAI HTTP text Responses drafts.
+	ResponsesSurfaceVersion = "openai-http-responses-v4"
 	// DefaultReasoningTokenMultiplier leaves room for reasoning as well as an
 	// answer on scaling profiles. Explicit 1 keeps the configured budget exact.
 	DefaultReasoningTokenMultiplier = 3
@@ -51,7 +53,10 @@ type ProfiledCodec interface {
 // Config controls wire-level behavior that differs among OpenAI-compatible
 // deployments. Its zero value retains the stock OpenAI defaults.
 type Config struct {
-	SurfaceVersion           string
+	SurfaceVersion string
+	// ResponsesAPI selects the stateless HTTP Responses protocol. SurfaceVersion
+	// alone remains an opaque adapter identity for existing Chat Completions codecs.
+	ResponsesAPI             bool
 	ReasoningTokenMultiplier int
 	DefaultReasoningEffort   string
 	ForceReasoningObject     bool
@@ -66,6 +71,7 @@ type Config struct {
 
 type codec struct {
 	surfaceVersion           string
+	responsesAPI             bool
 	reasoningTokenMultiplier int
 	defaultReasoningEffort   string
 	forceReasoningObject     bool
@@ -106,6 +112,7 @@ func newConfiguredCodec(config Config) (*codec, error) {
 	}
 	return &codec{
 		surfaceVersion:           version,
+		responsesAPI:             config.ResponsesAPI,
 		reasoningTokenMultiplier: multiplier,
 		defaultReasoningEffort:   config.DefaultReasoningEffort,
 		forceReasoningObject:     config.ForceReasoningObject,
@@ -121,18 +128,20 @@ func (c *codec) SurfaceVersion() string { return c.surfaceVersion }
 // selectors and reports to carry a non-default alias.
 type Draft struct {
 	*requestpolicy.Document
-	surfaceVersion  string
-	profileIdentity string
-	semanticModel   string
-	wireModel       string
-	modelField      ModelFieldMode
-	tokenLimit      TokenLimitField
-	reasoningStyle  ReasoningEffortStyle
-	sampling        SamplingPolicy
-	stream          bool
-	explicit        map[string]struct{}
-	adjustments     []core.AIRequestAdjustment
-	headerConflicts []string
+	surfaceVersion    string
+	responsesAPI      bool
+	profileIdentity   string
+	unversionedFormat bool
+	semanticModel     string
+	wireModel         string
+	modelField        ModelFieldMode
+	tokenLimit        TokenLimitField
+	reasoningStyle    ReasoningEffortStyle
+	sampling          SamplingPolicy
+	stream            bool
+	explicit          map[string]struct{}
+	adjustments       []core.AIRequestAdjustment
+	headerConflicts   []string
 }
 
 // BindIdentity supplies the provider-owned selector and report identity while
@@ -151,9 +160,9 @@ func (d *Draft) BindIdentity(provider, providerAlias string) error {
 		Info:                 info,
 		Body:                 d.Body(),
 		Headers:              d.Headers(),
-		ProtectedPaths:       protectedPaths(),
+		ProtectedPaths:       d.protectedPaths(),
 		ProtectedHeaders:     protectedHeaders(d.stream),
-		CaseInsensitivePaths: caseInsensitivePaths(),
+		CaseInsensitivePaths: d.caseInsensitivePaths(),
 	})
 	if err != nil {
 		return fmt.Errorf("bind OpenAI wire draft identity: %w", err)
@@ -187,11 +196,19 @@ func (d *Draft) HasExplicitIntent(path string) bool {
 }
 
 // PolicyFingerprintIdentity supplies the versioned codec identity.
-func (d *Draft) PolicyFingerprintIdentity() string { return d.profileIdentity }
+func (d *Draft) PolicyFingerprintIdentity() string {
+	if d.unversionedFormat {
+		return ""
+	}
+	return d.profileIdentity
+}
 
 // EffectiveGenerationPaths maps provider-local wire fields to the sanitized
 // provider-neutral request report.
 func (d *Draft) EffectiveGenerationPaths() (string, string) {
+	if d.responsesAPI {
+		return "/temperature", "/max_output_tokens"
+	}
 	return "/temperature", tokenLimitPath(d.tokenLimit)
 }
 
@@ -199,6 +216,9 @@ func (d *Draft) EffectiveGenerationPaths() (string, string) {
 func (d *Draft) Validate() error {
 	if d == nil || d.Document == nil {
 		return errors.New("OpenAI wire draft is nil")
+	}
+	if d.responsesAPI {
+		return d.validateResponses()
 	}
 	model, modelPresent := d.Get("/model")
 	switch d.modelField {
@@ -304,6 +324,9 @@ func (c *codec) BuildDraftWithProfile(request *core.AIRequest, profile RequestPr
 	}
 	if err := profile.Validate(); err != nil {
 		return nil, err
+	}
+	if c.responsesAPI && (profile.ModelField != ModelFieldRequired || profile.ReasoningEffort == ReasoningEffortTopLevel) {
+		return nil, errors.New("responses profile requires a body model and supports only nested reasoning")
 	}
 	request, err := core.CloneAIRequest(request)
 	if err != nil {
@@ -495,6 +518,17 @@ func (c *codec) BuildDraftWithProfile(request *core.AIRequest, profile RequestPr
 		if omit.path == "" {
 			continue
 		}
+		if c.responsesAPI && omit.path == "/reasoning" {
+			reasoning := foldedStringMap(body, "reasoning")
+			if removeKeyFold(reasoning, "effort") {
+				removeKeyFold(body, "reasoning")
+				if len(reasoning) > 0 {
+					body["reasoning"] = reasoning
+				}
+				adjustments = append(adjustments, portableOmitAdjustment("/reasoning/effort"))
+			}
+			continue
+		}
 		if removeKeyFold(body, strings.TrimPrefix(omit.path, "/")) {
 			adjustments = append(adjustments, portableOmitAdjustment(omit.path))
 		}
@@ -525,6 +559,7 @@ func (c *codec) BuildDraftWithProfile(request *core.AIRequest, profile RequestPr
 	draft := &Draft{
 		Document:        document,
 		surfaceVersion:  c.surfaceVersion,
+		responsesAPI:    c.responsesAPI,
 		profileIdentity: profileFingerprintIdentity(c.surfaceVersion, profile) + fmt.Sprintf(":completion-v2:fallback=%t", c.reasoningContentFallback),
 		semanticModel:   profile.SemanticModel,
 		wireModel:       profile.WireModel,
@@ -554,6 +589,11 @@ func (c *codec) BuildDraftWithProfile(request *core.AIRequest, profile RequestPr
 		// with an additional marker specific to explicit omission.
 		draft.profileIdentity += ":reasoning-omission-v1"
 	}
+	if c.responsesAPI {
+		if err := draft.convertToResponses(request.Generation); err != nil {
+			return nil, err
+		}
+	}
 	if err := draft.Validate(); err != nil {
 		return nil, fmt.Errorf("validate OpenAI wire draft: %w", err)
 	}
@@ -575,7 +615,7 @@ func (c *codec) Encode(draft *Draft) ([]byte, error) {
 	if draft == nil {
 		return nil, errors.New("OpenAI wire draft is nil")
 	}
-	if draft.surfaceVersion != c.surfaceVersion {
+	if draft.surfaceVersion != c.surfaceVersion || draft.responsesAPI != c.responsesAPI {
 		return nil, errors.New("OpenAI wire draft belongs to a different codec surface")
 	}
 	if err := draft.Validate(); err != nil {
@@ -618,6 +658,9 @@ func (c *codec) Decode(response io.Reader) (*core.AIResult, error) {
 	if response == nil {
 		return nil, errors.New("OpenAI wire response reader is nil")
 	}
+	if c.responsesAPI {
+		return c.decodeResponses(response)
+	}
 	var decoded responseEnvelope
 	reader := &responseDecodeReader{reader: response}
 	if err := json.NewDecoder(reader).Decode(&decoded); err != nil {
@@ -642,6 +685,7 @@ func (c *codec) Decode(response io.Reader) (*core.AIResult, error) {
 	result := resultFor(content, decoded.Model, decoded.Usage)
 	result.Response.ReasoningContent = choice.Message.ReasoningContent
 	result.Response.FinishReason = choice.FinishReason
+	result.Response.ServiceTier = openaimodel.ServiceTier(decoded.ServiceTier)
 	result.Response.ContentSource = source
 	if choice.Error != nil || strings.EqualFold(strings.TrimSpace(choice.FinishReason), "error") {
 		return result, endpointErrorOrUnmapped(choice.Error)
@@ -656,6 +700,9 @@ func (c *codec) DecodeStream(response io.Reader, callback core.StreamCallback) (
 	if callback == nil {
 		return nil, errors.New("OpenAI wire stream callback is nil")
 	}
+	if c.responsesAPI {
+		return c.decodeResponsesStream(response, callback)
+	}
 	parser := newSSEParser(response, c.maxSSEEventBytes)
 	var content strings.Builder
 	var reasoning strings.Builder
@@ -663,6 +710,7 @@ func (c *codec) DecodeStream(response io.Reader, callback core.StreamCallback) (
 	var model string
 	var usage usage
 	var finishReason string
+	var serviceTier string
 	chunkIndex := 0
 	terminal := false
 	// Any delivered channel prevents replay after a stream failure, including
@@ -672,6 +720,7 @@ func (c *codec) DecodeStream(response io.Reader, callback core.StreamCallback) (
 		result := resultFor(content.String(), model, usage)
 		result.Response.ReasoningContent = reasoning.String()
 		result.Response.FinishReason = finishReason
+		result.Response.ServiceTier = serviceTier
 		result.Response.ContentSource = core.AIContentSourceFinal
 		if fallbackSeen {
 			result.Response.ContentSource = core.AIContentSourceReasoningFallback
@@ -707,6 +756,9 @@ func (c *codec) DecodeStream(response io.Reader, callback core.StreamCallback) (
 		}
 		if model == "" && chunk.Model != "" {
 			model = chunk.Model
+		}
+		if tier := openaimodel.ServiceTier(chunk.ServiceTier); tier != "" {
+			serviceTier = tier
 		}
 		if chunk.Usage != nil {
 			usage = *chunk.Usage
@@ -1179,10 +1231,11 @@ func validatePositiveInteger(path string, value interface{}) error {
 }
 
 type responseEnvelope struct {
-	Model   string             `json:"model"`
-	Choices []responseChoice   `json:"choices"`
-	Usage   usage              `json:"usage"`
-	Error   *wireErrorEnvelope `json:"error,omitempty"`
+	ServiceTier string             `json:"service_tier,omitempty"`
+	Model       string             `json:"model"`
+	Choices     []responseChoice   `json:"choices"`
+	Usage       usage              `json:"usage"`
+	Error       *wireErrorEnvelope `json:"error,omitempty"`
 }
 
 type responseChoice struct {
@@ -1195,10 +1248,11 @@ type responseChoice struct {
 }
 
 type streamEnvelope struct {
-	Model   string             `json:"model"`
-	Choices []streamChoice     `json:"choices"`
-	Usage   *usage             `json:"usage,omitempty"`
-	Error   *wireErrorEnvelope `json:"error,omitempty"`
+	ServiceTier string             `json:"service_tier,omitempty"`
+	Model       string             `json:"model"`
+	Choices     []streamChoice     `json:"choices"`
+	Usage       *usage             `json:"usage,omitempty"`
+	Error       *wireErrorEnvelope `json:"error,omitempty"`
 }
 
 type streamChoice struct {

@@ -153,9 +153,9 @@ spec:
         - name: TRUVAG3_OPENAI_MODEL_SMART
           value: "gpt-4o-mini"
         - name: TRUVAG3_ANTHROPIC_MODEL_DEFAULT
-          value: "claude-3-haiku-20240307"
+          value: "claude-haiku-5-5"
         - name: TRUVAG3_ANTHROPIC_MODEL_SMART
-          value: "claude-3-haiku-20240307"
+          value: "claude-haiku-5-5"
 
         # Resource limits (workers are CPU/memory intensive)
         resources:

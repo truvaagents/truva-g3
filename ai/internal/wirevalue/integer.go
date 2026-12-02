@@ -1,4 +1,4 @@
-// Package wirevalue reads numeric wire values without rewriting caller-owned data.
+// Package wirevalue reads JSON wire values without rewriting caller-owned data.
 package wirevalue
 
 import (

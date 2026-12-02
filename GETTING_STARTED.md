@@ -32,6 +32,10 @@ TruvaG3 is a Kubernetes-native framework for building AI agents and tools. Compo
 
 TruvaG3 is designed to run on Kubernetes. For local development, we use [Kind](https://kind.sigs.k8s.io/) (Kubernetes in Docker).
 
+The included Kind setup uses the legacy ingress-nginx controller for local
+`*.localhost` routes. For production routing, use a maintained controller or
+Gateway API implementation. [Kubernetes retirement notice](https://kubernetes.io/blog/2026/04/22/kubernetes-v1-36-release/#ingress-nginx-retirement)
+
 Agent Skills are optional and disabled by default. The travel, DevOps, QA, and
 event-driven agents demonstrate them. Their setup scripts discover packages at
 `skills/packages/<namespace>/<name>.json`, validate and conditionally publish
@@ -50,15 +54,13 @@ before enabling skills in your own agent.
 
 ### Required Software
 
-> **Go version**: every framework module declares `go 1.27.3`, so building
-> from source needs Go 1.27.3+. With Go's toolchain auto-upgrade (default since
-> Go 1.21), an older Go install can fetch the required toolchain on first build — but some
-> controlled environments disable auto-upgrade, so installing a current Go
-> directly is the simplest path.
+> The source workspace requires **Go 1.27.4 or later**. With automatic
+> toolchain selection enabled, Go can download the required version on the
+> first build. Otherwise, install a compatible version directly.
 
 **macOS:**
 ```bash
-# Go (needs ≥1.27.3 to build the framework)
+# Go (needs ≥1.27.4 to build the workspace)
 brew install go
 go version
 
@@ -69,29 +71,18 @@ brew install --cask docker
 brew install kind kubectl jq
 ```
 
-**Linux (Ubuntu/Debian):**
+**Linux (Ubuntu/Debian):** Choose the Go, Kind, and kubectl downloads for your
+CPU architecture. Use a kubectl release within one minor version of the Kind
+cluster's Kubernetes version. [Go downloads](https://go.dev/dl/) ·
+[Kind installation](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) ·
+[kubectl installation](https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/)
+
 ```bash
-# Go (use 1.27.3 or a reviewed newer release)
-GO_VERSION=1.27.3
-wget "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
-sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf "go${GO_VERSION}.linux-amd64.tar.gz"
-echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-source ~/.bashrc
-
-# Docker and jq (used by skill package verification)
-sudo apt update && sudo apt install -y docker.io jq
+# For a Linux host using Docker Engine
+sudo apt update && sudo apt install -y docker.io jq curl
 sudo systemctl start docker && sudo systemctl enable docker
-sudo usermod -aG docker $USER
+sudo usermod -aG docker "$USER"
 # Log out and back in
-
-# Kind
-curl -Lo ./kind https://kind.sigs.k8s.io/download/v0.20.0/kind-linux-amd64
-chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
-
-# kubectl
-curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-chmod +x kubectl && sudo mv kubectl /usr/local/bin/
 ```
 
 **Windows (via WSL2 + Ubuntu 24.04 — supported path):**
@@ -121,9 +112,11 @@ docker info --format '{{.OperatingSystem}} {{.ServerVersion}}'
 
 If this prints `Docker Engine` or `Ubuntu` instead of `Docker Desktop`, a WSL-native Docker installation is shadowing the integration — an unsupported configuration. Do not install Docker Engine inside Ubuntu; rely on Docker Desktop's WSL integration for the runtime.
 
-Then follow the **Linux** prerequisites above (Go, kind, kubectl); `docker` itself already works in the Ubuntu shell via the WSL integration.
+Use the Linux download links above for Go, Kind, and kubectl. Install `jq` and
+`curl` inside Ubuntu with `sudo apt update && sudo apt install -y jq curl`.
 
-> **Paste Linux commands into the Ubuntu shell — not into PowerShell.** PowerShell aliases `curl` to `Invoke-WebRequest` and pre-evaluates `$(...)`, which breaks the `kubectl` install line (and similar). Use PowerShell only for `wsl --install` and `winget install Docker.DockerDesktop`; everything after that runs in Ubuntu. See [WINDOWS_TROUBLESHOOTING — Linux commands fail when run from PowerShell](docs/reference/WINDOWS_TROUBLESHOOTING.md#linux-commands-fail-when-run-from-powershell).
+> Run the PowerShell blocks above on Windows. Run the Linux installation and
+> example commands in the Ubuntu shell. [Windows shell troubleshooting](docs/reference/WINDOWS_TROUBLESHOOTING.md#linux-commands-fail-when-run-from-powershell)
 
 Clone the repo into the WSL filesystem (`~/truva-g3`) rather than `/mnt/c/...` — the WSL ext4 is noticeably faster and avoids permission and CRLF line-ending issues. The same goes for `.env` files: create and edit them inside Ubuntu, not in a Windows editor copied across — Windows line endings will fail `setup.sh` with `$'\r': command not found`. See [WINDOWS_TROUBLESHOOTING — CRLF line-ending errors](docs/reference/WINDOWS_TROUBLESHOOTING.md#crlf-line-ending-errors).
 
@@ -165,7 +158,7 @@ KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster
 ### Verify Your Setup
 
 ```bash
-go version          # Should show go1.27+ (or earlier with toolchain auto-upgrade)
+go version          # Run in the repository to check the selected toolchain (1.27.4 or later)
 docker --version    # Should show Docker version (or: podman --version)
 kind --version      # Should show Kind version
 kubectl version --client
@@ -258,10 +251,10 @@ cd truva-g3/examples/travel-chat-agent
 > will start, but every chat request will fail at the LLM call.** The agent
 > uses the LLM both to plan tool calls and to synthesize the final answer.
 > The fastest path is a cloud API key (table below — Groq has a free tier).
-> If you'd rather stay fully local, point the agent at a [local Ollama
-> instance](docs/building/AI_PROVIDERS_SETUP_GUIDE.md#scenario-1-local-development-with-ollama)
-> instead — no API key needed, but you'll need to install Ollama and pull a
-> model that fits your machine.
+> For local generation, Ollama auto-detection requires a server reachable at
+> a loopback address from the agent process. In Kind, that means the agent
+> pod's loopback interface. An Ollama server on your laptop is reachable at
+> `localhost` when you run the agent on the laptop. [Local Ollama setup](docs/building/AI_PROVIDERS_SETUP_GUIDE.md#scenario-1-local-development-with-ollama)
 
 ```bash
 cp .env.example .env
@@ -275,13 +268,27 @@ Open `.env` and set **one** of the following:
 | Anthropic | `ANTHROPIC_API_KEY=sk-ant-...` | No |
 | OpenRouter | `OPENROUTER_API_KEY=...` | Route-dependent; no built-in `free` alias |
 | Groq | `GROQ_API_KEY=gsk-...` | **Yes** — quick to start |
-| Google Gemini | `GOOGLE_API_KEY=...` | Yes (limited) |
+| Google Gemini | `GOOGLE_API_KEY=...` | Model-dependent. The built-in Gemini 4 Neon default requires paid API access. |
 
-For Gemini, use a current Google AI Studio **auth key**. The provider also
-accepts `GEMINI_API_KEY`, but `GOOGLE_API_KEY` wins when both are set. Google
-already rejects unrestricted Standard keys and will reject every Standard key
-in September 2026; see the
-[Gemini API-key guide](https://ai.google.dev/gemini-api/docs/api-key).
+For Gemini, create an authorization key in Google AI Studio. To select
+Flash-Lite, put these settings in the travel agent's `.env`.
+
+```dotenv
+GOOGLE_API_KEY=your-ai-studio-key
+TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite
+TRUVAG3_GEMINI_REASONING_EFFORT=low
+TRUVAG3_GEMINI_SERVICE_TIER=standard
+```
+
+`GOOGLE_API_KEY` takes precedence over `GEMINI_API_KEY`. Check your project's
+model access. [Gemini API keys](https://aistudio.google.com/docs/api-key) ·
+[Flash-Lite model](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
+
+The travel agent's `.env.example` pins the OpenAI `default`, `smart`, and
+`fast` aliases. To try GPT-6.2, replace the three assignments in your
+`.env` using the example in the travel guide. If you enable Ultrafast, also
+check any phase-specific model overrides. Claude uses Sonnet 5 by default and Opus 5.5 for
+`smart`, `code`, and `vision`. [Travel agent provider settings](examples/travel-chat-agent/README.md#ai-provider-settings)
 
 OpenRouter auto-detects immediately after Anthropic. Its built-in `default` is
 `deepseek/deepseek-v4.1-flash`, and `smart` is `z-ai/glm-5.3`. Set
@@ -432,9 +439,8 @@ below or from the travel quickstart).
 
 These six tools (plus `scheduled-executor`, the internal coordinator that
 drains `scheduler-tool`'s queue and dispatches due tasks to target agents)
-all talk to in-cluster services only — no external API keys. The trailing
-`chat-ui` deploy makes the dashboard at http://chat.localhost available;
-it's idempotent if the travel quickstart already deployed it:
+all use in-cluster services. The final command builds the chat UI image,
+loads it into Kind, and deploys the frontend.
 
 ```bash
 cd ../devops-tool                && ./setup.sh deploy && cd -
@@ -444,7 +450,7 @@ cd ../system-utilities-tool      && ./setup.sh deploy && cd -
 cd ../scheduler-tool             && ./setup.sh deploy && cd -
 cd ../scheduled-executor         && ./setup.sh deploy && cd -   # consumer side of scheduler-tool
 cd ../agentic-memory-tool        && ./setup.sh deploy && cd -
-cd ../chat-ui                    && ./setup.sh deploy && cd -   # frontend
+cd ../chat-ui                    && ./setup.sh rebuild && cd -  # frontend
 ```
 
 | Tool | What it does | Talks to |
@@ -581,13 +587,12 @@ typically exposed via ingress to the host.
 | Example | URL | Description |
 |---------|-----|-------------|
 | [chat-ui](examples/chat-ui/) | http://chat.localhost | Web interface for chat agents |
-| [registry-viewer-app](examples/registry-viewer-app/) | (ClusterIP) | Visualize services in the Redis registry |
+| [registry-viewer-app](examples/registry-viewer-app/) | http://registry.localhost | Inspect services, executions, and skills |
 
-Neither app has its own `full-deploy` — both are deployed automatically as
-part of any agent's `full-deploy`:
+The two apps have different deployment entry points:
 
-- **chat-ui** is built and deployed alongside the agent (e.g.
-  `travel-chat-agent`'s setup.sh handles both images).
+- **chat-ui** is built and deployed by the travel agent's `full-deploy`.
+  Follow the DevOps quickstart to deploy it separately on a DevOps-only cluster.
 - **registry-viewer-app** is deployed by `truvag3_setup_infra` (the shared
   infrastructure setup), so it comes up with Redis, Grafana, etc. on the
   first agent's `full-deploy`.
@@ -595,8 +600,9 @@ part of any agent's `full-deploy`:
 To rebuild either standalone:
 
 ```bash
-cd ../chat-ui && ./setup.sh deploy
-cd ../registry-viewer-app && ./setup.sh rebuild   # rebuild only re-rolls the image
+# From the repository root, with shared infrastructure running
+(cd examples/chat-ui && ./setup.sh rebuild)
+(cd examples/registry-viewer-app && ./setup.sh rebuild)
 ```
 
 ### Running Other Examples
@@ -604,8 +610,8 @@ cd ../registry-viewer-app && ./setup.sh rebuild   # rebuild only re-rolls the im
 ```bash
 cd examples/<example-name>
 
-# Configure API keys / config (auto-bootstrapped from .env.example if missing)
-cp .env.example .env            # if you want to edit before deploying
+# If the example ships an environment template, copy it once and edit it.
+cp .env.example .env
 
 # Full local deployment from scratch — cluster + infra + this example
 ./setup.sh full-deploy
@@ -613,15 +619,16 @@ cp .env.example .env            # if you want to edit before deploying
 # Deploy to an existing cluster (cluster + infra already up)
 ./setup.sh deploy
 
-# Common commands (run `./setup.sh` with no args to see the full list per example)
+# List the example's supported commands
+./setup.sh help
+
+# Common commands, where listed by help
 ./setup.sh logs          # Follow logs
 ./setup.sh rollout       # Restart the deployment to pick up .env / config changes
 ./setup.sh rebuild       # Rebuild Docker image with --no-cache and redeploy
 ./setup.sh status        # Check deployment status (most examples)
 
-# Removing a deployment — verb varies:
-./setup.sh cleanup       # Used by agents (travel-chat-agent, devops-chat-agent, etc.)
-./setup.sh clean         # Used by tools (currency-tool, weather-tool-v2, etc.)
+# For removal, use the cleanup verb listed by the example's help.
 ```
 
 > **Heads-up: `deploy` vs `rollout` after editing `.env`.** Both commands
@@ -636,9 +643,8 @@ cp .env.example .env            # if you want to edit before deploying
 >   the image tag is still `:latest`, Kubernetes will not roll the
 >   deployment, and the running pods keep their old env values.
 >
-> If you only edited `.env` (no code change), use **`./setup.sh rollout`** —
-> it works consistently across both agents and tools by regenerating the
-> Secret/ConfigMap and forcing a pod restart.
+> For an `.env`-only edit, use **`./setup.sh rollout`** on examples that list
+> it in their help. It applies the new configuration and restarts the pods.
 
 ---
 
@@ -755,16 +761,16 @@ Two helpers, intended for different audiences:
 | Helper | Allowed Headers | When to use |
 |--------|-----------------|-------------|
 | `core.WithCORS(origins, credentials)` | `Content-Type`, `Authorization` only | Server-to-server (agent ↔ tool, internal API) |
-| `core.WithCORSDefaults()` | `*` (any header) — also sets origins `*`, credentials, all methods | Anything called from a **browser** (chat UIs, dashboards, SSE streams sending custom headers) |
+| `core.WithCORSDefaults()` | Sends a wildcard allow-headers value and permits any origin | Local browser-facing examples |
 
-If a browser sends `Accept`, `X-Requested-With`, or any custom header (most
-SSE/streaming UIs do), the strict default of `WithCORS(...)` will reject the
-preflight and the browser will fail with `Failed to connect to backend`.
-
-For browser-facing components, prefer:
+When a cross-origin request needs a preflight, the browser checks the requested
+headers against the server's response. Production deployments should set
+explicit origins and headers through the framework CORS configuration, including
+any custom headers the web client uses.
+[CORS configuration](docs/reference/ENVIRONMENT_VARIABLES_GUIDE.md#cors-configuration)
 
 ```go
-core.WithCORSDefaults(), // browser UI needs more than Content-Type + Authorization
+core.WithCORSDefaults(), // permissive local development configuration
 ```
 
 ### Resilience Options
@@ -839,14 +845,15 @@ framework, err := core.NewFramework(component,
 ### Core Configuration
 
 ```bash
-# Required
-REDIS_URL=redis://localhost:6379  # Redis connection for discovery
-PORT=8080                         # HTTP server port
-
-# Recommended
-NAMESPACE=default                 # K8s namespace for service discovery
-DEV_MODE=true                     # Enable development mode
+REDIS_URL=redis://localhost:6379   # Standalone Redis for discovery
+TRUVAG3_PORT=8080                  # Framework HTTP server port
+TRUVAG3_NAMESPACE=default          # Component's discovery namespace
+TRUVAG3_DEV_MODE=true              # Local development mode
 ```
+
+Many example binaries read their own `PORT`, `NAMESPACE`, or `DEV_MODE` values
+and pass options to the framework. Follow the example's `.env.example` for
+those settings. `TRUVAG3_REDIS_NAMESPACE` selects the Redis deployment keyspace.
 
 ### AI Providers (set one)
 

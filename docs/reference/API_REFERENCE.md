@@ -1,6 +1,9 @@
 # API Reference
 
-A comprehensive guide to TruvaG3's APIs with practical examples and best practices.
+This reference describes the source checkout. Native OpenAI Ultrafast, the
+Gemini Neon default, Claude effort/Fast controls, and `AIResponse.ServiceTier`
+were added after `ai/v0.6.2`. Use the matching checkout modules for these
+examples. [AI release notes](https://github.com/truvaagents/truva-g3/blob/main/ai/CHANGELOG.md)
 
 
 ## Quick Navigation
@@ -2570,20 +2573,22 @@ this built-in table. `LogInheritedEffortOmitted(ctx, logger, providerAlias, mode
 is an adapter-authoring Debug diagnostic; the adapter separately records the
 adjustment. It emits no degraded-translation event or warning metric.
 
-Native OpenAI's GPT-6 family, including `gpt-6.1-sol` and its hyphen-suffixed
-variants/snapshots, uses `low`, `medium`, `high`, `xhigh` or `max`. Only original GPT-6 Sol
-and GPT-6 Luna also allow `none`; GPT-6 Astra and GPT-6.1 Sol reject it.
+Native OpenAI's GPT-6 family uses `low`, `medium`, `high`, `xhigh` or `max`.
+Original GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra also allow `none`. GPT-6
+Astra, GPT-6.1 Sol, and GPT-6.2 Sol/Astra use active reasoning.
 Leaving effort unset inherits the client/chain default, if any.
 Explicit `OmitAIParameter[string]()` suppresses
 that inheritance and the wire effort field; the provider chooses its default.
 Inherited active effort activates reasoning-token scaling on profiles that
 enable it; explicit omission does not.
 Active/default reasoning rejects sampling/logprob controls and native
-Chat Completions tools after application policy; original GPT-6 Sol/GPT-6 Luna
-with `none` can use the non-reasoning Chat Completions tool path. GPT-6.1 Sol
-native tools require a Responses API adapter, which this inclusion does not add.
-These restrictions are native-route contracts, not rules automatically applied
-to every compatible endpoint.
+Chat Completions tools after application policy. Original GPT-6 Sol and Luna
+with `none` can use the non-reasoning Chat Completions tool path. The native
+Ultrafast Responses adapter handles buffered and streamed text and JSON.
+Its GPT-6.2 draft rejects `message.output_text.logprobs` in `include` after
+application policy. Tool lifecycles on Responses require an application-owned
+integration. Compatible endpoints use their own contracts.
+[OpenAI processing controls](../building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing)
 
 Exact OpenRouter `deepseek/deepseek-v4.1-flash`, `z-ai/glm-5.3-flash` and
 `z-ai/glm-5.3` rows
@@ -2616,7 +2621,8 @@ omission on the presence-aware API when appropriate. Native tool restrictions
 are not copied to this routed guard; OpenRouter owns its upstream translation.
 Supported OpenRouter portable effort now activates the configured reasoning
 multiplier, as native scaling profiles do. Reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol
+GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6
+Luna/GPT-6 Luna/GPT-6.1 Sol
 have a 128000-token output ceiling. Added headroom for a valid base is bounded
 before policy; over-cap base budgets retain Compatible/Strict handling. The
 GPT-5.6 capacity entries add no default-reasoning inference. Unknown model/route
@@ -2666,9 +2672,9 @@ did not supply a positive `WithTimeout`. Bedrock uses this contract to declare
 a 60-minute standalone default. Auto-detected clients and framework-managed
 chain entries retain 300 seconds; caller-owned `ClientEntry` values remain
 untouched. The reusable
-`ai/providerkit/openaiwire` package supplies the OpenAI chat-completions draft,
-encode, decode, and stream-decode contract without owning credentials, routing,
-retries, provider identity, or telemetry.
+`ai/providerkit/openaiwire` package supplies the Chat Completions and
+explicit HTTP Responses draft, encode, decode, and stream-decode contracts.
+Provider adapters own credentials, routing, retries, identity, and telemetry.
 
 #### Compatible response and codec contracts
 
@@ -2696,6 +2702,7 @@ type AIResponse struct {
     Model            string
     Provider         string
     Usage            TokenUsage
+    ServiceTier      string          `json:"service_tier,omitempty"`
 }
 
 type AIContentSource string
@@ -2853,7 +2860,8 @@ the encoded numeric representation remains unchanged. Strings, fractions,
 non-finite values and out-of-range integers fail before dispatch.
 
 `IsReasoningModel`, `BuildDraft` and `BuildRequestBody` recognize `gpt-6` and
-`gpt-6-*`, plus `gpt-6.1-sol` and its hyphen-suffixed variants/snapshots. Recognition is
+`gpt-6-*`, plus `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-sol` and
+`gpt-6.2-astra` and their hyphen-suffixed variants. Recognition is
 case-insensitive and does not include unrelated `gpt-6.1-*`, `gpt-6.10-*`,
 `gpt-60` or vendor-prefixed names. The compatibility helpers select reasoning
 token/budget and sampling wire handling; they do not independently provide every native adapter model-contract
@@ -3072,42 +3080,72 @@ credential source; it does not have a separate provider alias.
   default where that provider supports environment configuration
 
 **Example - Using Alternative Providers:**
+Each constructor below is an alternative. Link the OpenAI provider package with
+`_ "github.com/truvaagents/truva-g3/ai/providers/openai"`; credentials come from
+the selected provider's environment variables. Alias comments describe built-in
+values before environment overrides.
+
 ```go
-// Use DeepSeek's reasoning model
-client, _ := ai.NewClient(
-    ai.WithProviderAlias("openai.deepseek"),
-    ai.WithModel("smart"),  // Resolves to "deepseek-reasoner"
+// OpenRouter: "smart" defaults to "z-ai/glm-5.3".
+client, err := ai.NewClient(
+    ai.WithProviderAlias("openai.openrouter"),
+    ai.WithModel("smart"),
 )
+if err != nil {
+    return err
+}
+```
 
-// Use Groq for fast inference
-client, _ := ai.NewClient(
+```go
+// Groq: "fast" defaults to "llama-3.1-8b-instant".
+client, err := ai.NewClient(
     ai.WithProviderAlias("openai.groq"),
-    ai.WithModel("fast"),   // Resolves to "llama-3.1-8b-instant"
+    ai.WithModel("fast"),
 )
+if err != nil {
+    return err
+}
+```
 
-// Use Together AI with explicit model
-client, _ := ai.NewClient(
+```go
+// Together AI with an exact model ID.
+client, err := ai.NewClient(
     ai.WithProviderAlias("openai.together"),
-    ai.WithModel("deepseek-ai/DeepSeek-V4-Flash-0731"), // Explicit model name
+    ai.WithModel("deepseek-ai/DeepSeek-V4-Flash-0731"),
 )
+if err != nil {
+    return err
+}
+```
 
-// Use OpenRouter with a concrete default model
-client, _ := ai.NewClient(
+```go
+// An exact OpenRouter model, followed by a per-call override.
+client, err := ai.NewClient(
     ai.WithProviderAlias("openai.openrouter"),
     ai.WithModel("openai/gpt-5.6-sol"),
 )
-
-// Retain the environment-overridable fast alias. This resolves
-// TRUVAG3_OPENROUTER_MODEL_FAST first, then the built-in fast model.
-fastClient, _ := ai.NewClient(
-    ai.WithProviderAlias("openai.openrouter"),
-    ai.WithModel("fast"),
-)
-
-// Override the constructor default for one call with an exact OpenRouter slug.
+if err != nil {
+    return err
+}
 response, err := client.GenerateResponse(ctx, prompt, &core.AIOptions{
     Model: "moonshotai/kimi-k3",
 })
+if err != nil {
+    return err
+}
+fmt.Println(response.Content)
+```
+
+```go
+// Retain the environment-overridable fast alias.
+// TRUVAG3_OPENROUTER_MODEL_FAST takes precedence over the built-in fast model.
+fastClient, err := ai.NewClient(
+    ai.WithProviderAlias("openai.openrouter"),
+    ai.WithModel("fast"),
+)
+if err != nil {
+    return err
+}
 ```
 
 For OpenRouter, constructor and per-call model selections accept `default`,
@@ -3158,7 +3196,7 @@ accepted by every entry.
 - `"fast"` - Quick responses for simple queries
 - `"code"` - Optimized for code generation
 - `"vision"` - Multimodal/vision capabilities (if available)
-- `"default"` - Provider's recommended default
+- `"default"` - Framework's built-in general-purpose choice for the provider
 
 **Model alias resolution examples** (snapshot — see [ai/providers/openai/models.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/openai/models.go) for the canonical mapping):
 
@@ -3177,31 +3215,48 @@ pins retain precedence. Fast selection does not change effort or token budgets.
 Azure/shared-catalog resolvers also receive Luna for the `fast` semantic model.
 
 Anthropic `fast` selects `claude-haiku-5-5`; `smart`, `code`, and `vision` select
-`claude-opus-5-5`. `default` and `premium` remain Sonnet 5 and Fable 5. Nonempty
+`claude-opus-5-5`. `default` selects Sonnet 5 and `premium` selects Fable 5.2. Nonempty
 `TRUVAG3_ANTHROPIC_MODEL_<ALIAS>` overrides still win. `anthropic.vertex` resolves
 the same semantic catalog before application-owned publisher mapping. Budgets
 are unchanged; adaptive thinking consumes part of `max_tokens`. See the
 [Anthropic migration note](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md#anthropic-october-2026-alias-refresh)
 for native-extra changes, sampling policy, rollback and verification scope.
 
+Gemini `default` selects `gemini-4-neon`. The `fast` and `vision` aliases select
+`gemini-3.5-flash-lite`, while `smart`, `code`, and `premium` select
+`gemini-3.1-pro-preview`. Use `TRUVAG3_GEMINI_MODEL_<ALIAS>` to override a
+mapping. Model aliases and processing tiers are independent.
+[Standard model aliases](../building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases)
+
 ```go
-// "smart" resolves differently per provider
-ai.WithProviderAlias("openai")          // → gpt-5.6-sol
-ai.WithProviderAlias("openai.deepseek") // → deepseek-reasoner
-ai.WithProviderAlias("openai.groq")     // → openai/gpt-oss-120b
-ai.WithProviderAlias("openai.openrouter") // → z-ai/glm-5.3
-
-// "fast" for quick responses
-ai.WithProviderAlias("openai")          // → gpt-6-luna
-ai.WithProviderAlias("openai.openrouter") // → openai/gpt-6-luna
-ai.WithProviderAlias("openai.deepseek") // → deepseek-chat
-ai.WithProviderAlias("openai.groq")     // → llama-3.1-8b-instant
-
-// Direct model names still work (pass-through)
-client, _ := ai.NewClient(
-    ai.WithProviderAlias("openai.deepseek"),
-    ai.WithModel("deepseek-chat"), // Exact model, not an alias
+// Select an alias explicitly. For Anthropic, "smart" resolves to Opus 5.5.
+client, err := ai.NewClient(
+    ai.WithProviderAlias("anthropic"),
+    ai.WithModel("smart"),
 )
+if err != nil {
+    return err
+}
+```
+
+| Provider alias | `smart` | `fast` |
+|---|---|---|
+| `openai` | `gpt-5.6-sol` | `gpt-6-luna` |
+| `anthropic` | `claude-opus-5-5` | `claude-haiku-5-5` |
+| `openai.openrouter` | `z-ai/glm-5.3` | `openai/gpt-6-luna` |
+| `gemini` | `gemini-3.1-pro-preview` | `gemini-3.5-flash-lite` |
+| `openai.groq` | `openai/gpt-oss-120b` | `llama-3.1-8b-instant` |
+
+To select a concrete model, replace the model option with its exact ID:
+
+```go
+client, err := ai.NewClient(
+    ai.WithProviderAlias("gemini"),
+    ai.WithModel("gemini-3.8-flash"),
+)
+if err != nil {
+    return err
+}
 ```
 
 ### NewChainClient
@@ -3363,10 +3418,12 @@ GPT-6, o1, o3 and o4). Reasoning consumes the completion budget even when it is
 not returned as visible answer text. The multiplier applies when a scaling
 wire profile has an effective nonempty effort other than `none`. This includes
 effort inherited from `WithReasoningEffort` or `WithChainReasoningEffort`, even
-when the call supplies no effort. Reviewed exact native GPT-6 Astra/Sol/Luna/
-GPT-6.1 Sol and routed GPT-6 Luna/GPT-6.1 Sol also scale when effort is absent,
-without sending a wire effort. Unknown defaults (including Azure), explicit
-reasoning omission, `none` and native-extra-only reasoning remain exact.
+when the call supplies no effort. Some exact models also receive headroom
+for their default reasoning effort. These are native GPT-6 Astra, Sol, and
+Luna, GPT-6.1 Sol and Terra, GPT-6.2 Sol and Astra, and OpenRouter's GPT-6
+Luna and GPT-6.1 Sol. The adapter leaves the effort field unset in this case.
+An unknown default (including Azure), explicit omission, `none`, or effort
+supplied only through native extras preserves the original budget.
 
 ```go
 func WithReasoningTokenMultiplier(multiplier int) AIOption
@@ -3390,7 +3447,8 @@ including preflight requests without a token count. Inferred defaults also carry
 adjustment when scaling occurs. Unknown-default effort, `none`,
 explicit reasoning omission and non-scaling profiles do not gain that identity.
 The OpenAI-compatible adapter bounds reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol
+GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6
+Luna/GPT-6 Luna/GPT-6.1 Sol
 IDs to 128000. GPT-5.6 entries add capacity only. For a valid base, headroom is
 bounded in both modes (50000 × 3 → 128000), with a wire-profile cap adjustment.
 For an over-cap caller base, Compatible reports a built-in clamp; Strict rejects
@@ -3504,7 +3562,10 @@ Streaming errors are surfaced via the `error` returned from `StreamResponse`,
 not through a field on `StreamChunk`. The end of the stream is signalled by a
 final chunk with `Delta: false`; `FinishReason` and `Usage` are populated when
 reported by the provider. Empty completion facts remain unknown. Delivery of
-either answer or reasoning content prevents transparent stream replay.
+either answer or reasoning content prevents transparent stream replay. An
+interruption after Claude reports a stop reason or Gemini reports a prompt
+block or selected candidate finish also returns the partial result and
+`core.ErrStreamPartiallyCompleted`, even when no text was delivered.
 
 **Example - Basic Streaming:**
 ```go
@@ -3570,9 +3631,9 @@ if errors.Is(err, context.Canceled) {
 **Provider streaming support:**
 | Provider | Streaming | Notes |
 |----------|-----------|-------|
-| OpenAI | ✅ Full | Native streaming |
-| Anthropic | ✅ Full | Native streaming |
-| Gemini | ✅ Full | Native streaming |
+| OpenAI | ✅ Full | Chat Completions and native Ultrafast Responses SSE |
+| Anthropic | ✅ Full | Messages SSE with `message_stop` on success |
+| Gemini | ✅ Full | `streamGenerateContent` SSE with the selected candidate's finish and trailing usage |
 | Azure OpenAI v1 | ✅ Full | Request-aware OpenAI-compatible SSE |
 | Azure OpenAI classic | ✅ Full | Request-aware deployment-scoped SSE |
 | Vertex-hosted Claude | ✅ Full | Request-aware Vertex `streamRawPredict` SSE |
@@ -3755,6 +3816,17 @@ model only. Azure uses `TRUVAG3_OPENAI_MODEL_*`; Vertex-hosted Claude uses
 `TRUVAG3_ANTHROPIC_MODEL_*`. Resolver maps are keyed by the post-alias semantic
 model, while deployment and publisher-model identifiers remain route-owned and
 are never rewritten by those variables.
+
+| Provider | Client option | Served-mode evidence |
+|---|---|---|
+| OpenAI | `ai.WithExtra("service_tier", "fast")` or `"ultrafast"` | `AIResponse.ServiceTier` |
+| Gemini | `ai.WithExtra("service_tier", "priority")` | `AIResponse.ServiceTier` |
+| Claude | `ai.WithExtra("speed", "fast")` | Provider log `speed` and span `ai.speed`, separately from `ServiceTier` |
+
+Choose OpenAI's tier before endpoint resolution. Each mode requires a
+supported model and route.
+[OpenAI processing controls](../building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing) ·
+[Gemini and Claude generation controls](../building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls)
 
 For Bedrock, an invocation outside `us-east-1` that would use the implicit bare
 Sonnet 5 default fails during request preparation, after per-request model
@@ -6641,45 +6713,28 @@ For a complete implementation with conversation history, session management, and
 
 ### Orchestration Strategies
 
-Different strategies for different scales and use cases:
+Use `ProcessRequest` for AI-driven planning or `ExecutePlanWithSynthesis`
+when your application supplies a plan. `ModeAutonomous` and `ModeWorkflow`
+label the execution for observability. The entry point selects what runs.
 
-| Strategy | Use Case | Scale |
-|----------|----------|-------|
-| **Autonomous** | AI decides which services to use | Small-medium |
-| **Directed** | Explicit service specification | Any scale |
-| **Hybrid** | Mix of AI and rules | Medium-large |
+**Scaling capability selection**
 
-**Example - Scaling Orchestration:**
+The default capability provider uses tiered selection once the catalog has
+at least 20 capability summaries. Adjust the threshold and the selection
+output budget as needed.
+
 ```go
-// Small scale (< 20 tools) - Let AI figure it out
-config := &orchestration.OrchestratorConfig{
-    RoutingMode:       orchestration.ModeAutonomous,
-    SynthesisStrategy: orchestration.StrategyLLM,
-}
+config := orchestration.NewDefaultOrchestratorConfig()
+config.TieredResolution.MinToolsForTiering = 20
+config.TieredResolution.SelectionMaxTokens = 20000
+```
 
-// Medium scale (20-100 tools) - Use tiered resolution (default)
-// Reduces token usage by 50-75% via two-phase tool selection
-config := &orchestration.OrchestratorConfig{
-    RoutingMode:            orchestration.ModeAutonomous,
-    EnableTieredResolution: true,  // Default: true
-    TieredResolution: orchestration.TieredCapabilityConfig{
-        MinToolsForTiering: 20,    // Trigger threshold
-        SelectionMaxTokens: 20000, // Per-call base selection output allowance
-    },
-    PromptConfig: orchestration.PromptConfig{
-        SystemInstructions: "You are a helpful assistant specializing in travel planning.",
-    },
-}
+To use an application-managed search service, set its endpoint.
 
-// Large scale (100+ services) - Use capability service
-config := &orchestration.OrchestratorConfig{
-    RoutingMode:            orchestration.ModeHybrid,
-    CapabilityProviderType: "service",
-    CapabilityServiceURL:   "http://capability-registry:8080",
-}
-
-// Capability service indexes all available capabilities
-// and provides fast, structured search without hitting discovery
+```go
+config := orchestration.NewDefaultOrchestratorConfig()
+config.CapabilityProviderType = "service"
+config.CapabilityService.Endpoint = "http://capability-registry:8080"
 ```
 
 ### OAuth Bearer Token Propagation

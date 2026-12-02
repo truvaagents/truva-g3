@@ -124,6 +124,11 @@ func (f *Factory) createDirectClient(config *ai.AIConfig) (*Client, error) {
 
 	logger := configuredAnthropicLogger(config.Logger)
 
+	// Create the client with full configuration.
+	client := NewClient(apiKey, baseURL, logger)
+	if err := applyAnthropicClientConfig(client, config); err != nil {
+		return nil, err
+	}
 	logger.Info("Anthropic provider initialized", map[string]interface{}{
 		"operation":       "ai_provider_init",
 		"provider":        "anthropic",
@@ -134,11 +139,6 @@ func (f *Factory) createDirectClient(config *ai.AIConfig) (*Client, error) {
 		"model":           config.Model,
 	})
 
-	// Create the client with full configuration.
-	client := NewClient(apiKey, baseURL, logger)
-	if err := applyAnthropicClientConfig(client, config); err != nil {
-		return nil, err
-	}
 	return client, nil
 }
 
@@ -147,6 +147,10 @@ func (f *Factory) createVertexClient(
 	integration ai.ProviderIntegrationConfig,
 ) (*Client, error) {
 	logger := configuredAnthropicLogger(config.Logger)
+	client := NewClient("", DefaultBaseURL, logger)
+	if err := applyAnthropicClientConfig(client, config); err != nil {
+		return nil, err
+	}
 	logger.Info("Vertex Anthropic provider initialized", map[string]interface{}{
 		"operation":             "ai_provider_init",
 		"provider":              "anthropic",
@@ -156,10 +160,6 @@ func (f *Factory) createVertexClient(
 		"max_retries":           config.MaxRetries,
 		"model":                 config.Model,
 	})
-	client := NewClient("", DefaultBaseURL, logger)
-	if err := applyAnthropicClientConfig(client, config); err != nil {
-		return nil, err
-	}
 	return configureAnthropicRequestClient(client, integration)
 }
 
@@ -217,6 +217,13 @@ func applyAnthropicClientConfig(client *Client, config *ai.AIConfig) error {
 		client.DefaultMaxTokens = config.MaxTokens
 	}
 
+	// Shared client/chain defaults may target another provider on a later call.
+	// Check spelling here and model eligibility on the final request.
+	effort := strings.ToLower(strings.TrimSpace(config.ReasoningEffort))
+	if effort != "" && effort != "minimal" && effort != "none" && !knownClaudeEffort(effort) {
+		return fmt.Errorf("%w: unsupported Anthropic client reasoning effort", core.ErrInvalidConfiguration)
+	}
+	client.defaultReasoning = effort
 	if len(config.Headers) > 0 {
 		client.defaultHeaders = providers.MergeStringMaps(nil, config.Headers)
 	}

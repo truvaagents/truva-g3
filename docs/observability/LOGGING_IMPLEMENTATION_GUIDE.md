@@ -1278,9 +1278,11 @@ Use these field names across all your services:
 | `status` | string | Bounded result status defined by the operation; terminal request records may also use `partial` or `interrupted`, while diagnostics may use `fallback`, `accepted`, or `rejected` | "success", "error", "retry", "partial", "interrupted", "fallback" |
 | `error` | string | Error text selected by the log owner; avoid copying arbitrary external bodies and apply an explicit application sanitizer when policy requires it | "connection refused" |
 | `error_type` | string | Bounded error classification for filtering and alerting. AI observations use `ai/providers.NormalizeObservationErrorType` as authoritative: `invalid_request`, `route`, `policy`, `credential`, `transport`, `provider_client`, `provider_rate_limit`, `provider_server`, `decode`, `callback`, `partial_stream`, `cancelled`, `deadline`, or `unknown` | "timeout", "validation", "provider_rate_limit", "store_write" |
-| `response_model` | string | Optional provider-reported public model identity admitted by an explicit provider-scoped validation contract; currently OpenRouter only, bounded to 256 bytes, never route-owned request/deployment identity, and not a metric or stream label | "anthropic/claude-sonnet-4" |
+| `response_model` | string | Optional provider-reported public model identity admitted by an explicit provider-scoped validation contract. OpenRouter currently emits it with a 256-byte limit. Route-owned identities and metric or stream labels exclude this field. | "anthropic/claude-opus-5-5" |
 | `provider_request_id` | string | Optional provider-reported request identity admitted by an explicit provider-scoped validation contract; currently OpenRouter `X-Generation-Id` matching `gen-[A-Za-z0-9_-]+` and bounded to 128 bytes, distinct from framework `request_id`, and not a metric or stream label | "gen-1234" |
 | `store_operation` | string | Bounded backend sub-operation when `operation` identifies the overall store | "list_metadata" |
+| `service_tier` | string | Optional served tier recognized and reported by the provider adapter | "ultrafast", "flex", "standard" |
+| `speed` | string | Optional processing speed reported by Claude in usage metadata | "standard", "fast" |
 | `duration_ms` | number | Operation duration in milliseconds | 125 |
 | `method` | string | HTTP method | "GET", "POST" |
 | `path` | string | Request path | "/api/capabilities/get_weather" |
@@ -1394,6 +1396,10 @@ portable unsupported intent still fails. Do not interpret this intentional drop
 in default-only warnings as lost provider attempts. Semantic memory-summary
 outcomes likewise complement, rather than redefine, provider-completion metrics;
 the existing hook effect contains coverage, not a promise of durable persistence.
+
+Claude Haiku 4.5 uses the same Debug adaptation record when it omits an
+inherited effort. Its request report records the removal at `/output_config/effort`.
+A nonempty portable per-call effort returns an unsupported-feature error.
 
 The development-stage Redis cleanup retired `redis_configuration_notice` and
 `redis_client_compatibility` together with their deprecated configuration paths.

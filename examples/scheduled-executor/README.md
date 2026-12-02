@@ -56,19 +56,16 @@ Once complete:
 ### Step-by-Step Deployment
 
 ```bash
-# 1. Build the Docker image
-./setup.sh docker-build
-
-# 2. Deploy to Kind cluster
+# 1. Build, load, and deploy to the existing Kind cluster
 ./setup.sh deploy
 
-# 3. Check status
-./setup.sh status
+# 2. Check status
+kubectl get pods -n truvag3-examples -l app=scheduled-executor
 
-# 4. View logs
+# 3. View logs
 ./setup.sh logs
 
-# 5. Run smoke tests
+# 4. Run smoke tests
 ./setup.sh test
 ```
 

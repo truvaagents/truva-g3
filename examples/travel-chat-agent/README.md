@@ -60,11 +60,15 @@ cd examples/travel-chat-agent
 nano .env    # or: code .env / vim .env
 ```
 
-At minimum, set ONE provider key in your `.env` file. In `.env.example`, `OPENAI_API_KEY=` and `GROQ_API_KEY=` are already uncommented (blank value — paste your key after the `=`). Anthropic and OpenRouter are present but commented out by default; remove the leading `#` for the provider you want.
+Set at least one provider key in `.env`. The template leaves OpenAI and Groq
+blank. Uncomment the key for Anthropic, OpenRouter, or Gemini when using that
+provider. [Provider and model settings](#ai-provider-settings)
+
 - `OPENAI_API_KEY=sk-your-key`
 - `ANTHROPIC_API_KEY=sk-ant-your-key`
 - `OPENROUTER_API_KEY=sk-or-your-key`
 - `GROQ_API_KEY=gsk_your-key`
+- `GOOGLE_API_KEY=...` for Gemini
 
 > **Note:** Multiple providers enable automatic failover.
 >
@@ -169,10 +173,8 @@ cd examples/travel-chat-agent
 
 # Create .env from example and configure your API key
 cp .env.example .env
-# Edit .env: set ONE provider key, leave the other providers blank. Do not paste
-# placeholder strings — any non-empty value activates that provider, even if the
-# key isn't real, which will fail your request. OPENAI_API_KEY and GROQ_API_KEY
-# are already uncommented; uncomment ANTHROPIC_API_KEY only if you want to use it.
+# Set one real provider key in .env. Leave unused provider entries blank
+# or commented out. For Gemini, use GOOGLE_API_KEY.
 
 # Build the image and deploy in one step.
 # (`./setup.sh deploy` runs build_docker → load_to_kind → deploy_k8s;
@@ -417,9 +419,11 @@ List available tools discovered by the orchestrator.
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `REDIS_URL` | Redis connection URL | - | Yes |
-| `OPENAI_API_KEY` | OpenAI API key | - | Yes* |
-| `ANTHROPIC_API_KEY` | Anthropic API key | - | Yes* |
-| `GROQ_API_KEY` | Groq API key | - | Yes* |
+| `OPENAI_API_KEY` | OpenAI API key | - | For OpenAI |
+| `ANTHROPIC_API_KEY` | Claude API key | - | For Anthropic |
+| `OPENROUTER_API_KEY` | OpenRouter API key | - | For OpenRouter |
+| `GOOGLE_API_KEY` / `GEMINI_API_KEY` | Gemini Developer API key. `GOOGLE_API_KEY` takes precedence. | - | Either for Gemini |
+| `GROQ_API_KEY` | Groq API key | - | For Groq |
 | `PORT` | HTTP server port | `8356` | No |
 | `APP_ENV` | Environment (development/staging/production) | `development` | No |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint for telemetry | - | No |
@@ -431,7 +435,7 @@ List available tools discovered by the orchestrator.
 | `TRUVAG3_SKILL_BINDINGS_JSON` | Complete replacement for the code binding list | (code bindings) | No |
 | `TRUVAG3_REDIS_NAMESPACE` | Deployment namespace shared by all versioned Redis/Valkey subspaces | `default` | No |
 
-*At least one AI provider key is required.
+For the hosted providers listed above, set at least one provider key.
 
 ### Agent Skills
 
@@ -509,27 +513,104 @@ The `.env.example` file contains comprehensive documentation for all options inc
 - **Orchestration Settings** - Mode, capability matching thresholds
 - **Telemetry Configuration** - Environment profiles and OTLP endpoints
 
-At minimum, set one AI provider API key (the variables are already uncommented in `.env.example`).
+### AI Provider Settings
+
+The travel agent tries configured providers in framework priority order.
+Run these commands from `examples/travel-chat-agent` after editing `.env`.
+
+```bash
+# First use of the provider changes in this checkout: build the local modules.
+./setup.sh rebuild
+
+# Later .env-only changes: update configuration and restart the agent.
+./setup.sh rollout
+
+# Optional: include only Gemini's AI credentials in the workload Secret.
+TRUVAG3_SETUP_AI_PROVIDER=gemini ./setup.sh rollout
+
+# Restore all configured provider credentials (omit the selector).
+./setup.sh rollout
+```
+
+Use `openai` or `anthropic` as the selector for those providers. The selector
+changes which AI credentials are deployed; keep model and tier settings in
+`.env`. If the selector is exported in your shell or set in `.env`, clear it
+before the final rollout.
+
+| Provider | Model selection | Effort and processing |
+|---|---|---|
+| OpenAI | The template pins `default` to `gpt-5.6-terra`, `smart` to `gpt-5.6-sol`, and `fast` to `gpt-5.6-luna`. Removing those overrides uses the framework aliases. | `TRUVAG3_OPENAI_REASONING_EFFORT`. Set `TRUVAG3_OPENAI_SERVICE_TIER=default` for Standard, `fast` for Fast, or `ultrafast` for Responses on supported models. |
+| Anthropic | `default` is `claude-sonnet-5`, `fast` is `claude-haiku-5-5`, `smart`/`code`/`vision` use `claude-opus-5-5`, and `premium` uses `claude-fable-5-2`. Override with `TRUVAG3_ANTHROPIC_MODEL_<ALIAS>`. | The app uses Claude's model effort and speed defaults. A custom client can use `ai.WithReasoningEffort` and `ai.WithExtra("speed", "fast")` on eligible models. |
+| Gemini | `default` is `gemini-4-neon` with paid API access. Set `TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite` to select Flash-Lite. | `TRUVAG3_GEMINI_REASONING_EFFORT` and `TRUVAG3_GEMINI_SERVICE_TIER` (`standard`, `flex`, `priority`). Priority depends on project eligibility and may be served at Standard. |
+
+For an isolated OpenAI Ultrafast smoke test, replace the active assignments for
+these aliases in `.env`. Check any additional phase-specific model overrides
+and set them to supported models too. The `fast` model alias can be used by
+auxiliary calls and needs a compatible model regardless of the tier's name.
+Use a short prompt and bounded per-phase output budgets for paid tests.
+
+```dotenv
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.2-sol
+TRUVAG3_OPENAI_MODEL_SMART=gpt-6.2-sol
+TRUVAG3_OPENAI_MODEL_FAST=gpt-6.2-sol
+TRUVAG3_OPENAI_REASONING_EFFORT=low
+TRUVAG3_OPENAI_SERVICE_TIER=ultrafast
+```
+
+```bash
+TRUVAG3_SETUP_AI_PROVIDER=openai ./setup.sh rollout
+```
+
+Use the same OpenAI model pins with `TRUVAG3_OPENAI_SERVICE_TIER=fast` for
+Fast or `default` for Standard. Check the served tier in AI telemetry.
+
+For a Gemini 4 Neon trial at Standard tier, pin the aliases used by the
+example and its auxiliary calls. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in
+`.env`, then update the model and generation settings.
+
+```dotenv
+TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-4-neon
+TRUVAG3_GEMINI_MODEL_SMART=gemini-4-neon
+TRUVAG3_GEMINI_MODEL_FAST=gemini-4-neon
+TRUVAG3_GEMINI_REASONING_EFFORT=low
+TRUVAG3_GEMINI_SERVICE_TIER=standard
+```
+
+```bash
+TRUVAG3_SETUP_AI_PROVIDER=gemini ./setup.sh rollout
+```
+
+Check the provider span's `ai.model` and `ai.service_tier` to confirm Neon and
+the served tier. For a bounded Flex or Priority probe, see the
+[one-request example](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#request-gemini-priority-and-inspect-the-served-tier).
+Claude on Vertex AI requires an application-level `anthropic.vertex`
+integration with a Google Cloud resolver and bearer-token credential source.
+[AI Providers Setup Guide](../../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#advanced-configuration) ·
+[Google-hosted Claude](../../docs/building/CUSTOM_AI_PROVIDER_GUIDE.md#google-hosted-anthropic-claude)
 
 ### OpenAI-Compatible Providers
 
-You can use any OpenAI-compatible API (DeepSeek, Together AI, xAI, Qwen, local Ollama, etc.) as a drop-in replacement for OpenAI.
+Use a registered provider's dedicated credentials when available. For a custom
+OpenAI-compatible gateway, set its URL and use model IDs that it serves. These
+examples use the `default`, `smart`, and `fast` aliases across different phases.
+Replace the corresponding assignments in your `.env`.
 
-**Option 1: Override OpenAI endpoint** (simplest)
+**Option 1: Configure an OpenAI-compatible endpoint**
 
 ```bash
-# Use DeepSeek as the "OpenAI" provider
-OPENAI_API_KEY=your-deepseek-api-key
-OPENAI_BASE_URL=https://api.deepseek.com/v1
-TRUVAG3_OPENAI_MODEL_DEFAULT=deepseek-chat
+# Example for a custom OpenAI-compatible endpoint
+OPENAI_API_KEY=your-endpoint-key
+OPENAI_BASE_URL=https://gateway.example.com/v1
+TRUVAG3_OPENAI_MODEL_DEFAULT=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_SMART=your-gateway-model-id
+TRUVAG3_OPENAI_MODEL_FAST=your-gateway-model-id
 ```
 
 **Option 2: Use dedicated environment variables**
 
 ```bash
-# DeepSeek
-DEEPSEEK_API_KEY=your-key
-DEEPSEEK_BASE_URL=https://api.deepseek.com  # optional, this is the default
+# OpenRouter
+OPENROUTER_API_KEY=your-key
 
 # xAI (Grok)
 XAI_API_KEY=your-key
@@ -540,7 +621,7 @@ TOGETHER_API_KEY=your-key
 # Qwen (Alibaba)
 QWEN_API_KEY=your-key
 
-# Ollama (local, no API key needed)
+# Ollama auto-detection requires a loopback server. In Kind, localhost is the agent pod.
 OLLAMA_BASE_URL=http://localhost:11434/v1
 ```
 

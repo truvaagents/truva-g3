@@ -305,29 +305,37 @@ func TestVertexRetainsSemanticSamplingAndPolicySelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := requestClient.(*Client)
-	invocation, err := client.prepareInvocation(t.Context(), core.NewAIRequest("hello", "semantic-policy"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body map[string]interface{}
-	if err := json.Unmarshal(invocation.Request.Body, &body); err != nil {
-		t.Fatal(err)
-	}
-	if _, present := body["temperature"]; present {
-		t.Fatalf("deprecated semantic sampling survived: %#v", body)
-	}
-	metadata, ok := body["metadata"].(map[string]interface{})
-	if !ok || metadata["semantic_policy"] != true {
-		t.Fatalf("semantic policy did not match: %#v", body)
-	}
-	if invocation.Request.Report.ResolvedModel != semanticModel ||
-		invocation.Request.SamplingPolicy != samplingOmitted {
-		t.Fatalf("prepared request = %#v", invocation.Request)
+	req := core.NewAIRequest("hello", "semantic-policy")
+	req.Generation.ReasoningEffort = core.SetAIParameter("low")
+	for _, stream := range []bool{false, true} {
+		invocation, err := client.prepareInvocation(t.Context(), req, stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]interface{}
+		if err := json.Unmarshal(invocation.Request.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if effort := body["output_config"].(map[string]any)["effort"]; effort != "low" {
+			t.Fatalf("semantic effort = %v", effort)
+		}
+		if _, present := body["temperature"]; present {
+			t.Fatalf("deprecated semantic sampling survived: %#v", body)
+		}
+		metadata, ok := body["metadata"].(map[string]interface{})
+		if !ok || metadata["semantic_policy"] != true {
+			t.Fatalf("semantic policy did not match: %#v", body)
+		}
+		if invocation.Request.Report.ResolvedModel != semanticModel ||
+			invocation.Request.SamplingPolicy != samplingOmitted {
+			t.Fatalf("prepared request = %#v", invocation.Request)
+		}
 	}
 }
 
 func TestVertexResolverMapUsesPostAliasSemanticModel(t *testing.T) {
-	const semanticModel = "claude-opus-5-5"
+	t.Setenv("TRUVAG3_ANTHROPIC_MODEL_PREMIUM", "")
+	const semanticModel = "claude-fable-5-2"
 	credentials := &phase4CredentialSource{credential: func(_ int64, _ ai.CredentialRequest) (ai.HeaderCredential, error) {
 		return ai.NewHeaderCredential("Authorization", "Bearer token"), nil
 	}}
@@ -340,14 +348,14 @@ func TestVertexResolverMapUsesPostAliasSemanticModel(t *testing.T) {
 		wantError       string
 	}{
 		{name: "post-alias key", publisherModels: map[string]string{semanticModel: "publisher-model"}},
-		{name: "application alias key", publisherModels: map[string]string{"smart": "publisher-model"}, wantError: `no Vertex publisher model for semantic model "` + semanticModel + `"`},
+		{name: "application alias key", publisherModels: map[string]string{"premium": "publisher-model"}, wantError: `no Vertex publisher model for semantic model "` + semanticModel + `"`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := &vertexTestResolver{
 				projectID: "acme-prod", location: "global", publisherModels: test.publisherModels,
 				routeIdentity: "mapping-v1",
 			}
-			client := newVertexConcreteClient(t, "smart", resolver, credentials, transport)
+			client := newVertexConcreteClient(t, "premium", resolver, credentials, transport)
 			_, prepareErr := client.prepareInvocation(t.Context(), core.NewAIRequest("hello", "mapping"), false)
 			if test.wantError == "" && prepareErr != nil {
 				t.Fatalf("prepareInvocation returned error: %v", prepareErr)

@@ -499,7 +499,7 @@ def check_weather(location: str) -> str:
     return f"It's always sunny in {location}"
 
 graph = create_react_agent(
-    "anthropic:claude-3-7-sonnet-latest",
+    "anthropic:claude-sonnet-5-5",
     <span class="hi">tools=[check_weather]</span>,
     prompt="You are a helpful assistant",
 )
@@ -642,7 +642,7 @@ def get_weather(location: str) -> dict:
 
 weather_agent = LlmAgent(
     name="weather_agent",
-    model="gemini-2.0-flash",
+    model="gemini-3.5-flash-lite",
     instruction="Use the get_weather tool to answer weather questions.",
     <span class="hi">tools=[get_weather]</span>,   # auto-wrapped as FunctionTool
 )</code></pre>
@@ -661,7 +661,7 @@ def check_and_transfer(query: str, tool_context: ToolContext) -> str:
 
 coordinator = LlmAgent(
     name="coordinator",
-    model="gemini-2.0-flash",
+    model="gemini-3.5-flash-lite",
     <span class="hi">tools=[check_and_transfer]</span>,
     <span class="hi">sub_agents=[support_agent]</span>,
 )
@@ -997,7 +997,7 @@ func main() {
     ctx := context.Background()
     g := genkit.Init(ctx,
         genkit.WithPlugins(&amp;googlegenai.GoogleAI{}),
-        genkit.WithDefaultModel("googleai/gemini-1.5-flash"),
+        genkit.WithDefaultModel("googleai/gemini-3.5-flash-lite"),
     )
 
     getWeatherTool := genkit.DefineTool(

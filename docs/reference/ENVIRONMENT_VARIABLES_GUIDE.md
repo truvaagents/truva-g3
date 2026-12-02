@@ -401,7 +401,7 @@ documented.
 | `TRUVAG3_AI_ENABLED` | `false` | **Implemented** | Enable AI features | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
 | `TRUVAG3_AI_API_KEY` | (none) | **Implemented** | API key for the provider (auto-enables AI) | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
 | `OPENAI_API_KEY` | (fallback) | **Implemented** | Fallback API key (auto-enables AI) | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
-| `TRUVAG3_AI_MODEL` | `gpt-4` | **Implemented** | Model name to use | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
+| `TRUVAG3_AI_MODEL` | `gpt-4` in core config | **Implemented** | Read by `core.Config.LoadFromEnv`. Stock `ai` constructors use their own provider catalogs. Use `TRUVAG3_<PROVIDER>_MODEL_DEFAULT` for the built-in default alias or `ai.WithModel` for an explicit client model. | [Core configuration](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) · [Alias mapping](../building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases) |
 | `TRUVAG3_AI_BASE_URL` | Provider-specific | **Implemented** | Custom base URL for API calls | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
 | `TRUVAG3_AI_REASONING_TOKEN_MULTIPLIER` | `3` | **Implemented** | Reasoning headroom on reviewed scaling profiles. Positive code values win; code zero is unset. Empty, malformed, non-positive or overflowing environment values and negative code values fail construction. Explicit `1` keeps budgets exact. Active scaling binds the resolved multiplier into AI-output cache identity. | [ai/reasoning_budget.go](../../ai/reasoning_budget.go) |
 | `TRUVAG3_AI_PROVIDER` | `openai` | Struct Tag Only | AI provider | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
@@ -437,6 +437,31 @@ See the
 for the registration pattern.
 
 ### OpenAI (Priority: 1000)
+
+| Variable | Default | Description |
+|---|---|---|
+| `TRUVAG3_OPENAI_SERVICE_TIER` | OpenAI project setting | Native `openai` only. Use `default` for Standard, `fast` or `priority` for Fast, or `ultrafast` with GPT-6.2 Sol/Astra, GPT-6.1 Sol, or GPT-6 Astra. An explicit `ai.WithExtra("service_tier", value)` or legacy request extra takes precedence. |
+| `TRUVAG3_OPENAI_REASONING_EFFORT` | Model default | Default reasoning effort for the native `openai` adapter. `ai.WithReasoningEffort` and per-request intent take precedence. Supported values depend on the model. |
+
+For Standard processing with low effort, set these defaults before creating
+the client.
+
+```dotenv
+TRUVAG3_OPENAI_REASONING_EFFORT=low
+TRUVAG3_OPENAI_SERVICE_TIER=default
+```
+
+| Configuration rule | Behavior |
+|---|---|
+| Read timing | Once at construction. Recreate the client or roll out the agent after an environment change. |
+| Unset or blank value | Use the provider/model default |
+| Nonempty environment value | Must be recognized even when code supplies an override |
+| Client effort vocabulary | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; final model restrictions still apply |
+| Clear inherited effort | `ai.WithReasoningEffort("")` or `ai.WithChainReasoningEffort("")` selects the model default |
+
+The response's `ServiceTier` reports the served tier. See the
+[processing-tier table](../building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing)
+for accepted values, Ultrafast's Responses route, and model restrictions.
 
 For the `ai/providers/openai` implementation and its registered aliases
 (including OpenRouter), the existing provider retry settings also cover eligible
@@ -519,9 +544,26 @@ request constraints. Their availability and quotas follow OpenRouter's
 
 | Variable | Default | Status | Description | Source |
 |----------|---------|--------|-------------|--------|
-| `GEMINI_API_KEY` | (none) | **Implemented** | Google Gemini API key | [ai/providers/gemini/factory.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
-| `GOOGLE_API_KEY` | (fallback) | **Implemented** | Alternative Google API key (either activates Gemini) | [ai/providers/gemini/factory.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
+| `GOOGLE_API_KEY` | Unset | **Implemented** | Gemini Developer API key. The adapter reads it first. | [Gemini factory](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
+| `GEMINI_API_KEY` | Unset | **Implemented** | Gemini Developer API key used when `GOOGLE_API_KEY` is empty. | [Gemini factory](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
 | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta` | **Implemented** | Gemini API base URL | [ai/providers/gemini/client.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/client.go), [ai/providers/gemini/factory.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
+| `TRUVAG3_GEMINI_REASONING_EFFORT` | Provider model default | **Implemented** | Gemini-only default. Use the model's documented `minimal`, `low`, `medium`, `high`, or `xhigh` level. An explicit client or request effort takes precedence. | [Gemini factory](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
+| `TRUVAG3_GEMINI_SERVICE_TIER` | Provider default | **Implemented** | Gemini-only default. Use `standard`, `flex`, or `priority`. Native `service_tier` extras override it. | [Gemini factory](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/gemini/factory.go) |
+
+For a Flash-Lite deployment with low effort and Standard processing:
+
+```dotenv
+TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite
+TRUVAG3_GEMINI_REASONING_EFFORT=low
+TRUVAG3_GEMINI_SERVICE_TIER=standard
+```
+
+Gemini snapshots these generation defaults during construction. An explicit
+`ai.WithReasoningEffort("")` clears the environment default, and a native
+`service_tier` extra can set `unspecified`. Misspelled client or environment
+values fail construction. The adapter checks the final request against the selected
+model and method. Model aliases use `TRUVAG3_GEMINI_MODEL_<ALIAS>`.
+[Gemini configuration and model access](../building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls)
 
 ### Groq (Priority: 700)
 
@@ -870,7 +912,7 @@ precedence rules.
 | `TRUVAG3_SHARED_MEMORY_COMPACTION_RECENT_DETAIL` | `15` | **Implemented** | Raw events appended after the compacted digest for immediate detail access. Set to `0` to disable. | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
 | `TRUVAG3_SHARED_MEMORY_DIGEST_CACHE_TTL` | `5m` | **Implemented** | TTL for cached domain activity digests. When expired, next request triggers full compaction. Go duration format. | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
 | `TRUVAG3_SHARED_MEMORY_DIGEST_INCREMENTAL_THRESHOLD` | `20` | **Implemented** | Max new events for incremental digest update. Above this threshold, full recompaction is triggered instead. | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) |
-| `TRUVAG3_SHARED_MEMORY_COMPACTION_ENABLED` | `false` | **Parsed; application wiring required** | Loads `Config.SharedMemory.CompactionEnabled`. Applications must pass it through `WithCompactorEnabled` when constructing `MemoryCompactor`, then invoke `RunCompaction` on their chosen schedule. No background worker is started by this flag. It does not control the request-time activity digest that `BuildMemoryHooks` installs when an AI client is supplied. | [core/config.go](../../core/config.go), [orchestration/memory_compaction.go](../../orchestration/memory_compaction.go) |
+| `TRUVAG3_SHARED_MEMORY_COMPACTION_ENABLED` | `false` | **Parsed; application wiring required** | Loads `Config.SharedMemory.CompactionEnabled`. Applications must pass it through `WithCompactorEnabled` when constructing `MemoryCompactor`, then invoke `RunCompaction` on their chosen schedule. No background worker is started by this flag. It does not control the request-time activity digest that `BuildMemoryHooks` installs when an AI client is supplied. | [core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go), [orchestration/memory_compaction.go](../../orchestration/memory_compaction.go) |
 
 ### Builtin event-summary deadline
 

@@ -3,14 +3,16 @@ package gemini
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCapabilitySnapshotMatchesCoverageAndAliasInventory(t *testing.T) {
 	covered := make(map[string]modelCoverageDecision)
 	for _, decision := range modelCoverageSnapshot {
+		_, dateErr := time.Parse(time.DateOnly, decision.EvaluatedOn)
 		if decision.ModelID == "" || decision.Surface != "generate-content" ||
 			decision.LifecycleSource == "" || decision.CapabilitySource == "" ||
-			decision.EvaluatedOn != "2026-08-17" {
+			dateErr != nil {
 			t.Fatalf("incomplete coverage decision: %#v", decision)
 		}
 		if strings.Contains(decision.ModelID, "latest") {
@@ -44,7 +46,7 @@ func TestCapabilitySnapshotMatchesCoverageAndAliasInventory(t *testing.T) {
 		}
 		if capability.Methods != methodGenerate|methodStream ||
 			capability.Surfaces != surfaceGenerateContent ||
-			capability.InputTokenLimit <= 0 || capability.OutputTokenLimit <= 0 {
+			capability.InputTokenLimit <= 0 || capability.OutputTokenLimit <= 0 || capability.StreamOutputTokenLimit <= 0 {
 			t.Fatalf("incomplete capability row: %#v", capability)
 		}
 		if capability.forbidsSampling() {
@@ -131,6 +133,7 @@ func TestGenerateContentThinkingLevelsMatchDatedModelSubsets(t *testing.T) {
 		{model: "gemini-3.5-flash-lite", minimal: true, low: true, medium: true, high: true},
 		{model: "gemini-3.6-flash", minimal: true, low: true, medium: true, high: true},
 		{model: "gemini-3.7-flash", low: true, medium: true, high: true},
+		{model: "gemini-3.8-flash", low: true, medium: true, high: true},
 	}
 	for _, test := range tests {
 		t.Run(test.model, func(t *testing.T) {

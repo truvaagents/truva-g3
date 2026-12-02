@@ -6,18 +6,21 @@ import (
 )
 
 func TestResolveModel(t *testing.T) {
+	t.Setenv("TRUVAG3_GEMINI_MODEL_DEFAULT", "")
+	t.Setenv("TRUVAG3_GEMINI_MODEL_VISION", "")
 	tests := []struct {
 		input    string
 		expected string
 	}{
-		{"default", "gemini-2.5-flash"},
+		{"default", "gemini-4-neon"},
 		{"fast", "gemini-3.5-flash-lite"},
 		{"smart", "gemini-3.1-pro-preview"},
 		{"premium", "gemini-3.1-pro-preview"},
 		{"code", "gemini-3.1-pro-preview"},
-		{"vision", "gemini-2.5-flash"},
-		{"gemini-3-pro", "gemini-3-pro"},   // Pass-through
-		{"unknown-model", "unknown-model"}, // Pass-through
+		{"vision", "gemini-3.5-flash-lite"},
+		{"gemini-2.5-flash", "gemini-2.5-flash"}, // Explicit legacy pin
+		{"gemini-3-pro", "gemini-3-pro"},         // Pass-through
+		{"unknown-model", "unknown-model"},       // Pass-through
 	}
 
 	for _, tt := range tests {

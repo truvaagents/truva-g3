@@ -485,7 +485,7 @@ This agent requires at least one AI provider API key for intelligent orchestrati
 
 | Provider | Get API Key | Notes |
 |----------|-------------|-------|
-| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | GPT-4o recommended |
+| **OpenAI** | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) | Uses the configured OpenAI model aliases |
 | **Anthropic** | [console.anthropic.com](https://console.anthropic.com/) | Claude models |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | Fast inference, free tier |
 
@@ -870,9 +870,9 @@ If you have an existing agent based on [agent-example](../agent-example), follow
 **go.mod**:
 ```go
 require (
-    github.com/truvaagents/truva-g3/core v0.5.0
-    github.com/truvaagents/truva-g3/ai v0.5.0
-    github.com/truvaagents/truva-g3/telemetry v0.5.0  // Add this
+    github.com/truvaagents/truva-g3/core v0.6.2
+    github.com/truvaagents/truva-g3/ai v0.6.2
+    github.com/truvaagents/truva-g3/telemetry v0.6.2  // Add this
 )
 ```
 

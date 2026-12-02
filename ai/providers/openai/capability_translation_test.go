@@ -281,6 +281,7 @@ func TestFilterOpenAIExtraFields_StripsUnsupportedFields(t *testing.T) {
 		context.Background(),
 		&core.NoOpLogger{},
 		"openai.custom",
+		chatCompletionsSurface,
 		"custom-model",
 		caps,
 		map[string]interface{}{
@@ -307,6 +308,7 @@ func TestFilterOpenAIExtraFields_AllowsSupportedFields(t *testing.T) {
 		context.Background(),
 		&core.NoOpLogger{},
 		"openai.ollama",
+		chatCompletionsSurface,
 		"gemma4:31b",
 		caps,
 		map[string]interface{}{

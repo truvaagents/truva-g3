@@ -8,7 +8,7 @@ Multi-agent coordination with AI-driven orchestration and declarative workflows.
 2. [Quick Start](#2-quick-start)
 3. [How It Works](#3-how-it-works)
 4. [AI Orchestration in Detail](#4-ai-orchestration-in-detail)
-   - [LLM-Generated Execution Plan Structure](#llm-execution-plan)
+   - [LLM-Generated Execution Plan Structure](#llm-generated-execution-plan-structure)
 5. [Workflow Engine in Detail](#5-workflow-engine-in-detail)
 6. [When to Use Each Mode](#6-when-to-use-each-mode)
 7. [Async Tasks for Long-Running Operations](#7-async-tasks-for-long-running-operations)
@@ -213,7 +213,7 @@ Technical indicators suggest continued bullish trend.
 Recommendation: Strong Buy"
 ```
 
-### LLM-Generated Execution Plan Structure {#llm-execution-plan}
+### LLM-Generated Execution Plan Structure
 
 When the AI orchestrator processes a natural language request, the LLM generates a **DAG-based execution plan** in JSON format. This plan defines which tools/agents to call, their parameters, and dependencies between steps.
 

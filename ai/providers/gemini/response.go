@@ -22,8 +22,19 @@ type decodedResponse struct {
 type decodedStreamEvent struct {
 	Text         string
 	FinishReason string
-	Usage        *normalizedUsage
-	Done         bool
+	Usage        *streamUsageMetadata
+	ModelVersion string
+}
+
+type promptFeedback struct {
+	BlockReason string `json:"blockReason"`
+}
+
+func (feedback promptFeedback) blockReason() string {
+	if feedback.BlockReason == "BLOCK_REASON_UNSPECIFIED" {
+		return ""
+	}
+	return feedback.BlockReason
 }
 
 type profileStreamDecoder interface {
@@ -34,8 +45,9 @@ type normalizedUsage struct {
 	Input       int
 	Output      int
 	Total       int
-	CachedInput int64
-	Reasoning   int64
+	CachedInput int
+	Reasoning   int
+	ServiceTier string
 }
 
 func normalizedUsageFromGemini(usage UsageMetadata) normalizedUsage {
@@ -43,8 +55,9 @@ func normalizedUsageFromGemini(usage UsageMetadata) normalizedUsage {
 		Input:       usage.PromptTokenCount,
 		Output:      usage.CandidatesTokenCount,
 		Total:       usage.TotalTokenCount,
-		CachedInput: int64(usage.CachedContentTokenCount),
-		Reasoning:   int64(usage.ThoughtsTokenCount),
+		CachedInput: usage.CachedContentTokenCount,
+		Reasoning:   usage.ThoughtsTokenCount,
+		ServiceTier: servedGeminiTier(usage.ServiceTier),
 	}
 }
 
@@ -54,8 +67,8 @@ func (usage normalizedUsage) coreUsage() (core.TokenUsage, *core.AIUsageDetails)
 		CompletionTokens: usage.Output,
 		TotalTokens:      usage.Total,
 	}, &core.AIUsageDetails{
-		CachedInputTokens: usage.CachedInput,
-		ReasoningTokens:   usage.Reasoning,
+		CachedInputTokens: int64(usage.CachedInput),
+		ReasoningTokens:   int64(usage.Reasoning),
 	}
 }
 
@@ -71,21 +84,30 @@ func (profile wireProfile) decodeBuffered(body io.Reader, requestedModel string)
 	if len(data) > maxGeminiResponseBytes {
 		return nil, errors.New("gemini response exceeds the supported size")
 	}
-	var response GeminiResponse
+	var response struct {
+		GeminiResponse
+		PromptFeedback promptFeedback `json:"promptFeedback"`
+	}
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nil, fmt.Errorf("decode Gemini response: %w", err)
 	}
-	if len(response.Candidates) == 0 {
-		return nil, errors.New("no candidates in Gemini response")
-	}
 	var content strings.Builder
-	for _, part := range response.Candidates[0].Content.Parts {
-		if !part.Thought {
-			content.WriteString(part.Text)
+	finishReason := response.PromptFeedback.blockReason()
+	if len(response.Candidates) == 0 {
+		if finishReason == "" {
+			return nil, errors.New("no candidates in Gemini response")
 		}
-	}
-	if content.Len() == 0 {
-		return nil, errors.New("no text content in Gemini response")
+	} else {
+		candidate := response.Candidates[0]
+		finishReason = candidate.FinishReason
+		for _, part := range candidate.Content.Parts {
+			if !part.Thought {
+				content.WriteString(part.Text)
+			}
+		}
+		if content.Len() == 0 && (finishReason == "" || finishReason == "STOP") {
+			return nil, errors.New("no text content in Gemini response")
+		}
 	}
 	model := response.ModelVersion
 	if model == "" {
@@ -95,17 +117,21 @@ func (profile wireProfile) decodeBuffered(body io.Reader, requestedModel string)
 	tokens, details := usage.coreUsage()
 	return &decodedResponse{
 		Response: &core.AIResponse{
-			Content:  content.String(),
-			Model:    model,
-			Provider: "gemini",
-			Usage:    tokens,
+			Content:       content.String(),
+			ContentSource: geminiContentSource(content.Len()),
+			FinishReason:  finishReason,
+			ServiceTier:   usage.ServiceTier,
+			Model:         model,
+			Provider:      "gemini",
+			Usage:         tokens,
 		},
 		UsageDetails: details,
 	}, nil
 }
 
 type generateContentStreamDecoder struct {
-	scanner *bufio.Scanner
+	scanner   *bufio.Scanner
+	completed bool
 }
 
 func (profile wireProfile) newStreamDecoder(body io.Reader) (profileStreamDecoder, error) {
@@ -129,7 +155,7 @@ func (decoder *generateContentStreamDecoder) Next(ctx context.Context) (decodedS
 			if err := decoder.scanner.Err(); err != nil {
 				return decodedStreamEvent{}, fmt.Errorf("read Gemini stream: %w", err)
 			}
-			return decodedStreamEvent{}, io.EOF
+			break
 		}
 		line := strings.TrimSpace(decoder.scanner.Text())
 		if line == "" {
@@ -140,30 +166,88 @@ func (decoder *generateContentStreamDecoder) Next(ctx context.Context) (decodedS
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
-			return decodedStreamEvent{Done: true}, nil
+			break
 		}
 		if len(data) > maxGeminiResponseBytes {
 			return decodedStreamEvent{}, errors.New("gemini stream event exceeds the supported size")
 		}
-		var chunk StreamChunk
+		var chunk struct {
+			Candidates     []StreamCandidate    `json:"candidates"`
+			Usage          *streamUsageMetadata `json:"usageMetadata"`
+			ModelVersion   string               `json:"modelVersion"`
+			PromptFeedback promptFeedback       `json:"promptFeedback"`
+		}
 		if decodeErr := json.Unmarshal([]byte(data), &chunk); decodeErr != nil {
 			return decodedStreamEvent{}, fmt.Errorf("decode Gemini stream event: %w", decodeErr)
 		}
-		event := decodedStreamEvent{}
-		if chunk.UsageMetadata != nil {
-			usage := normalizedUsageFromGemini(*chunk.UsageMetadata)
-			event.Usage = &usage
+		event := decodedStreamEvent{Usage: chunk.Usage, ModelVersion: chunk.ModelVersion}
+		// Even after the selected candidate finishes, the request can report usage.
+		if decoder.completed {
+			return event, nil
 		}
-		if len(chunk.Candidates) > 0 {
-			candidate := chunk.Candidates[0]
+		if reason := chunk.PromptFeedback.blockReason(); len(chunk.Candidates) == 0 && reason != "" {
+			event.FinishReason = reason
+			decoder.completed = true
+			return event, nil
+		}
+		for _, candidate := range chunk.Candidates {
+			if candidate.Index != 0 {
+				continue
+			}
 			for _, part := range candidate.Content.Parts {
 				if !part.Thought {
 					event.Text += part.Text
 				}
 			}
-			event.FinishReason = candidate.FinishReason
-			event.Done = candidate.FinishReason != ""
+			if candidate.FinishReason != "" && candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+				event.FinishReason = candidate.FinishReason
+				decoder.completed = true
+			}
+			break
 		}
 		return event, nil
 	}
+	if !decoder.completed {
+		return decodedStreamEvent{}, io.ErrUnexpectedEOF
+	}
+	return decodedStreamEvent{}, io.EOF
+}
+
+type streamUsageMetadata struct {
+	Input       *int   `json:"promptTokenCount"`
+	Output      *int   `json:"candidatesTokenCount"`
+	Total       *int   `json:"totalTokenCount"`
+	CachedInput *int   `json:"cachedContentTokenCount"`
+	Reasoning   *int   `json:"thoughtsTokenCount"`
+	ServiceTier string `json:"serviceTier"`
+}
+
+func (usage *normalizedUsage) mergeStreamUsage(event *streamUsageMetadata) {
+	if event == nil {
+		return
+	}
+	for _, count := range []struct {
+		current  *int
+		reported *int
+	}{
+		{&usage.Input, event.Input},
+		{&usage.Output, event.Output},
+		{&usage.Total, event.Total},
+		{&usage.CachedInput, event.CachedInput},
+		{&usage.Reasoning, event.Reasoning},
+	} {
+		if count.reported != nil {
+			*count.current = *count.reported
+		}
+	}
+	if tier := servedGeminiTier(event.ServiceTier); tier != "" {
+		usage.ServiceTier = tier
+	}
+}
+
+func geminiContentSource(length int) core.AIContentSource {
+	if length > 0 {
+		return core.AIContentSourceFinal
+	}
+	return ""
 }

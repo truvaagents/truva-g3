@@ -55,9 +55,14 @@ python -m http.server 3000
 
 Click the gear icon in the header to configure:
 
-- **Backend URL**: Default is `http://travel-chat-agent.localhost`
+- **Backend URL** defaults to `http://travel-chat-agent.localhost` for Travel,
+  `http://hitl-agent.localhost` for Human Approval, and
+  `http://devops-chat-agent.localhost` for DevOps.
 
-Settings are saved in localStorage.
+Each interface saves its own backend URL in browser storage. If you previously
+set a custom URL in Travel or Human Approval, enter it again on the applicable
+page. The `mode` query parameter changes the Human Approval page's display.
+The selected backend's policy determines which operations require approval.
 
 ## Architecture
 
@@ -138,20 +143,13 @@ cd ../travel-chat-agent
 
 This deploys both the backend (travel-chat-agent) and frontend (chat-ui) to a local Kind cluster.
 
-### Access URLs (After Port Forwarding)
-
-After deployment, set up port forwarding:
-
-```bash
-# From travel-chat-agent directory
-./setup.sh full-deploy
-```
+### Access URLs
 
 All services are accessible via `*.localhost` Ingress routes (no port-forwarding needed):
 
 | Service | URL | Description |
 |---------|-----|-------------|
-| **Chat UI** | **http://chat.localhost** | Web interface (open this in browser) |
+| **Chat UI** | **http://chat.localhost** | Launcher for the chat interfaces |
 | Travel Chat Agent | http://travel-chat-agent.localhost | Backend API |
 | DevOps Chat Agent | http://devops-chat-agent.localhost | DevOps backend API |
 | HITL Agent | http://hitl-agent.localhost | Human-in-the-loop backend API |
@@ -235,14 +233,7 @@ The request ID is attached as a **tag** to spans, so use the Tags field in Jaege
 
 ### Jaeger Access
 
-After deploying with `./setup.sh full-deploy`, access Jaeger:
-
-```bash
-# From travel-chat-agent directory
-./setup.sh forward-all
-```
-
-Then open http://localhost:16686
+Open http://jaeger.localhost after deploying the shared infrastructure.
 
 ## Troubleshooting
 

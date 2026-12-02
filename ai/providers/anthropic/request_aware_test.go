@@ -305,6 +305,7 @@ func TestClientStream_ReturnsRequestReport(t *testing.T) {
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1}}}\n\n")
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n")
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
 	}))
 	defer server.Close()
 
@@ -337,7 +338,7 @@ func TestClientPrepareAIRequest_RejectsUnrepresentablePortableIntent(t *testing.
 	client := NewClient("anthropic-key", "", &core.NoOpLogger{})
 
 	reasoning := core.NewAIRequest("hello", "")
-	reasoning.Generation.ReasoningEffort = core.SetAIParameter("high")
+	reasoning.Generation.ReasoningEffort = core.SetAIParameter("none")
 	_, err := client.prepareInvocation(t.Context(), reasoning, false)
 	if !errors.Is(err, core.ErrAIRequestFeatureUnsupported) {
 		t.Fatalf("reasoning effort error = %v", err)
@@ -368,8 +369,8 @@ func TestPrepareInvocationValidatesThenRoutesBeforePolicy(t *testing.T) {
 	client.endpointResolver = resolver
 
 	invalid := core.NewAIRequest("hello", "invalid")
-	invalid.Generation.ReasoningEffort = core.SetAIParameter("high")
-	if _, err := client.prepareInvocation(t.Context(), invalid, false); !errors.Is(err, core.ErrAIRequestFeatureUnsupported) {
+	invalid.Generation.ReasoningEffort.Mode = core.AIParameterMode(99)
+	if _, err := client.prepareInvocation(t.Context(), invalid, false); err == nil {
 		t.Fatalf("invalid intent error = %v", err)
 	}
 	if got := resolver.calls.Load(); got != 0 {

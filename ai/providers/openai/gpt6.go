@@ -1,10 +1,11 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/truvaagents/truva-g3/ai/internal/openaimodel"
-	"github.com/truvaagents/truva-g3/ai/providerkit/openaiwire"
 	"github.com/truvaagents/truva-g3/ai/requestpolicy"
 	"github.com/truvaagents/truva-g3/core"
 )
@@ -13,41 +14,77 @@ import (
 // endpoint that happens to speak the OpenAI wire protocol. Validate after
 // application policy so developers can repair inherited native parameters.
 type gpt6Draft struct {
-	*openaiwire.Draft
+	*nativeDraft
 }
 
 func (d *gpt6Draft) PolicyFingerprintIdentity() string {
-	return d.Draft.PolicyFingerprintIdentity() + "|gpt6-chat-v1"
+	identity := d.nativeDraft.PolicyFingerprintIdentity()
+	if identity == "" {
+		return ""
+	}
+	if d.Info().Surface == responsesSurface {
+		return identity + "|gpt6-responses-v1"
+	}
+	return identity + "|gpt6-chat-v1"
 }
 
 func (d *gpt6Draft) Validate() error {
-	if err := d.Draft.Validate(); err != nil {
+	if err := d.nativeDraft.Validate(); err != nil {
 		return err
 	}
 	for _, name := range []string{"reasoning_effort", "temperature", "top_p", "top_logprobs", "logprobs", "tools", "tool_choice", "functions", "function_call"} {
 		if containsNonCanonicalKey(d.Body(), name) {
-			return gpt6ParameterError(name, "use the canonical lowercase field name")
+			return d.parameterError(name, "use the canonical lowercase field name")
 		}
 	}
 	effort := ""
-	if value, present := d.Get("/reasoning_effort"); present {
+	effortPath := d.effortPath()
+	if value, present := d.Get(effortPath); present {
 		var ok bool
 		effort, ok = value.(string)
 		if !ok || !validGPT6Effort(d.Info().ResolvedModel, effort) {
-			return gpt6ParameterError("reasoning_effort", "use low, medium, high, xhigh or max; none is supported only by GPT-6 Sol and Luna, not GPT-6.1 Sol")
+			return d.parameterError(effortPath[1:], "select a reasoning effort supported by the model")
 		}
 	}
 	if effort != "none" {
 		for _, name := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
 			if _, present := d.Get("/" + name); present {
-				return gpt6ParameterError(name, "remove sampling/logprob controls when reasoning is active")
+				return d.parameterError(name, "remove sampling/logprob controls when reasoning is active")
 			}
 		}
+	}
+	if d.Info().Surface == responsesSurface && openaimodel.IsGPT62(d.Info().ResolvedModel) {
+		if err := d.validateResponsesInclude(); err != nil {
+			return err
+		}
+	}
+	if d.Info().Surface == responsesSurface || effort != "none" || openaimodel.MatchesFamily(d.Info().ResolvedModel, "gpt-6.1-terra") {
 		for _, name := range []string{"tools", "tool_choice", "functions", "function_call"} {
 			if _, present := d.Get("/" + name); present {
-				return gpt6ParameterError(name, "native tools require a Responses API adapter for GPT-6 Astra and GPT-6.1 Sol; original GPT-6 Sol and GPT-6 Luna allow Chat Completions tools only with reasoning_effort=none")
+				return d.parameterError(name, "this request profile cannot run native tools")
 			}
 		}
+	}
+	return nil
+}
+
+func (d *gpt6Draft) validateResponsesInclude() error {
+	if containsNonCanonicalKey(d.Body(), "include") {
+		return d.parameterError("include", "use the canonical lowercase field name")
+	}
+	value, exists := d.Get("/include")
+	if !exists {
+		return nil
+	}
+	// Extras and policy patches can carry typed slices, arrays or JSON values.
+	// Check the same representation that the request encoder sends.
+	raw, err := json.Marshal(value)
+	var fields []string
+	if err != nil || json.Unmarshal(raw, &fields) != nil {
+		return d.parameterError("include", "supply an array of Responses include values or null")
+	}
+	if slices.Contains(fields, "message.output_text.logprobs") {
+		return d.parameterError("include", "remove message.output_text.logprobs for GPT-6.2")
 	}
 	return nil
 }
@@ -63,13 +100,17 @@ func validGPT6Effort(model, effort string) bool {
 	}
 }
 
-func gpt6ParameterError(name, guidance string) error {
+func (d *gpt6Draft) parameterError(name, guidance string) error {
+	stage, feature := "gpt6-chat-contract", "gpt6.chat_completions."
+	if d.Info().Surface == responsesSurface {
+		stage, feature = "gpt6-responses-contract", "gpt6.responses."
+	}
 	return &requestpolicy.PolicyError{
-		Stage: "gpt6-chat-contract",
+		Stage: stage,
 		Path:  "/" + name,
 		Err: fmt.Errorf("%s: %w", guidance, &core.AIRequestFeatureError{
 			ClientType: "*openai.Client",
-			Feature:    "gpt6.chat_completions." + name,
+			Feature:    feature + name,
 		}),
 	}
 }

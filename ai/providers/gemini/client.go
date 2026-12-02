@@ -45,7 +45,7 @@ func NewClient(apiKey, baseURL string, logger core.Logger) *Client {
 		BaseClient:     base,
 		apiKey:         apiKey,
 		baseURL:        baseURL,
-		requestPolicy:  newRequestPolicyEngine(),
+		requestPolicy:  newRequestPolicyEngine(strings.TrimRight(baseURL, "/") == DefaultBaseURL),
 		requestTimeout: timeout,
 	}
 }
@@ -187,10 +187,14 @@ func (client *Client) Generate(
 	if err != nil {
 		return resultFromPrepared(prepared, nil, nil), err
 	}
+	if decoded.Response.ServiceTier == "" {
+		decoded.Response.ServiceTier = servedGeminiTier(response.Header.Get("x-gemini-service-tier"))
+	}
 	client.LogResponseMetadata(ctx, providers.ResponseObservation{
 		Provider:      "gemini",
 		ProviderAlias: "gemini",
 		SemanticModel: prepared.Model,
+		ServiceTier:   decoded.Response.ServiceTier,
 		Usage:         decoded.Response.Usage,
 		Duration:      time.Since(started),
 	})
@@ -284,16 +288,20 @@ func (client *Client) Stream(
 		return resultFromPrepared(prepared, nil, nil), err
 	}
 	var content strings.Builder
-	var usage normalizedUsage
+	usage := normalizedUsage{ServiceTier: servedGeminiTier(response.Header.Get("x-gemini-service-tier"))}
 	var finishReason string
+	model := prepared.Model
 	chunkIndex := 0
 	currentResult := func() *core.AIResult {
 		tokenUsage, details := usage.coreUsage()
 		return resultFromPrepared(prepared, &core.AIResponse{
-			Content:  content.String(),
-			Model:    prepared.Model,
-			Provider: "gemini",
-			Usage:    tokenUsage,
+			Content:       content.String(),
+			ContentSource: geminiContentSource(content.Len()),
+			FinishReason:  finishReason,
+			ServiceTier:   usage.ServiceTier,
+			Model:         model,
+			Provider:      "gemini",
+			Usage:         tokenUsage,
 		}, details)
 	}
 
@@ -303,13 +311,14 @@ func (client *Client) Stream(
 			if errors.Is(decodeErr, io.EOF) {
 				break
 			}
-			if content.Len() > 0 {
+			if content.Len() > 0 || finishReason != "" {
 				return currentResult(), errors.Join(core.ErrStreamPartiallyCompleted, decodeErr)
 			}
 			return resultFromPrepared(prepared, nil, nil), decodeErr
 		}
-		if event.Usage != nil {
-			usage = *event.Usage
+		usage.mergeStreamUsage(event.Usage)
+		if event.ModelVersion != "" {
+			model = event.ModelVersion
 		}
 		if event.FinishReason != "" {
 			finishReason = event.FinishReason
@@ -320,7 +329,7 @@ func (client *Client) Stream(
 				Content: event.Text,
 				Delta:   true,
 				Index:   chunkIndex,
-				Model:   prepared.Model,
+				Model:   model,
 			})
 			chunkIndex++
 			if callbackErr != nil {
@@ -329,9 +338,6 @@ func (client *Client) Stream(
 				return currentResult(), callbackErr
 			}
 		}
-		if event.Done {
-			break
-		}
 	}
 
 	result = currentResult()
@@ -339,7 +345,7 @@ func (client *Client) Stream(
 		Delta:        false,
 		Index:        chunkIndex,
 		FinishReason: finishReason,
-		Model:        prepared.Model,
+		Model:        model,
 		Usage:        &result.Response.Usage,
 	})
 	if finalErr != nil {
@@ -350,6 +356,7 @@ func (client *Client) Stream(
 		Provider:      "gemini",
 		ProviderAlias: "gemini",
 		SemanticModel: prepared.Model,
+		ServiceTier:   result.Response.ServiceTier,
 		Usage:         result.Response.Usage,
 		Duration:      time.Since(started),
 	})
@@ -389,6 +396,9 @@ func (client *Client) finishProviderSpan(
 	defer span.End()
 	duration := time.Since(started)
 	span.SetAttribute("ai.duration_ms", duration.Milliseconds())
+	if result != nil && result.Response != nil && result.Response.ServiceTier != "" {
+		span.SetAttribute("ai.service_tier", result.Response.ServiceTier)
+	}
 	if err != nil {
 		span.SetAttribute("ai.status", "error")
 		client.observeErrorWithDuration(ctx, span, operation, "provider_client", err, duration)

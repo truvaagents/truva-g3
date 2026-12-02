@@ -1475,7 +1475,7 @@ TRUVAG3_SKILL_ACTIVATION_MODEL=fast
 TRUVAG3_SKILL_RESOURCE_MODEL=fast
 
 # Optional provider-specific definitions of the portable "fast" alias.
-TRUVAG3_OPENAI_MODEL_FAST=gpt-5.6-luna
+TRUVAG3_OPENAI_MODEL_FAST=gpt-6-luna
 TRUVAG3_ANTHROPIC_MODEL_FAST=your-approved-anthropic-model-id
 TRUVAG3_GROQ_MODEL_FAST=your-approved-groq-model-id
 ```
@@ -3281,7 +3281,7 @@ TRUVAG3_SKILL_CACHE_MAX_BYTES=16777216
 TRUVAG3_SKILL_REGISTRY_READ_TIMEOUT=5s
 TRUVAG3_SKILL_ACTIVATION_MODEL=fast
 TRUVAG3_SKILL_RESOURCE_MODEL=fast
-TRUVAG3_OPENAI_MODEL_FAST=gpt-5.6-luna
+TRUVAG3_OPENAI_MODEL_FAST=gpt-6-luna
 ```
 
 For every runtime, authoring, and Registry Viewer host variable, see the

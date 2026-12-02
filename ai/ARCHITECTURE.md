@@ -1,6 +1,6 @@
 # TruvaG3 AI Module Architecture
 
-**Version**: 1.26
+**Version**: 1.29
 **Module**: `github.com/truvaagents/truva-g3/ai`
 **Purpose**: Production-grade AI provider abstraction with multi-provider support
 **Audience**: Framework developers, application developers, operations teams
@@ -88,7 +88,90 @@
 | `AIAgent` | Agent with AI + discovery capabilities | `ai_agent.go` |
 | `AITool` | Tool with AI capabilities (no discovery) | `ai_tool.go` |
 
+### OpenAI Fast and Ultrafast Processing
+
+The native adapter selects the wire surface before route resolution. Request
+policy sees that surface and uses its native body paths.
+
+```text
+Precedence (highest first):
+per-call legacy service_tier → client extra → TRUVAG3_OPENAI_SERVICE_TIER
+                                  ↓
+                    choose surface before routing
+                      ├─ Standard/Fast → Chat Completions
+                      └─ Ultrafast     → HTTP Responses
+                                  ↓
+                    resolve route → apply policy → validate → send
+```
+
+**Routing and construction rules**
+
+| Contract | Enforcement |
+|---|---|
+| Ultrafast model set | GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra |
+| Codec selection | Explicit `openaiwire.Config.ResponsesAPI`; Chat Completions codecs may use their own surface version for cache identity |
+| Policy tier changes | Cannot cross the selected API-surface boundary |
+| GPT-6.2 | Rejects Flex and `message.output_text.logprobs` in the final Responses `include` list |
+| Factory validation | Invalid client tier/effort vocabulary returns `core.ErrInvalidConfiguration`, including chain construction |
+| Environment defaults | Effort and tier are read once at construction; blank values inherit provider defaults |
+| Explicit empty effort | `WithReasoningEffort("")` or `WithChainReasoningEffort("")` selects the model default |
+| Final validation | Checks the effective combination after model and alias resolution |
+| Compatible endpoint auto-detection | The selected provider alias owns model selection and defaults |
+| Explicit base URL without alias | Retains the native OpenAI contract |
+
+**Responses request mapping**
+
+The profile is stateless and shares the native Chat Completions credentials,
+replay rules, and SSE event limit. For example, a JSON request maps to these
+body fields (excerpt):
+
+```json
+{
+  "store": false,
+  "input": [{"role": "developer", "content": "Return the requested JSON object."}],
+  "text": {"format": {"type": "json_object"}},
+  "max_output_tokens": 4000
+}
+```
+
+System guidance becomes the leading developer message. The request report
+records the effective `max_output_tokens` budget.
+
+| Response content | Framework behavior |
+|---|---|
+| Final assistant text or refusal | Preserve in `Content` |
+| Published reasoning summary | Preserve separately in `ReasoningContent` |
+| Assistant message marked `commentary` | Exclude from the answer |
+| Provider-reported tier | Populate `AIResponse.ServiceTier`, success log, and span |
+| Exhausted output budget | Report `FinishReason=max_output_tokens` |
+
+**Streaming invariants**
+
+- Emit known final text in message order. When phase is unknown, wait for a
+  completed item with an explicit phase or the terminal response.
+- Use complete snapshots to recover missing suffixes. Reconcile reasoning
+  summaries by output index and summary part, including pre-terminal snapshots.
+- If a snapshot contradicts delivered text, preserve the partial answer and
+  return `core.ErrStreamPartiallyCompleted`.
+- Delivery on either answer or reasoning channel prevents retry and failover.
+
+**Cache identity and scope**
+
+The fingerprint includes the surface, effective requested tier, supported
+effort, and output format. Plain text and JSON objects have distinct identities
+on both native OpenAI surfaces. Native schema extras bypass AI-output caching;
+versioned schema policy uses its policy version.
+
+Tool-call lifecycles, multimodal input, background jobs, and provider-managed
+conversations require a broader request/result contract. See the
+[configuration examples](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing).
+
 ### Explicit OpenAI-Wire Token Budgets
+
+The native OpenAI adapter recognizes GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.1
+Terra, including their hyphen-suffixed model families. The reviewed exact IDs
+have a 128,000-token output ceiling and active reasoning defaults. GPT-6.2
+requires an active effort when supplied. GPT-6.1 Terra also accepts `none`.
 
 Every `openaiwire.RequestProfile` declares both its token-field spelling and
 its token-budget policy. `TokenBudgetExact` sends the portable maximum
@@ -179,18 +262,18 @@ of the shared catalog, including Azure, resolve the same new default/fast models
 application endpoint resolvers remain responsible for deployment mappings.
 Resolved model identity already participates in request fingerprints, so the
 default change does not require a new global policy version.
-The existing multiplier applies to effective nonempty reasoning effort other
-than `none`, including inherited client/chain defaults. A call that supplies no
-effort can therefore still trigger scaling. Reviewed exact native GPT-6
-Astra/Sol/Luna and GPT-6.1 Sol, and routed GPT-6 Luna/GPT-6.1 Sol, also scale
-when effort is absent because their upstream defaults reason. No wire effort
-is imposed. `none`, explicit omission and native-extra-only reasoning remain
-exact. Unknown models/snapshots and Azure default reasoning are not inferred.
+The multiplier applies when a call sets or inherits an active reasoning
+effort. Models with reviewed reasoning defaults also receive headroom when
+effort is unset. They include native GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and
+Terra, GPT-6.2 Sol and Astra, and OpenRouter's GPT-6 Luna and GPT-6.1 Sol.
+In that case the adapter leaves the effort field unset. An explicit `none`,
+an explicit omission, or effort supplied only through native extras keeps the
+original budget. The adapter infers no default effort for other snapshots or Azure.
 
 The default multiplier is three; explicit scaling applies equally to every
 effective active effort, explicit or inherited. The OpenAI-compatible adapter
 enforces reviewed 128,000-token ceilings for exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna and GPT-6.1 Sol IDs, and exact OpenRouter GPT-5.6 Luna,
+GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra and GPT-6.2 Sol/Astra IDs, and exact OpenRouter GPT-5.6 Luna,
 GPT-6 Luna/GPT-6.1 Sol IDs. The two GPT-5.6 entries add capacity only, not
 model-default reasoning inference. Added headroom for a valid base is bounded
 in both policy modes: base 50,000 with multiplier 3 becomes 128,000, including
@@ -213,19 +296,17 @@ application rules, middleware and per-request patches. Its versioned contract
 participates in the policy fingerprint. Developers may repair inherited native
 settings at those seams; they cannot bypass the final provider contract:
 
-- Original GPT-6 Astra, Sol and Luna, plus GPT-6.1 Sol, accept `low`, `medium`,
-  `high`, `xhigh`, `max`. Only original GPT-6 Sol and GPT-6 Luna accept `none`;
-  the adapter does not silently replace it.
+- GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and Terra, and GPT-6.2 Astra and Sol
+  accept `low`, `medium`, `high`, `xhigh`, and `max`. GPT-6 Sol, GPT-6 Luna,
+  and GPT-6.1 Terra also accept `none`.
 - Active/default reasoning rejects `temperature`, `top_p`, `logprobs` and
   `top_logprobs`. The existing codec omits inherited default temperature.
   Other incompatible native fields must be removed explicitly by the caller
   or its request policy. Case-variant restricted field names fail closed.
-- Reasoning with native tools requires a Responses API adapter. Original GPT-6
-  Sol and GPT-6 Luna permit Chat Completions tool parameters only with
-  `reasoning_effort=none`; GPT-6 Astra and GPT-6.1 Sol require Responses for tools.
-  This change does not add a native tool-result lifecycle or Responses adapter.
-  Framework orchestration's JSON plans are ordinary generation, not native
-  function-calling requests, and work for the supported GPT-6 variants.
+- GPT-6 Sol and GPT-6 Luna permit Chat Completions tool parameters with
+  `reasoning_effort=none`. GPT-6 Astra, GPT-6.1 Sol and Terra, and GPT-6.2 Astra
+  and Sol require the Responses API for native tools. Framework orchestration
+  uses JSON text generation for its plans and manages its own tool lifecycle.
 
 These guards are provider-local. They change no `core` contract, orchestration
 workflow, provider-chain order or application budget; alias migrations are
@@ -1510,9 +1591,12 @@ behind its build tag. Providers without a request adapter return
 
 ### Anthropic Cost-Focused Alias Refresh
 
-The Anthropic catalog maps `fast` to `claude-haiku-5-5` and `smart`/`code`/`vision`
-to `claude-opus-5-5`. `default` and `premium` retain Sonnet 5 and Fable 5:
-their newer versions lower cache-read prices but not standard token prices.
+The Anthropic catalog maps `fast` to `claude-haiku-5-5`, `smart`/`code`/`vision`
+to `claude-opus-5-5`, and `premium` to `claude-fable-5-2`. Fable 5.2 matched
+Fable 5 on the bounded travel evaluations and lowered their estimated cost.
+Its standard input and output rates are $8 and $40 per million tokens.
+`default` uses Sonnet 5, which accepts existing native disabled-thinking
+requests. Sonnet 5.5 remains available by explicit model ID.
 This is provider-owned configuration, not orchestration routing. Nonempty
 environment overrides and explicit model pins retain precedence. Vertex Claude
 resolvers receive the new semantic IDs; publisher/deployment mappings remain
@@ -1532,6 +1616,92 @@ their sampling behavior. Unknown model handling is unchanged.
 Adaptive thinking and changed native extra contracts require adopter review;
 exact configured budgets are not silently raised. See the
 [migration and verification scope](README.md#anthropic-october-2026-alias-refresh).
+
+### Gemini GenerateContent and Claude Messages controls
+
+**Gemini model selection and routing**
+
+| Concern | Contract |
+|---|---|
+| `default` alias | Stable `gemini-4-neon` |
+| `fast` and `vision` aliases | `gemini-3.5-flash-lite` |
+| Configured alias override | Takes precedence over the built-in mapping |
+| Generation URL | Preserves the selected exact model ID |
+| Verified Google-side reroute | Uses successor capabilities on the native endpoint |
+| Custom route | Retains its exact-ID compatibility rules |
+| Fingerprint | Includes the resolved model and dated capability snapshot identity |
+
+The November 23 acceptance run verified a tool-assisted travel request and
+bounded JSON extraction on Flash-Lite. A separate native vision check extracted
+all four expected chart counts. Flash-Lite is Google's migration target for
+2.5 Flash. [Neon model card](https://aistudio.google.com/docs/models/gemini-4-neon)
+
+The dated capability snapshot distinguishes Google-side reroutes from endpoint
+retirements. The native 2.5 Flash URL uses 3.5 Flash-Lite capabilities. The
+2.5 Pro URL returned HTTP 404 in the December 2 probe and retains its exact-ID
+rules. Gemini validates effort, tier, schema envelope, and method-specific
+output limits after request policy. Both methods protect `store=false`.
+
+| Model | Buffered REST output ceiling | Streaming ceiling |
+|---|---:|---:|
+| Gemini 4 Carbon/Argon | 32,768 | 65,536 |
+| Gemini 4 Hydrogen/Neon | 65,536 | 65,536 |
+
+**Gemini completion and replay**
+
+```text
+GenerateContent / streamGenerateContent
+  ├─ candidate result → preserve finish value (including CONTINUATION)
+  └─ prompt block     → preserve block reason and usage; end failover
+
+streamGenerateContent
+  → select candidate index zero → collect finish → collect trailing usage
+```
+
+The adapter performs one generation call. EOF or `[DONE]` before completion
+returns an error. Failure after visible text, a prompt block, or the selected
+candidate's finish returns the partial result with
+`core.ErrStreamPartiallyCompleted`. The result retains the reason and usage
+received so far and prevents replay even when the candidate has no text.
+[Google limits](https://aistudio.google.com/docs/long-decode?generate-content=true) ·
+[GenerateContent response](https://aistudio.google.com/api-reference/generate-content)
+
+**Claude preparation and completion**
+
+| Stage | Contract |
+|---|---|
+| Portable effort | Translate to `output_config.effort` for the reviewed route and exact semantic model |
+| Vertex route | Keep the publisher/deployment ID separate from the semantic model |
+| Per-call intent and fingerprint preparation | Work on request-local copies of defaults |
+| Final draft validation | Check model-dependent thinking modes and known Fast restrictions |
+| Constructor effort | Reject unknown portable values with `core.ErrInvalidConfiguration`. Check the model-specific subset after request policy. |
+| Model-specific effort | Direct Messages and Google-managed Vertex validate the same levels for each reviewed semantic model. See the [Claude effort table](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#configure-claude-effort-and-fast-processing) for exact IDs and supported values. |
+| Haiku 4.5 | Omit an inherited portable default and record the adjustment. An explicit nonempty per-call portable effort returns a feature error. |
+| Unsupported effective effort or unresolved portable JSON | Return a request-feature error; the chain may try a compatible entry before output |
+| Completed HTTP 200 refusal or token limit | Return finish reason and usage, including an empty answer; end failover |
+| Successful stream | Require `message_stop` |
+| Interrupted stream after text or stop reason | Preserve partial result and prevent failover |
+| Token budget | Provider caps and reasoning defaults never increase the application's budget |
+
+Prompt usage includes uncached input, cache writes, and cache reads. Usage
+details retain cache-read tokens. Streaming replaces each cumulative counter
+only when its field is present. Portable output omission removes the matching
+sibling from `output_config`; request policy may supply a native schema.
+
+**Shared observation and cache rules**
+
+| Value | Destination or identity rule |
+|---|---|
+| Served tier | Adapter-normalized `AIResponse.ServiceTier`, provider log, and span |
+| Claude served speed | Separate provider log/span field |
+| Tier and speed | Excluded from metric labels |
+| Effective effort and requested mode | Included in cache identity |
+| Gemini text, JSON, enum output | Distinct cache identities. The legacy enum form pairs `text/x.enum` with `responseSchema`. |
+| Schema in a versioned rule or patch | Uses that version in cache identity |
+| Unversioned schema extras | Unstable preflight; bypass AI-output caching |
+| Claude manual thinking budget | Bypass AI-output caching |
+
+See the [provider configuration and schema examples](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls).
 
 ### Effective Request-Report Contract
 
@@ -1716,8 +1886,9 @@ profiles are selected by provider configuration or an exact provider alias,
 never inferred from a hostname or arbitrary URL shape. Credentials remain
 outside both profiles and drafts.
 
-`ai/providerkit/openaiwire` is the public extension package for OpenAI-compatible
-Chat Completions adapters. Its codec owns:
+`ai/providerkit/openaiwire` is the public extension package for OpenAI-wire
+adapters. It provides a Chat Completions codec and an explicit HTTP Responses
+codec. Each codec owns:
 
 - construction and validation of the policy-editable request draft;
 - encoding the finalized request body;
@@ -1854,7 +2025,8 @@ ARN.
 |-------------------|----------------|--------------------------|------------------------|
 | Anthropic and `anthropic.vertex` | Messages / Vertex publisher prediction | Yes | Yes |
 | Azure OpenAI v1/classic | Profiled Chat Completions | Yes | Yes; resolver required |
-| OpenAI and compatible aliases | Chat Completions via `openaiwire` | Yes | Yes |
+| Native OpenAI | Chat Completions for Standard and Fast, HTTP Responses for Ultrafast | Yes | Yes |
+| OpenAI-compatible aliases | Chat Completions via `openaiwire` | Yes | Yes |
 | Bedrock (`bedrock` build tag) | Converse SDK draft | Yes | SDK destination resolver only; AWS SDK owns HTTP, credentials, signing, and region |
 | Gemini | GenerateContent `v1beta` | Yes | Yes |
 
@@ -2168,6 +2340,8 @@ client, _ := ai.NewClient(
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.29 | 2026-11-23 | Document Gemini and Claude model aliases, reasoning and processing controls, structured output, streaming completion, and cache behavior. |
+| 1.28 | 2026-11-21 | Add native OpenAI GPT-6.2 and GPT-6.1 Terra contracts, processing tiers, and stateless Ultrafast text streaming with separate reasoning summaries and reported tier metadata |
 | 1.27 | 2026-11-03 | Reject ambiguous SDK-reused Bedrock text blocks through the existing decode-error/report path; preserve distinct repeated text and advance the provider-local cache identity to v6 |
 | 1.26 | 2026-10-17 | Set only OpenRouter default/smart aliases to DeepSeek v4.1 Flash and GLM 5.3; declare independently reviewed exact GLM 5.3 JSON-object support only; document concrete-alias cache eligibility under existing rules; preserve fast/code, exact router pass-through, environment overrides and budget contracts |
 | 1.25 | 2026-10-14 | Preserve buffered decoder and observed reader cause identity; distinguish clean-EOF JSON decoding from actual read failures; classify credible OpenRouter 408 for bounded recovery while retaining status; deduplicate expired attempt-context causes and document terminal provider-call deadlines and stream no-replay |

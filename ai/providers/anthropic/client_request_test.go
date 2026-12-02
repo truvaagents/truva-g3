@@ -52,8 +52,9 @@ func TestClient_GenerateResponse_MergesExtrasResponseFormatAndHeaders(t *testing
 		Model:          "claude-haiku-4-5",
 		ResponseFormat: "json",
 		Extra: map[string]interface{}{
-			"top_k": 7,
-			"top_p": 0.8,
+			"output_config": testClaudeOutputConfig(),
+			"top_k":         7,
+			"top_p":         0.8,
 		},
 		Headers: map[string]string{
 			"x-default":         "request",
@@ -65,8 +66,11 @@ func TestClient_GenerateResponse_MergesExtrasResponseFormatAndHeaders(t *testing
 		t.Fatalf("GenerateResponse returned error: %v", err)
 	}
 
-	if got := capturedBody["response_format"]; got != "json" {
-		t.Fatalf("expected response_format=json, got %#v", got)
+	if capturedBody["response_format"] != nil {
+		t.Fatal("legacy portable format reached the wire")
+	}
+	if format := capturedBody["output_config"].(map[string]interface{})["format"]; !isClaudeJSONSchema(format) {
+		t.Fatalf("native format = %#v", format)
 	}
 	if got := capturedBody["top_p"]; got != 0.8 {
 		t.Fatalf("expected request extra top_p to override default extra, got %#v", got)

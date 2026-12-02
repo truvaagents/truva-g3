@@ -3,14 +3,14 @@ package gemini
 import "strings"
 
 const (
-	capabilitySnapshotVersion       = "gemini-generate-content-v1beta-2026-08-17"
+	capabilitySnapshotVersion       = "gemini-generate-content-v1beta-2026-12-02"
 	lifecycleExclusionThresholdDays = 45
 	geminiInputTokenLimit           = 1_048_576
 	geminiOutputTokenLimit          = 65_536
-	geminiLifecycleSource           = "https://ai.google.dev/gemini-api/docs/deprecations"
-	geminiModelCapabilitySource     = "https://ai.google.dev/gemini-api/docs/models"
-	geminiThinkingCapabilitySource  = "https://ai.google.dev/gemini-api/docs/generate-content/thinking"
-	geminiLatestModelContractSource = "https://ai.google.dev/gemini-api/docs/latest-model"
+	geminiLifecycleSource           = "https://aistudio.google.com/docs/deprecations"
+	geminiModelCapabilitySource     = "https://aistudio.google.com/docs/models"
+	geminiThinkingCapabilitySource  = "https://aistudio.google.com/docs/thinking?generate-content=true"
+	geminiLatestModelContractSource = "https://aistudio.google.com/docs/whats-new-gemini-3.8"
 )
 
 type thinkingLevelSet uint8
@@ -20,6 +20,7 @@ const (
 	thinkingLow
 	thinkingMedium
 	thinkingHigh
+	thinkingXHigh
 )
 
 type generationMethodSet uint8
@@ -62,6 +63,8 @@ type modelCapabilities struct {
 	Surfaces                 wireSurfaceSet
 	InputTokenLimit          int
 	OutputTokenLimit         int
+	StreamOutputTokenLimit   int
+	SupportsProcessingTiers  bool
 	ThinkingLevels           thinkingLevelSet
 	Temperature              floatCapability
 	TopP                     floatCapability
@@ -82,6 +85,8 @@ type modelCoverageDecision struct {
 	ShutdownOn           string
 	DaysRemaining        int
 	Replacement          string
+	RerouteOn            string
+	Rerouted             bool
 	Included             bool
 	ExclusionExplanation string
 }
@@ -90,21 +95,27 @@ func lifecycleAllowsInclusion(shutdownOn string, daysRemaining int) bool {
 	return strings.TrimSpace(shutdownOn) == "" || daysRemaining >= lifecycleExclusionThresholdDays
 }
 
-// This is dated evidence, not runtime discovery. The Gemini 2.5 models remain
-// covered because the authoritative public Gemini API schedule had no
-// announced shutdown date on 2026-08-17.
+// The snapshot keeps API reroutes separate from endpoint retirements. An
+// already-rerouted endpoint can remain a supported exact model ID.
+// The 2.5 Pro URL returned 404 in the post-cutoff check. Preserve its exact-ID
+// rules until a native generation confirms the documented 3.8 Flash route.
 var modelCoverageSnapshot = [...]modelCoverageDecision{
-	{ModelID: "gemini-2.5-pro", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-2.5-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-2.5-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3.1-pro-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3.1-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", ShutdownOn: "2027-05-07", DaysRemaining: 263, Replacement: "gemini-3.5-flash-lite", Included: true},
-	{ModelID: "gemini-3-flash-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Replacement: "gemini-3.6-flash", Included: true},
-	{ModelID: "gemini-3.5-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3.5-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3.6-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3.7-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", DaysRemaining: -1, Included: true},
-	{ModelID: "gemini-3-pro-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-08-17", ShutdownOn: "2026-03-09", DaysRemaining: -161, Replacement: "gemini-3.1-pro-preview", Included: false, ExclusionExplanation: "retired before the capability snapshot"},
+	{ModelID: "gemini-2.5-pro", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-12-02", DaysRemaining: -1, RerouteOn: "2026-12-01", Replacement: "gemini-3.8-flash", Included: true},
+	{ModelID: "gemini-2.5-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-12-02", DaysRemaining: -1, RerouteOn: "2026-12-01", Rerouted: true, Replacement: "gemini-3.5-flash-lite", Included: true},
+	{ModelID: "gemini-2.5-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-3.1-pro-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-3.1-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", ShutdownOn: "2027-05-07", DaysRemaining: 166, Replacement: "gemini-3.5-flash-lite", Included: true},
+	{ModelID: "gemini-3-flash-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Replacement: "gemini-3.6-flash", Included: true},
+	{ModelID: "gemini-3.5-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Rerouted: true, Replacement: "gemini-3.6-flash", Included: true},
+	{ModelID: "gemini-3.5-flash-lite", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-3.6-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-3.7-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Rerouted: true, Replacement: "gemini-3.8-flash", Included: true},
+	{ModelID: "gemini-3.8-flash", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-4-argon", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-4-carbon", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-4-hydrogen", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-4-neon", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", DaysRemaining: -1, Included: true},
+	{ModelID: "gemini-3-pro-preview", Surface: "generate-content", LifecycleSource: geminiLifecycleSource, CapabilitySource: geminiModelCapabilitySource, EvaluatedOn: "2026-11-22", ShutdownOn: "2026-03-09", DaysRemaining: -258, Replacement: "gemini-3.1-pro-preview", Included: false, ExclusionExplanation: "retired before the capability snapshot"},
 }
 
 var defaultSamplingCapabilities = struct {
@@ -119,16 +130,17 @@ var defaultSamplingCapabilities = struct {
 
 func supportedCapabilities(model string, lifecycle modelLifecycle, levels thinkingLevelSet) modelCapabilities {
 	return modelCapabilities{
-		ModelID:          model,
-		LifecycleStage:   lifecycle,
-		Methods:          methodGenerate | methodStream,
-		Surfaces:         surfaceGenerateContent,
-		InputTokenLimit:  geminiInputTokenLimit,
-		OutputTokenLimit: geminiOutputTokenLimit,
-		ThinkingLevels:   levels,
-		Temperature:      defaultSamplingCapabilities.temperature,
-		TopP:             defaultSamplingCapabilities.topP,
-		TopK:             defaultSamplingCapabilities.topK,
+		ModelID:                model,
+		LifecycleStage:         lifecycle,
+		Methods:                methodGenerate | methodStream,
+		Surfaces:               surfaceGenerateContent,
+		InputTokenLimit:        geminiInputTokenLimit,
+		OutputTokenLimit:       geminiOutputTokenLimit,
+		StreamOutputTokenLimit: geminiOutputTokenLimit,
+		ThinkingLevels:         levels,
+		Temperature:            defaultSamplingCapabilities.temperature,
+		TopP:                   defaultSamplingCapabilities.topP,
+		TopK:                   defaultSamplingCapabilities.topK,
 	}
 }
 
@@ -150,11 +162,17 @@ func withCandidateCountForbidden(capabilities modelCapabilities) modelCapabiliti
 	return capabilities
 }
 
-// Sources frozen on 2026-08-17: model IDs and token limits come from the
+// Sources frozen on 2026-11-22: model IDs and token limits come from the
 // model guide/model pages, reasoning subsets from the GenerateContent thinking
 // guide, and sampling/candidate/turn prohibitions from the latest-model guide.
 // Keep the otherwise-unused URL constants above searchable so a refresh starts
 // from the exact same-surface evidence rather than from a cross-surface page.
+func gemini4Capabilities(model string, levels thinkingLevelSet, bufferedLimit int) modelCapabilities {
+	capabilities := latestCapabilities(model, lifecycleStable, levels)
+	capabilities.OutputTokenLimit = bufferedLimit
+	return capabilities
+}
+
 var capabilitySnapshot = [...]modelCapabilities{
 	supportedCapabilities("gemini-2.5-pro", lifecycleStable, 0),
 	supportedCapabilities("gemini-2.5-flash", lifecycleStable, 0),
@@ -166,11 +184,17 @@ var capabilitySnapshot = [...]modelCapabilities{
 	latestCapabilities("gemini-3.5-flash-lite", lifecycleStable, thinkingMinimal|thinkingLow|thinkingMedium|thinkingHigh),
 	latestCapabilities("gemini-3.6-flash", lifecycleStable, thinkingMinimal|thinkingLow|thinkingMedium|thinkingHigh),
 	latestCapabilities("gemini-3.7-flash", lifecycleStable, thinkingLow|thinkingMedium|thinkingHigh),
+	latestCapabilities("gemini-3.8-flash", lifecycleStable, thinkingLow|thinkingMedium|thinkingHigh),
+	gemini4Capabilities("gemini-4-argon", thinkingLow|thinkingMedium|thinkingHigh, 32_768),
+	gemini4Capabilities("gemini-4-carbon", thinkingLow|thinkingMedium|thinkingHigh, 32_768),
+	gemini4Capabilities("gemini-4-hydrogen", thinkingLow|thinkingMedium|thinkingHigh|thinkingXHigh, geminiOutputTokenLimit),
+	gemini4Capabilities("gemini-4-neon", thinkingLow|thinkingMedium|thinkingHigh|thinkingXHigh, geminiOutputTokenLimit),
 }
 
 func capabilitiesForModel(model string) (modelCapabilities, bool) {
 	for _, capabilities := range capabilitySnapshot {
 		if capabilities.ModelID == model {
+			capabilities.SupportsProcessingTiers = supportsProcessingTiers(model)
 			return capabilities, true
 		}
 	}
@@ -205,8 +229,38 @@ func (levels thinkingLevelSet) supports(level string) bool {
 		required = thinkingMedium
 	case "high":
 		required = thinkingHigh
+	case "xhigh":
+		required = thinkingXHigh
 	default:
 		return false
 	}
 	return levels&required != 0
+}
+
+// Use the successor contract for confirmed native API reroutes. Custom
+// endpoints keep the capability row for the model ID the application chose.
+func nativeCapabilities(capabilities modelCapabilities) modelCapabilities {
+	for _, decision := range modelCoverageSnapshot {
+		if decision.ModelID == capabilities.ModelID && decision.Rerouted {
+			successor, ok := capabilitiesForModel(decision.Replacement)
+			if ok {
+				successor.ModelID = capabilities.ModelID
+				return successor
+			}
+			break
+		}
+	}
+	return capabilities
+}
+
+func supportsProcessingTiers(model string) bool {
+	switch model {
+	case "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+		"gemini-3.1-flash-lite", "gemini-3.1-pro-preview", "gemini-3-flash-preview",
+		"gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash",
+		"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon":
+		return true
+	default:
+		return false
+	}
 }

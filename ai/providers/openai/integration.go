@@ -42,7 +42,11 @@ func (c *Client) withRequestTimeout(ctx context.Context) (context.Context, conte
 
 func (c *Client) resolveEndpoint(ctx context.Context, request ai.EndpointRequest) (resolvedRoute, error) {
 	if c.endpointResolver == nil {
-		endpoint, err := parseOpenAIEndpoint(strings.TrimRight(c.baseURL, "/") + "/chat/completions")
+		path := "/chat/completions"
+		if request.Surface == responsesSurface {
+			path = "/responses"
+		}
+		endpoint, err := parseOpenAIEndpoint(strings.TrimRight(c.baseURL, "/") + path)
 		if err != nil {
 			return resolvedRoute{}, err
 		}
@@ -155,7 +159,7 @@ func (c *Client) credentialRequest(prepared *preparedRequest, route resolvedRout
 	request := ai.CredentialRequest{
 		Provider:        "openai",
 		ProviderAlias:   c.getProviderName(),
-		Surface:         "chat-completions",
+		Surface:         chatCompletionsSurface,
 		ResolvedModel:   prepared.Model,
 		RouteIdentity:   route.identity,
 		Deployment:      route.deployment,
@@ -163,6 +167,7 @@ func (c *Client) credentialRequest(prepared *preparedRequest, route resolvedRout
 	}
 	if prepared.Report != nil {
 		request.Operation = prepared.Report.Operation
+		request.Surface = prepared.Report.Surface
 	}
 	return request
 }

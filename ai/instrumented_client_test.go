@@ -154,6 +154,18 @@ func (span *phase6InstrumentedSpan) RecordError(err error) {
 	span.errors = append(span.errors, err)
 }
 
+func TestLogicalSpanReportsProviderOutputLimit(t *testing.T) {
+	client := &InstrumentedAIClient{}
+	for _, reason := range []string{"max_output_tokens", "max_tokens", "MAX_TOKENS"} {
+		span := &phase6InstrumentedSpan{attributes: map[string]interface{}{}}
+		result := &core.AIResult{Response: &core.AIResponse{FinishReason: reason}}
+		client.finishLogicalSpan(span, result, nil, time.Now())
+		if span.attributes["ai.response.token_limit_reached"] != true {
+			t.Fatalf("output limit %q missing from logical span", reason)
+		}
+	}
+}
+
 func (m *mockStreamingAIClientForInstr) StreamResponse(_ context.Context, _ string, _ *core.AIOptions, _ core.StreamCallback) (*core.AIResponse, error) {
 	m.streamCalls++
 	return m.streamResp, m.streamErr

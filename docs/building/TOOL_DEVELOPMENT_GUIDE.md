@@ -1192,6 +1192,9 @@ operation, not evidence that export is working; record the chosen failure policy
 
 ### go.mod
 
+Use Go **1.27.4 or newer** to build this source workspace, as required by
+`go.work`. The module below declares Go 1.27.3 for standalone builds.
+
 Pin published versions of `core` and `telemetry` in the tool module so that the tool also builds outside the repository.
 
 ```gomod
@@ -1685,20 +1688,37 @@ If the tool implements `/ready`, check it separately and verify its behavior
 when a required dependency is unavailable. For local `run` mode use the actual
 listening port instead of the cluster ingress.
 
+#### Standalone Redis
+
+If your local process needs Redis and you do not already have an instance,
+start one bound to loopback. Set `REDIS_URL=redis://localhost:6379` in the
+example's environment before running its supported local command.
+
+```bash
+docker run -d -p 127.0.0.1:6379:6379 redis:8.2.8-alpine
+```
+
 ### Verifying Discovery Registration
 
 Open Registry Viewer at `http://registry.localhost` in the local example
 cluster. Verify the tool's service identity, namespace, advertised address and
 capabilities, and compare the discovered schema with the handler contract.
-Use the deployment's documented discovery API/keyspace for scripted checks;
-do not assume an unversioned Redis key describes the current registry.
+Use the deployment's documented discovery API or keyspace for scripted checks.
+An unversioned Redis key may describe a different registry layout.
+In the shared Kind stack, list services with the Registry Viewer API.
+
+```bash
+curl -fsS http://registry.localhost/api/services
+```
 
 ### Testing with Tracing
 
 The example `full-deploy` path provisions the shared observability stack. Check
-the configured service name and OTLP HTTP endpoint; the supplied cluster
-collector uses port 4318. See the [tracing guide](../observability/DISTRIBUTED_TRACING_GUIDE.md)
-for other deployment topologies.
+the configured service name and OTLP HTTP endpoint. Tool pods in this stack use
+`http://otel-collector:4318`. For a tool running on your host, set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to a reachable OTLP/HTTP URL.
+See the [tracing guide](../observability/DISTRIBUTED_TRACING_GUIDE.md) for other
+deployment topologies.
 
 - Invoke a capability through an agent or a fixture supplying known trace and
   caller headers. In `http://jaeger.localhost`, verify the tool's server span,

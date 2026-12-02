@@ -3,6 +3,7 @@ package gemini
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/truvaagents/truva-g3/ai"
 	"github.com/truvaagents/truva-g3/ai/providers"
@@ -53,6 +54,7 @@ func (factory *Factory) CreateRequestClient(
 		integration.RequestRules,
 		integration.RequestMiddleware,
 		integration.CompatibilityMode,
+		client.usesNativeEndpoint() && integration.EndpointResolver == nil,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("configure Gemini request policy: %w", err)
@@ -93,6 +95,10 @@ func (factory *Factory) createClient(config *ai.AIConfig) (*Client, error) {
 	}
 
 	logger := configuredGeminiLogger(config.Logger)
+	client := NewClient(apiKey, baseURL, logger)
+	if err := applyGeminiClientConfig(client, config); err != nil {
+		return nil, err
+	}
 	logger.Info("Gemini provider initialized", map[string]interface{}{
 		"operation":       "ai_provider_init",
 		"provider":        "gemini",
@@ -103,10 +109,6 @@ func (factory *Factory) createClient(config *ai.AIConfig) (*Client, error) {
 		"model":           config.Model,
 	})
 
-	client := NewClient(apiKey, baseURL, logger)
-	if err := applyGeminiClientConfig(client, config); err != nil {
-		return nil, err
-	}
 	return client, nil
 }
 
@@ -143,9 +145,6 @@ func applyGeminiClientConfig(client *Client, config *ai.AIConfig) error {
 	if config.MaxTokens > 0 {
 		client.DefaultMaxTokens = config.MaxTokens
 	}
-	if config.ReasoningEffort != "" {
-		client.defaultReasoning = config.ReasoningEffort
-	}
 	client.defaultHeaders = providers.MergeStringMaps(nil, config.Headers)
 	if len(config.Extra) > 0 {
 		cloned, err := providers.CloneAIOptions(&core.AIOptions{Extra: config.Extra})
@@ -153,6 +152,38 @@ func applyGeminiClientConfig(client *Client, config *ai.AIConfig) error {
 			return fmt.Errorf("clone Gemini default request extras: %w", err)
 		}
 		client.defaultExtra = cloned.Extra
+	}
+	return applyGeminiGenerationDefaults(client, config)
+}
+
+func applyGeminiGenerationDefaults(client *Client, config *ai.AIConfig) error {
+	const effortEnv = "TRUVAG3_GEMINI_REASONING_EFFORT"
+	const tierEnv = "TRUVAG3_GEMINI_SERVICE_TIER"
+	effort := strings.TrimSpace(os.Getenv(effortEnv))
+	const knownLevels = thinkingMinimal | thinkingLow | thinkingMedium | thinkingHigh | thinkingXHigh
+	if effort != "" && (!knownLevels.supports(effort) || effort != strings.ToLower(effort)) {
+		return fmt.Errorf("%w: %s contains an unsupported effort", core.ErrInvalidConfiguration, effortEnv)
+	}
+	tier := strings.TrimSpace(os.Getenv(tierEnv))
+	if tier != "" && servedGeminiTier(tier) == "" {
+		return fmt.Errorf("%w: %s contains an unsupported tier", core.ErrInvalidConfiguration, tierEnv)
+	}
+	if config.ReasoningEffortSet || config.ReasoningEffort != "" {
+		effort = strings.TrimSpace(config.ReasoningEffort)
+		// A portable chain default may target another provider. Leave its
+		// model compatibility to the effective request, where Set/Omit can repair it.
+		if effort != "" && effort != "none" && effort != "max" &&
+			(effort != strings.ToLower(effort) || !knownLevels.supports(effort)) {
+			return fmt.Errorf("%w: unsupported Gemini client reasoning effort", core.ErrInvalidConfiguration)
+		}
+	}
+	client.defaultReasoning = effort
+	if value, configured := client.defaultExtra["service_tier"]; configured {
+		_, err := geminiProcessingTier(value)
+		return err
+	}
+	if tier != "" {
+		client.defaultExtra = providers.MergeAnyMaps(client.defaultExtra, map[string]interface{}{"service_tier": tier})
 	}
 	return nil
 }

@@ -136,7 +136,7 @@ func NewChainClient(opts ...ChainOption) (*ChainClient, error) {
 			opts = append(opts, WithReasoningTokenMultiplier(config.ReasoningTokenMultiplier))
 		}
 		// Apply reasoning effort if configured
-		if config.ReasoningEffort != "" {
+		if config.ReasoningEffortSet || config.ReasoningEffort != "" {
 			opts = append(opts, WithReasoningEffort(config.ReasoningEffort))
 		}
 		opts = append(opts, WithReasoningContentFallback(config.ReasoningContentFallback))
@@ -159,6 +159,9 @@ func NewChainClient(opts ...ChainOption) (*ChainClient, error) {
 		opts = append(opts, WithMaxRetries(chainPerProviderRetries))
 		entry, err := materializeEntry(legacyProviderEntry(alias, alias, opts...))
 		if err != nil {
+			if errors.Is(err, core.ErrInvalidConfiguration) {
+				return nil, fmt.Errorf("configure AI chain entry %q: %w", alias, err)
+			}
 			// Runtime failures (e.g., missing API keys) are warnings, not errors
 			// This allows partial chain creation when some providers aren't configured
 			errorType, safeError := providers.SanitizedObservationError(err, "invalid_request")
@@ -350,7 +353,8 @@ type ChainConfig struct {
 	// framework default rather than a provider's longer standalone default.
 	Timeout                  time.Duration
 	ReasoningTokenMultiplier int    // Token multiplier for scaling profiles (0 = env, then default 3x)
-	ReasoningEffort          string // Default reasoning effort: "none", "low", "medium", "high", "xhigh" (empty = model default)
+	ReasoningEffort          string // Default effort for compatible providers. Values depend on the resolved model.
+	ReasoningEffortSet       bool   // WithChainReasoningEffort distinguishes an explicit empty effort from inheritance.
 	ReasoningContentFallback bool
 	// CircuitBreakerFactory constructs an independent breaker for each requested
 	// provider entry. Nil leaves the chain unprotected.
@@ -436,12 +440,12 @@ func WithChainReasoningTokenMultiplier(multiplier int) ChainOption {
 }
 
 // WithChainReasoningEffort sets the default reasoning effort for reasoning models
-// in all providers within the chain. Valid values: "none", "low", "medium", "high", "xhigh".
-// GPT-5.2+ defaults to "none" (no extended thinking). Set to "high" or "xhigh" for
-// complex reasoning tasks. Can be overridden per-request via AIOptions.ReasoningEffort.
+// in the chain. An explicit empty effort selects the model default even when
+// the native OpenAI environment setting is present. Calls may override it.
 func WithChainReasoningEffort(effort string) ChainOption {
 	return func(c *ChainConfig) {
 		c.ReasoningEffort = effort
+		c.ReasoningEffortSet = true
 	}
 }
 

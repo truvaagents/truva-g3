@@ -666,56 +666,65 @@ agent = Agent(
           <div class="fw-badge" style="background: var(--adk)">Ad</div>
           <div>
             <h3>Google ADK <span class="lang-pill py">Python</span></h3>
-            <div class="sub">Built-in <code>MCPToolset</code>, <code>OpenAPIToolset</code>, and <code>RemoteA2aAgent</code> — every remote mechanism is a first-class object.</div>
+            <div class="sub">Built-in <code>McpToolset</code>, <code>OpenAPIToolset</code>, and <code>RemoteA2aAgent</code> — every remote mechanism is a first-class object.</div>
           </div>
         </div>
         <div class="fw-body">
-          <div class="metaphor">Each external tool source is represented by a dedicated class (<code>MCPToolset</code>, <code>OpenAPIToolset</code>, <code>RemoteA2aAgent</code>) attached to <code>LlmAgent</code> via <code>tools=</code> or <code>sub_agents=</code>.</div>
+          <div class="metaphor">Each external tool source is represented by a dedicated class (<code>McpToolset</code>, <code>OpenAPIToolset</code>, <code>RemoteA2aAgent</code>) attached to <code>LlmAgent</code> via <code>tools=</code> or <code>sub_agents=</code>.</div>
 
           <div class="mech">
             <span class="mech-title internal">Internal</span>
             <p>Recap: a plain Python function is auto-wrapped as a <code>FunctionTool</code> when passed to <code>LlmAgent(tools=[…])</code>.</p>
             <pre><code>from google.adk.agents import LlmAgent
-weather_agent = LlmAgent(model="gemini-2.0-flash", <span class="hi">tools=[get_weather]</span>)</code></pre>
+weather_agent = LlmAgent(
+    name="weather_agent",
+    model="gemini-3.5-flash-lite",
+    <span class="hi">tools=[get_weather]</span>,
+)</code></pre>
             <div class="snip-src">Source: <a href="https://google.github.io/adk-docs/tools-custom/function-tools/">google.github.io/adk-docs · Function tools (LlmAgent auto-wrapping)</a></div>
           </div>
 
           <div class="mech">
-            <span class="mech-title mcp">MCP — <code>MCPToolset</code></span>
-            <p>An <code>MCPToolset</code> instance is added to an agent's <code>tools=</code> list. At runtime it connects to the MCP server (stdio or SSE) and exposes the server's tools to the agent.</p>
-            <pre><code>from google.adk.agents import LlmAgent
-from google.adk.tools.mcp_tool.mcp_toolset import MCPToolset
+            <span class="mech-title mcp">MCP — <code>McpToolset</code></span>
+            <p>An <code>McpToolset</code> instance is added to an agent's <code>tools=</code> list. At runtime it connects to the MCP server using its configured transport and exposes the server's tools to the agent.</p>
+            <pre><code>import os
+from google.adk.agents import LlmAgent
+from google.adk.tools.mcp_tool import McpToolset
+from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from mcp import StdioServerParameters
 
-mcp_toolset = MCPToolset(
-    name="github_mcp",
-    stdio_command="docker",
-    stdio_args=["run", "-i", "--rm", "-e", "GITHUB_TOKEN",
-                "ghcr.io/github/github-mcp-server"],
-    env={"GITHUB_TOKEN": os.getenv("GITHUB_TOKEN")},
+token_var = "GITHUB_PERSONAL_ACCESS_TOKEN"
+server = StdioServerParameters(
+    command="docker",
+    args=["run", "-i", "--rm", "-e", token_var, "ghcr.io/github/github-mcp-server"],
+    env={token_var: os.environ[token_var]},
 )
+mcp_toolset = McpToolset(connection_params=StdioConnectionParams(server_params=server))
 
 agent = LlmAgent(
     name="github_agent",
-    model="gemini-2.0-flash",
+    model="gemini-3.5-flash-lite",
     <span class="hi">tools=[mcp_toolset]</span>,
 )</code></pre>
-            <div class="snip-src">Source: <a href="https://google.github.io/adk-docs/tools-custom/mcp-tools/">google.github.io/adk-docs · MCP tools · MCPToolset</a></div>
+            <div class="snip-src">Source: <a href="https://google.github.io/adk-docs/tools-custom/mcp-tools/">Google ADK · MCP tools</a> · <a href="https://github.com/github/github-mcp-server">GitHub MCP server · local setup</a></div>
           </div>
 
           <div class="mech">
             <span class="mech-title openapi">OpenAPI — <code>OpenAPIToolset</code></span>
             <p><code>OpenAPIToolset</code> parses an OpenAPI JSON or YAML specification and generates one tool per operation, with parameter schemas derived from the spec.</p>
-            <pre><code>from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_toolset \
+            <pre><code>from pathlib import Path
+from google.adk.agents import LlmAgent
+from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_toolset \
     import OpenAPIToolset
 
 toolset = OpenAPIToolset(
-    spec_str=open("petstore.openapi.json").read(),
+    spec_str=Path("petstore.openapi.json").read_text(encoding="utf-8"),
     spec_str_type="json",
 )
 
 agent = LlmAgent(
     name="petstore_agent",
-    model="gemini-2.0-flash",
+    model="gemini-3.5-flash-lite",
     <span class="hi">tools=[toolset]</span>,
 )</code></pre>
             <div class="snip-src">Source: <a href="https://google.github.io/adk-docs/tools-custom/openapi-tools/">google.github.io/adk-docs · OpenAPI tools · OpenAPIToolset</a></div>
@@ -725,17 +734,18 @@ agent = LlmAgent(
             <span class="mech-title a2a">Remote agent — <code>RemoteA2aAgent</code></span>
             <p><code>RemoteA2aAgent</code> takes an <code>agent_card</code> (URL or local file path) and is attached to a parent agent's <code>sub_agents=</code> list. The runtime handles the A2A protocol exchange.</p>
             <pre><code>from google.adk.agents import LlmAgent
-from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
+from google.adk.agents.remote_a2a_agent import AGENT_CARD_WELL_KNOWN_PATH, RemoteA2aAgent
 
 prime_agent = RemoteA2aAgent(
     name="prime_agent",
     description="Agent that checks if numbers are prime.",
-    agent_card="http://localhost:8001/a2a/check_prime/.well-known/agent.json",
+    agent_card=f"http://localhost:8001/a2a/check_prime_agent{AGENT_CARD_WELL_KNOWN_PATH}",
     timeout=300.0,
 )
 
 root_agent = LlmAgent(
-    model="gemini-2.0-flash",
+    name="coordinator",
+    model="gemini-3.5-flash-lite",
     <span class="hi">sub_agents=[prime_agent]</span>,
 )</code></pre>
             <div class="snip-src">Source: <a href="https://google.github.io/adk-docs/a2a/quickstart-consuming/">google.github.io/adk-docs · A2A · Quickstart consuming a remote agent</a></div>
@@ -747,7 +757,7 @@ root_agent = LlmAgent(
           </div>
 
           <div class="twocol">
-            <div class="miniblock"><h5>Mechanism</h5><p>Each remote tool source has a dedicated class (<code>MCPToolset</code>, <code>OpenAPIToolset</code>, <code>RemoteA2aAgent</code>).</p></div>
+            <div class="miniblock"><h5>Mechanism</h5><p>Each remote tool source has a dedicated class (<code>McpToolset</code>, <code>OpenAPIToolset</code>, <code>RemoteA2aAgent</code>).</p></div>
             <div class="miniblock"><h5>Notes</h5><p>Per-mechanism classes add API surface compared with a single-field declaration model.</p></div>
           </div>
           <div class="src">Source · <a href="https://google.github.io/adk-docs/tools-custom/mcp-tools/">MCP tools</a> · <a href="https://google.github.io/adk-docs/tools-custom/openapi-tools/">OpenAPI tools</a> · <a href="https://google.github.io/adk-docs/a2a/quickstart-consuming/">A2A consuming quickstart</a></div>
@@ -1341,7 +1351,7 @@ let agent = builder.build();</code></pre>
       <div class="ta">
         <span class="tag">DECLARATION</span>
         <h4>2 · Declaration patterns fall into three shapes</h4>
-        <p>A single constructor field listing all sources (CrewAI <code>mcps=</code>, Mastra <code>tools:</code> / <code>agents:</code>); a dedicated class per source (ADK <code>MCPToolset</code> / <code>OpenAPIToolset</code> / <code>RemoteA2aAgent</code>); or a builder pipeline (LangChain4j transport → client → provider → AI service).</p>
+        <p>A single constructor field listing all sources (CrewAI <code>mcps=</code>, Mastra <code>tools:</code> / <code>agents:</code>); a dedicated class per source (ADK <code>McpToolset</code> / <code>OpenAPIToolset</code> / <code>RemoteA2aAgent</code>); or a builder pipeline (LangChain4j transport → client → provider → AI service).</p>
       </div>
       <div class="ta">
         <span class="tag">A2A</span>

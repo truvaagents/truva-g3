@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/truvaagents/truva-g3/ai"
+	"github.com/truvaagents/truva-g3/ai/internal/wirevalue"
 	"github.com/truvaagents/truva-g3/ai/providers"
 	"github.com/truvaagents/truva-g3/ai/requestpolicy"
 	"github.com/truvaagents/truva-g3/core"
@@ -39,7 +40,7 @@ type requestSemantics struct {
 	Surface              string
 	Operation            string
 	Purpose              string
-	MergedExtras         map[string]interface{}
+	ClientExtras         map[string]interface{}
 	SamplingPolicy       samplingPolicy
 	RequestedTemperature float32
 }
@@ -116,7 +117,6 @@ func (c *Client) prepareSemantics(supplied *core.AIRequest, stream bool) (*reque
 	if err != nil {
 		return nil, fmt.Errorf("clone Anthropic client request extras: %w", err)
 	}
-	mergedExtras := providers.MergeAnyMaps(clientDefaults.Extra, options.Extra)
 	requestedTemperature := options.Temperature
 	if request.Generation.Temperature.Mode == core.AIParameterSet {
 		requestedTemperature = request.Generation.Temperature.Value
@@ -134,7 +134,7 @@ func (c *Client) prepareSemantics(supplied *core.AIRequest, stream bool) (*reque
 		Surface:              "messages",
 		Operation:            operation,
 		Purpose:              request.Purpose,
-		MergedExtras:         mergedExtras,
+		ClientExtras:         clientDefaults.Extra,
 		SamplingPolicy:       samplingPolicyForModel(options.Model),
 		RequestedTemperature: requestedTemperature,
 	}, nil
@@ -159,9 +159,6 @@ func validatePortableIntent(generation core.AIGenerationOptions) error {
 			parameter.mode != core.AIParameterOmit {
 			return fmt.Errorf("invalid generation.%s mode %d", parameter.name, parameter.mode)
 		}
-	}
-	if generation.ReasoningEffort.Mode == core.AIParameterSet {
-		return &core.AIRequestFeatureError{ClientType: "*anthropic.Client", Feature: "generation.reasoning_effort"}
 	}
 	if generation.MaxTokens.Mode == core.AIParameterSet && generation.MaxTokens.Value <= 0 {
 		return errors.New("generation.max_tokens must be positive")
@@ -200,10 +197,7 @@ func (c *Client) buildPolicyRequest(
 	if stream {
 		body["stream"] = true
 	}
-	if options.ResponseFormat != "" {
-		body["response_format"] = options.ResponseFormat
-	}
-	mergedExtras := semantics.MergedExtras
+	mergedExtras := providers.MergeAnyMaps(semantics.ClientExtras, options.Extra)
 	for key, value := range mergedExtras {
 		if strings.EqualFold(key, "model") || strings.EqualFold(key, "anthropic_version") {
 			continue
@@ -213,6 +207,15 @@ func (c *Client) buildPolicyRequest(
 		}
 	}
 
+	output, err := resolveOutputConfig(semantics.SemanticModel, c.defaultReasoning, semantics.ClientExtras, options, request.Generation)
+	if err != nil {
+		return nil, err
+	}
+	if output.exists {
+		body["output_config"] = output.value
+	} else {
+		delete(body, "output_config")
+	}
 	explicit := make(map[string]struct{})
 	if err := applyGenerationSets(body, request.Generation, explicit); err != nil {
 		return nil, err
@@ -239,10 +242,21 @@ func (c *Client) buildPolicyRequest(
 	if err != nil {
 		return nil, fmt.Errorf("create Anthropic request draft: %w", err)
 	}
-	draft := &anthropicDraft{Document: document, explicit: explicit, profile: profile, stream: stream}
+	draft := &anthropicDraft{
+		Document: document, explicit: explicit, profile: profile, stream: stream,
+		output: output,
+	}
 	portableAdjustments, err := applyGenerationOmits(draft, request.Generation)
 	if err != nil {
 		return nil, err
+	}
+
+	if output.omittedInheritedEffort {
+		portableAdjustments = append(portableAdjustments, core.AIRequestAdjustment{
+			Source: "portable-default", Rule: "capability-guard", Path: "/output_config/effort",
+			Action: "remove", Reason: "unsupported_model_capability",
+		})
+		providers.LogInheritedEffortOmitted(ctx, c.Logger, semantics.ProviderAlias, semantics.SemanticModel)
 	}
 
 	prepared := &preparedRequest{
@@ -322,13 +336,7 @@ func applyGenerationSets(body map[string]interface{}, generation core.AIGenerati
 	if err := setGenerationParameter(body, "/system", "system", generation.SystemPrompt.Mode, generation.SystemPrompt.Value, explicit); err != nil {
 		return err
 	}
-	if generation.ReasoningEffort.Mode == core.AIParameterSet {
-		return &core.AIRequestFeatureError{ClientType: "*anthropic.Client", Feature: "generation.reasoning_effort"}
-	}
-	if generation.ReasoningEffort.Mode != core.AIParameterInherit && generation.ReasoningEffort.Mode != core.AIParameterOmit {
-		return fmt.Errorf("invalid generation.reasoning_effort mode %d", generation.ReasoningEffort.Mode)
-	}
-	return setGenerationParameter(body, "/response_format", "response_format", generation.ResponseFormat.Mode, generation.ResponseFormat.Value, explicit)
+	return nil
 }
 
 func setGenerationParameter[T any](
@@ -368,7 +376,8 @@ func applyGenerationOmits(draft *anthropicDraft, generation core.AIGenerationOpt
 		{path: "/top_k", mode: generation.TopK.Mode},
 		{path: "/max_tokens", mode: generation.MaxTokens.Mode},
 		{path: "/system", mode: generation.SystemPrompt.Mode},
-		{path: "/response_format", mode: generation.ResponseFormat.Mode},
+		{path: "/output_config/effort", mode: generation.ReasoningEffort.Mode},
+		{path: "/output_config/format", mode: generation.ResponseFormat.Mode},
 	}
 	adjustments := make([]core.AIRequestAdjustment, 0, len(parameters))
 	for _, parameter := range parameters {
@@ -387,6 +396,13 @@ func applyGenerationOmits(draft *anthropicDraft, generation core.AIGenerationOpt
 				Action: "remove",
 				Reason: "explicit portable omit",
 			})
+		}
+	}
+	if value, exists := draft.Get("/output_config"); exists {
+		if fields, ok := wirevalue.Object(value); ok && len(fields) == 0 {
+			if err := draft.Document.Remove("/output_config"); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return adjustments, nil

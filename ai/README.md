@@ -3,6 +3,10 @@
 Multi-provider LLM integration with automatic detection, reusable
 OpenAI-compatible adapters, and an extensible provider architecture.
 
+This README describes the source checkout. Native OpenAI Ultrafast, the
+Gemini Neon default, and the Claude effort and Fast controls were added after
+`ai/v0.6.2`. See the [AI module changelog](CHANGELOG.md) for release details.
+
 ## Table of Contents
 
 ### Getting Started
@@ -1039,10 +1043,13 @@ The `anthropic` catalog selects `claude-haiku-5-5` for `fast` and
 | Haiku 4.5 → Haiku 5.5, prompts over 100k tokens | $1 / $5 | $0.50 / $2.50 |
 | Opus 5 → Opus 5.5 | $5 / $25 | $4 / $20 |
 
-These are per-token rates, not measured workload savings. Sonnet 5.5 and Fable
-5.1 have the same standard input/output rates as their predecessors (with lower
-cache-read prices), so `default=claude-sonnet-5` and `premium=claude-fable-5`
-remain unchanged in this cost-focused refresh. See [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing).
+In November, both Fable versions passed the same tool-planning and travel
+reasoning checks. The `premium` alias now selects `claude-fable-5-2`, which
+has lower standard input, output, and cache-read rates. The `default` alias selects
+`claude-sonnet-5`, which accepts native disabled thinking. Sonnet 5.5 supports
+`between_tools` at `high` effort and below for calls that need to skip
+up-front thinking. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) ·
+[Thinking compatibility](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting)
 
 Compatibility and rollout considerations:
 
@@ -1054,20 +1061,41 @@ Compatibility and rollout considerations:
   as they already do for Opus 5/5.5. Compatible mode records the adjustment;
   Strict mode requires application acknowledgement for explicit sampling intent.
   Haiku 4.5 pins still retain sampling support.
-- Both new selections reject manual-budget thinking. Opus 5.5 also rejects
+- Haiku 5.5 and Opus 5.5 reject manual-budget thinking. Opus 5.5 also rejects
   disabled thinking and forced native tool choices. Provider-native extras
   are passed through, not silently migrated.
   Review them when adopting these aliases. The framework's ordinary text/JSON
   prompting does not impose native tool calls or a thinking configuration.
-- To set native effort, use `AIOptions.Extra` with
-  `map[string]interface{}{"output_config": map[string]interface{}{"effort": "low"}}`
-  or an application request-policy patch at `/output_config/effort`. The portable
-  presence-aware reasoning-effort field remains unsupported by this adapter.
+- Set effort with `Generation.ReasoningEffort`, `ai.WithReasoningEffort`, or
+  a scoped policy patch at `/output_config/effort` on reviewed models.
+  Use the [Claude effort table](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#configure-claude-effort-and-fast-processing)
+  to select a level for direct Messages or Google-managed Vertex. For example,
+  Opus 4.5 accepts `low`, `medium`, and `high`. Haiku 4.5 omits an inherited effort
+  and rejects an explicit nonempty portable request effort.
 - Concrete model pins and nonempty `TRUVAG3_ANTHROPIC_MODEL_<ALIAS>` overrides
   retain precedence. For rollback, set `TRUVAG3_ANTHROPIC_MODEL_FAST=claude-haiku-4-5`
   and the affected Opus aliases to `claude-opus-5`. `anthropic.vertex` shares
   these semantic aliases: update application-owned publisher mappings or pin
   previous models. Bedrock and OpenRouter catalogs are unchanged.
+- To pin Fable 5, set `TRUVAG3_ANTHROPIC_MODEL_PREMIUM=claude-fable-5`.
+  Vertex resolvers using `premium` can map `claude-fable-5-2` to the publisher
+  ID available to their project.
+
+For example, import `ai/providers/anthropic` and create an Opus client:
+
+```go
+client, err := ai.NewRequestClient(
+    ai.WithProviderAlias("anthropic"),
+    ai.WithModel("claude-opus-5-5"),
+    ai.WithReasoningEffort("low"),
+    ai.WithMaxTokens(512),
+    // Optional paid Fast mode on direct Opus 5.5:
+    // ai.WithExtra("speed", "fast"),
+)
+if err != nil {
+    return err
+}
+```
 
 Read the [Haiku migration guide](https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide)
 and [Opus migration guide](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide)
@@ -1091,15 +1119,15 @@ overrides were removed after the check.
 
 | Alias | Purpose | OpenAI | Anthropic | OpenRouter | Gemini | DeepSeek | Groq | Together | xAI | Qwen |
 |-------|---------|--------|-----------|------------|--------|----------|------|----------|-----|------|
-| **`default`** | General use, balanced | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-2.5-flash` | `deepseek-chat` | `openai/gpt-oss-120b` | `deepseek-ai/DeepSeek-V4-Flash-0731` | `grok-3-beta` | `qwen-plus` |
+| **`default`** | General use, balanced | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-4-neon` | `deepseek-chat` | `openai/gpt-oss-120b` | `deepseek-ai/DeepSeek-V4-Flash-0731` | `grok-3-beta` | `qwen-plus` |
 | **`fast`** | Latency-oriented catalog choice | `gpt-6-luna` | `claude-haiku-5-5` | `openai/gpt-6-luna` | `gemini-3.5-flash-lite` | `deepseek-chat` | `llama-3.1-8b-instant` | `google/gemma-4-31B-it` | `grok-2` | `qwen-turbo` |
 | **`smart`** | Reasoning-oriented catalog choice | `gpt-5.6-sol` | `claude-opus-5-5` | `z-ai/glm-5.3` | `gemini-3.1-pro-preview` | `deepseek-reasoner` | `openai/gpt-oss-120b` | `moonshotai/Kimi-K3` | `grok-3-beta` | `qwen-max` |
-| **`premium`** | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ |
+| **`premium`** | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5-2` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ |
 | **`code`** | Code generation & analysis | `gpt-5.6-sol` | `claude-opus-5-5` | `openrouter/pareto-code` | `gemini-3.1-pro-preview` | `deepseek-chat` | `openai/gpt-oss-120b` | `moonshotai/Kimi-K3` | `grok-3-mini-beta` | `qwen3-coder-plus` |
-| **`vision`** | Image understanding | `gpt-4.1` | `claude-opus-5-5` | _(N/A)_ | `gemini-2.5-flash` | _(N/A)_ | _(N/A)_ | _(N/A)_ | `grok-2-vision-latest` | _(N/A)_ |
+| **`vision`** | Image understanding | `gpt-4.1` | `claude-opus-5-5` | _(N/A)_ | `gemini-3.5-flash-lite` | _(N/A)_ | _(N/A)_ | _(N/A)_ | `grok-2-vision-latest` | _(N/A)_ |
 
 > **Note**: The `premium` alias is available for OpenAI (`gpt-5.6-sol`),
-> Anthropic (`claude-fable-5`), and Gemini (`gemini-3.1-pro-preview`). Other
+> Anthropic (`claude-fable-5-2`), and Gemini (`gemini-3.1-pro-preview`). Other
 > built-in catalogs use `smart` for their reasoning-oriented choice.
 
 This table documents the catalog compiled into this branch; it is not a
@@ -1107,34 +1135,20 @@ provider availability guarantee. Providers own model lifecycle and regional
 availability. Check the current provider documentation and use the
 `TRUVAG3_<PROVIDER>_MODEL_<ALIAS>` overrides when your approved model differs.
 
-> **Provider lifecycle alert (verified July 22, 2026):** This branch still maps
-> the DeepSeek aliases to `deepseek-chat` and `deepseek-reasoner`. DeepSeek will
-> retire both model names after July 24, 2026 at 15:59 UTC and replaces them
-> with `deepseek-v4-flash` and `deepseek-v4-pro`. An environment override alone
-> is not a complete reasoning migration: the framework capability catalog does
-> not yet model V4's `thinking` object or reasoning-effort contract. Update and
-> unit-test the catalog, capability rows, and request translation first. See
-> DeepSeek's [V4 announcement](https://api-docs.deepseek.com/news/news260424/)
-> and [thinking-mode contract](https://api-docs.deepseek.com/guides/thinking_mode).
+> **Direct DeepSeek lifecycle.** The built-in catalog still maps to
+> `deepseek-chat` and `deepseek-reasoner`, which DeepSeek retired on July 24,
+> 2026. The direct adapter has no reviewed translation for V4 thinking.
+> For current model IDs and the integration distinction, see the
+> [provider setup guide](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#standard-model-aliases).
 >
-> The Gemini `premium` catalog entry names `gemini-3.1-pro-preview` directly.
-> Google shut down its predecessor, `gemini-3-pro-preview`, on March 9, 2026;
-> the catalog does not rely on Google's redirect from that retired ID. See the
-> official [Gemini release notes](https://ai.google.dev/gemini-api/docs/changelog).
-> Live GenerateContent validation on August 17, 2026 found that Google rejects
-> `gemini-2.5-flash-lite` and `gemini-2.5-pro` for new users and names
-> `gemini-3.5-flash-lite` and `gemini-3.1-pro-preview` as their replacements.
-> The portable `fast`, `smart`, and `code` aliases therefore use those current
-> targets, while callers with grandfathered access may still select an exact
-> Gemini 2.5 ID.
-> The provider's dated GenerateContent capability snapshot also covers
-> `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`,
-> `gemini-3.1-pro-preview`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview`,
-> `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.6-flash`, and
-> `gemini-3.7-flash`. Coverage is independent of the portable alias map. A
-> current model is removed only when Google's same-surface schedule gives an
-> authoritative shutdown less than 45 calendar days away; the snapshot and
-> tests must be refreshed together.
+> The Gemini capability snapshot includes exact `gemini-3.8-flash`,
+> `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, and `gemini-4-neon`
+> alongside existing GenerateContent models. The native `gemini-2.5-flash` ID uses
+> `gemini-3.5-flash-lite` capabilities after Google's December 1 reroute. For
+> 2.5 Pro, pin `gemini-3.8-flash` directly to use successor capabilities.
+> The built-in `default` uses Neon and `fast` uses Flash-Lite. See the
+> [provider setup guide](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls)
+> and [Google lifecycle schedule](https://aistudio.google.com/docs/deprecations).
 
 ### Environment Variable Overrides
 
@@ -1254,6 +1268,34 @@ response, _ := client.GenerateResponse(
 
 ### GPT-6 Family Support
 
+Native OpenAI supports `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.1-terra`
+for buffered and streaming text and JSON. For Ultrafast on GPT-6.2 Sol,
+import `ai/providers/openai` and use:
+
+```go
+client, err := ai.NewRequestClient(
+    ai.WithProviderAlias("openai"),
+    ai.WithModel("gpt-6.2-sol"),
+    ai.WithExtra("service_tier", "ultrafast"),
+    ai.WithReasoningEffort("low"),
+    ai.WithMaxTokens(4000),
+    ai.WithReasoningTokenMultiplier(1), // exact cap, including reasoning
+)
+if err != nil {
+    return err
+}
+```
+
+| Setting or result | Meaning |
+|---|---|
+| `fast` model alias | Model selection, independent of processing tier |
+| `service_tier=ultrafast` | Uses HTTP Responses on supported models |
+| `TRUVAG3_OPENAI_SERVICE_TIER` | Environment default for the native adapter |
+| `Content` / `ReasoningContent` | Final answer / published reasoning summary; commentary is skipped |
+| GPT-6.2 restrictions | Rejects Flex and `message.output_text.logprobs` in Responses `include` |
+
+See the [native OpenAI processing contract](ARCHITECTURE.md#openai-fast-and-ultrafast-processing).
+
 **GPT-6.1 Sol:** select `gpt-6.1-sol` for native OpenAI, or
 `openai/gpt-6.1-sol` through `openai.openrouter`. Native matching includes all
 hyphen-suffixed variants and snapshots, not only dated snapshots. Thus a suffix
@@ -1289,11 +1331,11 @@ identity is `openrouter-sol-6.1-v3`. See [OpenRouter's reasoning controls](https
 `WithReasoningTokenMultiplier(1)` keeps the configured output budget exact on
 both native and OpenRouter calls. The default is 3× when a supported effective
 effort is active, including reviewed model-default reasoning on the exact native
-GPT-6 Astra/Sol/Luna/GPT-6.1 Sol and routed Luna/Sol IDs. This default-aware
+GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra and routed Luna/Sol IDs. This default-aware
 headroom does not inject an effort field. Explicit `none`, reasoning omission,
 and native-extra-only reasoning retain exact budgets; unknown models/snapshots
 and Azure defaults are not inferred. Reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna and GPT-6.1 Sol, and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol,
+GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol,
 are bounded to 128,000 output tokens. The GPT-5.6 rows add capacity only, not
 default-reasoning inference. Headroom is bounded before Compatible/Strict policy;
 that policy still governs over-cap caller base budgets. Unknown models/variants are not capped by this
@@ -1382,13 +1424,13 @@ temperature is already omitted by the codec). Invalid final combinations fail
 locally, including ones introduced by application policy; overrides do not
 disable API-contract validation.
 
-Native tool calling with reasoning requires the Responses API, which this
-Chat Completions adapter does not implement. Sol/Luna allow native tool
-parameters with `reasoning_effort=none`, but this change does not add a native
-tool-call/result lifecycle. Framework JSON planning and executor tool dispatch
-are separate and supported with all three models. For Responses-specific
-features, use an application-owned client through the existing native-SDK
-integration seam. See [official GPT-6 compatibility guidance](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md#migration-quickstart)
+The built-in Ultrafast Responses adapter handles text and JSON. On Chat
+Completions, the original GPT-6 Sol and Luna accept native tool parameters
+with `reasoning_effort=none`. For native tool calls with reasoning, the
+application must handle the Responses tool-call and result exchange. All
+three original GPT-6 models also support the framework's JSON planning
+workflow, in which the executor dispatches tools. See the
+[official GPT-6 compatibility guidance](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md#migration-quickstart)
 and the [architecture contract](ARCHITECTURE.md#gpt-6-family-compatibility-and-developer-overrides).
 
 Family matching does not verify that a future model ID exists, nor grant
@@ -1404,15 +1446,16 @@ now **3 by default**: `WithMaxTokens(30000)` becomes
 `max_completion_tokens: 90000`. The same multiplier applies to `low` through
 `max`, and to absent effort on the reviewed default-active IDs below. Explicit
 `none`, reasoning omission and native-extra-only controls keep the original budget. Exact native
-Astra/Sol/Luna and GPT-6.1 Sol, plus exact routed GPT-6 Luna/GPT-6.1 Sol, have a
+Astra/Sol/Luna, GPT-6.1 Sol/Terra and GPT-6.2 Sol/Astra, plus exact routed GPT-6 Luna/GPT-6.1 Sol, have a
 reviewed 128,000-token ceiling. Capacity-only rows also cover native `gpt-5.6-sol`
 (the `smart`/`code`/`premium` aliases) and routed `openai/gpt-5.6-luna`; absent
 effort does not gain new scaling for those two entries. Added headroom is bounded
 in both modes: base 50,000 × 3 becomes 128,000, including in Strict mode.
 For over-cap base budgets, Compatible policy clamps with a built-in adjustment;
 Strict rejects an unacknowledged explicit change. Application patches remain
-subject to final capacity validation. Unknown variants/snapshots and Azure
-capacity remain unknown. These ceilings were checked on 2026-10-08.
+subject to final capacity validation. The adapter has no reviewed ceiling for
+other variants, snapshots, or Azure deployments. The GPT-6.1 Terra and GPT-6.2
+limits were reviewed on November 21, 2026.
 See the official [Astra](https://developers.openai.com/api/docs/models/gpt-6-astra),
 [Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) and
 [Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) model pages.
@@ -1527,7 +1570,7 @@ client, _ := ai.NewClient(
 
 | Profile or alias | Surface | Configuration | Auto-detection | Build |
 |---|---|---|---|---|
-| `openai` | OpenAI chat completions | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` | Yes | Default |
+| `openai` | Chat Completions for Standard/Fast, HTTP Responses for Ultrafast on supported models | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` | Yes | Default |
 | `anthropic` | Anthropic Messages | `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL` | Yes | Default |
 | `gemini` | Gemini GenerateContent `v1beta` | `GOOGLE_API_KEY` then `GEMINI_API_KEY`, optional `GEMINI_BASE_URL` | Yes | Default |
 | `azureopenai.v1` / `azureopenai.classic` | Azure OpenAI chat profiles | Request-aware endpoint resolver and credential source | No | Default |
@@ -2126,15 +2169,44 @@ request.Generation.TopP = core.OmitAIParameter[float32]()
 result, err := core.GenerateAI(ctx, client, request)
 ```
 
-Gemini uses the same public request interface. Its adapter selects the
-GenerateContent `v1beta` profile, sends credentials in `x-goog-api-key`, pins
-protected `store=false`, and applies exact-model rules for thinking levels,
-token limits, Gemini 3.x `candidateCount`, and model families that no longer
-accept sampling fields. `GOOGLE_API_KEY` wins when both supported Gemini
-environment variables are present. Use a current Google AI Studio auth key:
-Google rejects unrestricted standard keys and has announced that all Standard
-keys stop working in September 2026. See Google's
-[API-key guide](https://ai.google.dev/gemini-api/docs/api-key).
+Gemini uses the same request interface. Import `ai/providers/gemini` and set
+`GOOGLE_API_KEY` (or `GEMINI_API_KEY` when the first is empty).
+
+```go
+client, err := ai.NewRequestClient(
+    ai.WithProviderAlias("gemini"),
+    ai.WithModel("gemini-3.5-flash-lite"),
+    ai.WithReasoningEffort("low"),
+    ai.WithExtra("service_tier", "standard"),
+    ai.WithMaxTokens(256),
+)
+if err != nil {
+    return err
+}
+request := core.NewAIRequest("Return a JSON object with the country containing Paris.", "country-extraction")
+request.Generation.ResponseFormat = core.SetAIParameter("json")
+result, err := client.Generate(ctx, request)
+if err != nil {
+    return err
+}
+if result.Response.FinishReason != "STOP" {
+    return fmt.Errorf("incomplete extraction: %s", result.Response.FinishReason)
+}
+```
+
+The GenerateContent `v1beta` adapter sends `x-goog-api-key`, protects
+`store=false`, and validates final thinking levels, token limits, sampling,
+and candidate-count controls against the selected model.
+
+| Need | Configuration |
+|---|---|
+| Default thinking level | `TRUVAG3_GEMINI_REASONING_EFFORT` |
+| Default processing tier | `TRUVAG3_GEMINI_SERVICE_TIER` |
+| JSON schema with stable cache identity | Versioned native schema patch |
+
+Google AI Studio issues authorization keys by default.
+[Google API-key guide](https://aistudio.google.com/docs/api-key) ·
+[Gemini and Claude generation controls](../docs/building/AI_PROVIDERS_SETUP_GUIDE.md#gemini-and-claude-generation-controls)
 
 The zero value of `AIParameter` means inherit, `SetAIParameter` means explicitly
 send even a zero value, and `OmitAIParameter` means require absence. Core's
@@ -2152,8 +2224,8 @@ was present in the final provider body, `Omit` means it was absent, and
 `Inherit` means the adapter could not report it reliably. The report never
 contains prompt text, credentials, or raw request bodies.
 
-Client/chain-default reasoning effort is omitted with a Debug adaptation record
-when a selected model does not support it. Explicit unsupported portable effort
+OpenAI-compatible and Azure clients omit a client/chain-default reasoning
+effort with a Debug adaptation record on models without portable reasoning support. Explicit unsupported portable effort
 still fails and legacy request-level degradation still warns. The request report
 retains the omission, including for direct Azure classic/v1 clients.
 
@@ -2354,12 +2426,13 @@ if errors.Is(err, context.Canceled) {
 
 | Provider | Streaming | Notes |
 |----------|-----------|-------|
-| OpenAI | ✅ Full | Native streaming support |
+| OpenAI | ✅ Full | Chat Completions and native Ultrafast Responses SSE |
 | Anthropic | ✅ Full | Native streaming support |
 | Gemini | ✅ Full | Native streaming support |
 | Bedrock | ✅ Full | Native streaming support |
 | Azure OpenAI | ✅ Full | Request-aware v1/classic profiles |
 | Claude on Vertex AI | ✅ Full | Request-aware `anthropic.vertex` profile |
+| OpenRouter | ✅ Full | OpenAI-compatible streaming, subject to the selected route |
 | Groq | ✅ Full | OpenAI-compatible streaming |
 | DeepSeek | ⚠️ Transport only | OpenAI-compatible streaming; built-in model catalog and V4 thinking translation require migration |
 | xAI | ✅ Full | OpenAI-compatible streaming |

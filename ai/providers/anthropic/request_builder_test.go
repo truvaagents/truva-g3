@@ -130,19 +130,30 @@ func TestClientPrepareRequest_BuiltInDefaultUsesSonnet5(t *testing.T) {
 	}
 }
 
-func TestClientPrepareRequest_BuiltInPremiumUsesFable5(t *testing.T) {
+func TestClientPrepareRequest_BuiltInPremiumUsesFable52(t *testing.T) {
+	t.Setenv("TRUVAG3_ANTHROPIC_MODEL_PREMIUM", "")
 	client := NewClient("anthropic-key", "", &core.NoOpLogger{})
 
-	prepared, err := client.prepareRequest("hello", &core.AIOptions{Model: "premium"}, false)
+	options := &core.AIOptions{Model: "premium"}
+	prepared, err := client.prepareRequest("hello", options, false)
 	if err != nil {
 		t.Fatalf("prepareRequest returned error: %v", err)
 	}
-	if prepared.Model != "claude-fable-5" {
-		t.Fatalf("resolved model = %q, want claude-fable-5", prepared.Model)
+	if prepared.Model != "claude-fable-5-2" {
+		t.Fatalf("resolved model = %q, want claude-fable-5-2", prepared.Model)
 	}
 	assertNoSamplingKeys(t, decodePreparedBody(t, prepared.Body))
 	if prepared.SamplingPolicy != samplingOmitted {
 		t.Fatalf("sampling policy = %s, want omitted", prepared.SamplingPolicy)
+	}
+	t.Setenv("TRUVAG3_ANTHROPIC_MODEL_PREMIUM", "claude-fable-5")
+	previous, err := client.prepareRequest("hello", options, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previous.Model != "claude-fable-5" || !previous.Report.Stable || !prepared.Report.Stable ||
+		previous.Report.Fingerprint == prepared.Report.Fingerprint {
+		t.Fatalf("premium override did not restore the previous model and cache identity: %+v", previous.Report)
 	}
 }
 
@@ -165,7 +176,8 @@ func TestClientPrepareRequest_SyncStreamParityAndIsolation(t *testing.T) {
 		SystemPrompt:   "system",
 		ResponseFormat: "json",
 		Extra: map[string]interface{}{
-			"top_k": 7,
+			"output_config": testClaudeOutputConfig(),
+			"top_k":         7,
 			"metadata": map[string]interface{}{
 				"source": "request",
 				"tags":   []interface{}{"one", "two"},

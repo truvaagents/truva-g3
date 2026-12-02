@@ -33,7 +33,7 @@ func preparedGenerationConfig(t *testing.T, body map[string]interface{}) map[str
 func TestPrepareInvocationPresenceAwareIntentAndStreamParity(t *testing.T) {
 	client := NewClient("gemini-key", "", &core.NoOpLogger{})
 	request := core.NewAIRequest("hello", "planning")
-	request.Generation.Model = "gemini-3.5-flash"
+	request.Generation.Model = "gemini-3.1-pro-preview"
 	request.Generation.Temperature = core.SetAIParameter(float32(0))
 	request.Generation.TopP = core.SetAIParameter(float32(0.4))
 	request.Generation.TopK = core.SetAIParameter(32)
@@ -76,8 +76,8 @@ func TestPrepareInvocationPresenceAwareIntentAndStreamParity(t *testing.T) {
 	if report == nil || !report.Stable || len(report.Fingerprint) != 64 ||
 		report.Provider != "gemini" || report.ProviderAlias != "gemini" ||
 		report.Surface != "generate-content" || report.Operation != "generate" ||
-		report.Purpose != "planning" || report.RequestedModel != "gemini-3.5-flash" ||
-		report.ResolvedModel != "gemini-3.5-flash" {
+		report.Purpose != "planning" || report.RequestedModel != "gemini-3.1-pro-preview" ||
+		report.ResolvedModel != "gemini-3.1-pro-preview" {
 		t.Fatalf("buffered report = %#v", report)
 	}
 	if report.EffectiveTemperature.Mode != core.AIParameterSet || report.EffectiveTemperature.Value != 0 ||
@@ -112,7 +112,7 @@ func TestPrepareInvocationLatestModelSamplingCompatibility(t *testing.T) {
 	}
 
 	strict := NewClient("key", "", &core.NoOpLogger{})
-	engine, err := newRequestPolicyEngineWithIntegration(nil, nil, requestpolicy.CompatibilityStrict)
+	engine, err := newRequestPolicyEngineWithIntegration(nil, nil, requestpolicy.CompatibilityStrict, true)
 	if err != nil {
 		t.Fatalf("create strict policy: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestCandidateCountModelRuleCoversExtrasAndPatches(t *testing.T) {
 	}
 
 	allowed := core.NewAIRequestFromLegacy("hello", "", &core.AIOptions{
-		Model: "gemini-2.5-flash",
+		Model: "gemini-2.5-flash-lite",
 		Extra: map[string]interface{}{"candidateCount": 2},
 	})
 	allowedInvocation, err := compatible.prepareInvocation(t.Context(), allowed, false)
@@ -188,7 +188,7 @@ func TestGenerateContentPatchPathsRequireCanonicalProfileShape(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			request := core.NewAIRequest("hello", "")
-			request.Generation.Model = "gemini-2.5-flash"
+			request.Generation.Model = "gemini-2.5-flash-lite"
 			request.Patches = []core.AIProviderPatch{{
 				Name: "surface-path", Version: "1",
 				Selector: core.AIProviderSelector{Provider: "gemini"},
@@ -210,7 +210,7 @@ func TestGenerateContentPatchPathsRequireCanonicalProfileShape(t *testing.T) {
 	} {
 		t.Run("remove "+path, func(t *testing.T) {
 			request := core.NewAIRequest("hello", "")
-			request.Generation.Model = "gemini-2.5-flash"
+			request.Generation.Model = "gemini-2.5-flash-lite"
 			request.Patches = []core.AIProviderPatch{{
 				Name: "surface-remove", Version: "1",
 				Selector: core.AIProviderSelector{Provider: "gemini"},
@@ -223,7 +223,7 @@ func TestGenerateContentPatchPathsRequireCanonicalProfileShape(t *testing.T) {
 	}
 
 	canonical := core.NewAIRequest("hello", "")
-	canonical.Generation.Model = "gemini-2.5-flash"
+	canonical.Generation.Model = "gemini-2.5-flash-lite"
 	canonical.Patches = []core.AIProviderPatch{{
 		Name: "surface-path", Version: "1",
 		Selector: core.AIProviderSelector{Provider: "gemini"},
@@ -365,7 +365,7 @@ func TestPortableGenerationIntentRejectsInvalidModesAndValues(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			request := core.NewAIRequest("hello", "")
-			request.Generation.Model = "gemini-2.5-flash"
+			request.Generation.Model = "gemini-2.5-flash-lite"
 			test.mutate(request)
 			invocation, err := client.prepareInvocation(t.Context(), request, false)
 			if err == nil || !strings.Contains(err.Error(), test.want) {

@@ -61,12 +61,13 @@ type AIConfig struct {
 	// Zero is unset; environment then default apply. Explicit 1 keeps budgets exact.
 	ReasoningTokenMultiplier int
 
-	// ReasoningEffort controls the reasoning effort level for OpenAI reasoning models.
-	// Valid values: "none", "low", "medium", "high", "xhigh" (model-dependent).
-	// GPT-5.2+ defaults to "none" (no extended thinking). Earlier models (o1, o3, o4)
-	// default to "medium". Empty string means use the model's default.
+	// ReasoningEffort sets client-level reasoning effort on supported providers.
+	// Supported efforts and defaults depend on the resolved provider and model.
 	// Per-request AIOptions.ReasoningEffort overrides this client-level default.
 	ReasoningEffort string
+	// ReasoningEffortSet distinguishes the explicit model default ("") from
+	// inheritance. WithReasoningEffort sets it for callers using options.
+	ReasoningEffortSet bool
 
 	// ReasoningContentFallback opts compatible codecs into their legacy use of
 	// reasoning as answer text. False keeps final and reasoning channels separate.
@@ -277,14 +278,14 @@ func WithReasoningTokenMultiplier(multiplier int) AIOption {
 	}
 }
 
-// WithReasoningEffort sets the default reasoning effort for OpenAI reasoning models.
-// Values are model-dependent; GPT-6 supports "low", "medium", "high", "xhigh"
-// and "max", with "none" additionally supported by Sol and Luna (not Astra).
-// Empty effort leaves the provider default in force. This can be overridden
-// per-request via AIOptions.ReasoningEffort or presence-aware generation options.
+// WithReasoningEffort sets a client default on providers that support reasoning
+// effort. An empty string selects the model default, overriding a provider
+// environment setting. Callers can override effort through AIOptions or the
+// presence-aware generation options.
 func WithReasoningEffort(effort string) AIOption {
 	return func(c *AIConfig) {
 		c.ReasoningEffort = effort
+		c.ReasoningEffortSet = true
 	}
 }
 

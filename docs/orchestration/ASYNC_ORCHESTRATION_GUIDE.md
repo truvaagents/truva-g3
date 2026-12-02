@@ -870,39 +870,41 @@ func (a *Agent) HandleQuery(ctx context.Context, task *core.Task, reporter core.
 
 | Aspect | Framework Handles | Developer Handles |
 |--------|-------------------|-------------------|
-| **Task spans** | Creates `task.process` span with linked context | - |
-| **Lifecycle events** | Emits task.started, task.completed, task.failed | - |
-| **Lifecycle metrics** | truvag3.tasks.submitted, started, completed, duration | - |
-| **Worker metrics** | truvag3.tasks.workers.active, worker.started/stopped | - |
-| **Queue metrics** | truvag3.tasks.queue_depth, queue_wait_ms | - |
+| **Task spans** | Creates `task.process` and links it to the submitting span when stored trace IDs are valid | - |
+| **Lifecycle events** | Emits events such as `task.started`, `task.completed`, and `task.failed` | - |
+| **Lifecycle metrics** | `truvag3.tasks.submitted`, `truvag3.tasks.started`, `truvag3.tasks.completed`, `truvag3.tasks.duration_ms` | - |
+| **Worker metrics** | `truvag3.tasks.workers.active`, `truvag3.tasks.worker.started`, `truvag3.tasks.worker.stopped` | - |
+| **Queue metrics** | `truvag3.tasks.queue_depth`, `truvag3.tasks.queue_wait_ms` | - |
 | **Custom spans** | - | Add spans for your business operations |
 | **Custom attributes** | - | Add attributes to existing spans |
 | **Business metrics** | - | Emit domain-specific metrics |
 
-**What this means**: Framework gives you full trace context. Add your own spans for business operations.
+Use the handler's context to start a child span beneath `task.process`.
 
 ```go
-func (a *Agent) HandleQuery(ctx context.Context, task *core.Task, reporter core.ProgressReporter) error {
-    // ctx already has trace context restored by framework
-    // Any spans you create will be children of task.process span
+func traceQueryHandler(handle core.TaskHandler) core.TaskHandler {
+    return func(ctx context.Context, task *core.Task, reporter core.ProgressReporter) error {
+        ctx, span := otel.Tracer("my-agent").Start(ctx, "business.analyze_query")
+        defer span.End()
+        span.SetAttributes(attribute.String("task.type", task.Type))
 
-    // OPTIONAL: Add custom span for detailed visibility
-    ctx, endSpan := telemetry.StartSpan(ctx, "business.analyze_query")
-    result := a.analyzeQuery(ctx, query)
-    endSpan()
-
-    // OPTIONAL: Add custom attributes to current span
-    telemetry.SetSpanAttribute(ctx, "query.length", len(query))
-    telemetry.SetSpanAttribute(ctx, "query.type", "weather")
-
-    // OPTIONAL: Emit custom business metric
-    telemetry.Counter("my_agent.queries_processed", "type", "weather")
-
-    return nil
+        if err := handle(ctx, task, reporter); err != nil {
+            span.RecordError(err)
+            return err
+        }
+        telemetry.Counter("my_agent.queries_processed", "task_type", task.Type)
+        return nil
+    }
 }
 ```
 
-> 📁 **Full Example**: See [examples/agent-with-async/handlers.go](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-async/handlers.go) lines 119-121 and 230-233 for custom metric emission, and [examples/agent-with-async/travel_research_agent.go](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-async/travel_research_agent.go) lines 117-125 for metric declarations.
+Register the wrapped handler with `TaskWorkerPool.RegisterHandler` before
+starting the pool. The wrapper uses `go.opentelemetry.io/otel` and
+`go.opentelemetry.io/otel/attribute` with the framework's configured tracer.
+
+The async agent emits custom metrics in its handlers and declares them when
+creating the agent. [Metric emission](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-async/handlers.go) ·
+[Metric declarations](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-async/travel_research_agent.go)
 
 #### Quick Reference: "Where Does This Happen?"
 

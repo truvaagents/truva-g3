@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/truvaagents/truva-g3/ai"
+	"github.com/truvaagents/truva-g3/ai/internal/openaimodel"
 	"github.com/truvaagents/truva-g3/ai/providerkit/openaiwire"
 	"github.com/truvaagents/truva-g3/ai/providers"
 	"github.com/truvaagents/truva-g3/ai/requestpolicy"
@@ -110,6 +111,7 @@ func filterOpenAIExtraFields(
 	ctx context.Context,
 	logger core.Logger,
 	providerAlias string,
+	surface string,
 	model string,
 	caps providers.ModelCapabilities,
 	extra map[string]interface{},
@@ -121,7 +123,7 @@ func filterOpenAIExtraFields(
 	for key, value := range extra {
 		switch strings.ToLower(key) {
 		case "reasoning":
-			allow := providerAlias == openRouterProviderAlias ||
+			allow := surface == responsesSurface || providerAlias == openRouterProviderAlias ||
 				(providerAlias == "openai.ollama" && caps.ReasoningStyle == "openai")
 			if !allow {
 				providers.LogTranslationDegraded(ctx, logger, providerAlias, model, "extra_reasoning_stripped", "reasoning")
@@ -171,7 +173,7 @@ func (c *Client) RequestFingerprint(ctx context.Context, request *core.AIRequest
 	return report.Fingerprint, report.Stable && report.Fingerprint != ""
 }
 
-// Generate executes an OpenAI-compatible chat completion.
+// Generate executes a buffered OpenAI request.
 func (c *Client) Generate(ctx context.Context, request *core.AIRequest) (result *core.AIResult, err error) {
 	started := time.Now()
 	ctx, cancel := c.withRequestTimeout(ctx)
@@ -233,7 +235,7 @@ func (c *Client) StreamResponse(
 	return nil, err
 }
 
-// Stream executes an OpenAI-compatible server-sent event completion.
+// Stream executes an OpenAI request with server-sent events.
 func (c *Client) Stream(
 	ctx context.Context,
 	request *core.AIRequest,
@@ -403,6 +405,10 @@ func (c *Client) recordSuccessfulResponse(
 		SemanticModel: semanticModel,
 		Usage:         response.Usage,
 		Duration:      time.Since(started),
+	}
+	if tier := openaimodel.ServiceTier(response.ServiceTier); c.getProviderName() == "openai" && tier != "" {
+		span.SetAttribute("ai.service_tier", tier)
+		observation.ServiceTier = tier
 	}
 	if c.getProviderName() == openRouterProviderAlias {
 		observation.ResponseModel = sanitizeResponseModel(response.Model)

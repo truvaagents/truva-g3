@@ -1517,7 +1517,8 @@
         }
 
         // ===== State =====
-        let backendUrl = localStorage.getItem('backendUrl') || 'http://travel-chat-agent.localhost';
+        const backendUrlKey = 'travelBackendUrl';
+        let backendUrl = localStorage.getItem(backendUrlKey) || 'http://travel-chat-agent.localhost';
         let sessionId = localStorage.getItem('sessionId') || null;
         let userId = sessionStorage.getItem('userId');
         let isProcessing = false;
@@ -1620,7 +1621,7 @@
 
         function saveSettings() {
             backendUrl = document.getElementById('backendUrl').value.replace(/\/$/, '');
-            localStorage.setItem('backendUrl', backendUrl);
+            localStorage.setItem(backendUrlKey, backendUrl);
             sessionId = null;
             localStorage.removeItem('sessionId');
             toggleSettings();

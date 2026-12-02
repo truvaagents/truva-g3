@@ -8,15 +8,18 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/truvaagents/truva-g3/ai/internal/wirevalue"
 	"github.com/truvaagents/truva-g3/ai/requestpolicy"
+	"github.com/truvaagents/truva-g3/core"
 )
 
 type geminiDraft struct {
 	*requestpolicy.Document
-	explicit     map[string]struct{}
-	profile      wireProfile
-	capabilities modelCapabilities
-	stream       bool
+	explicit          map[string]struct{}
+	profile           wireProfile
+	capabilities      modelCapabilities
+	stream            bool
+	unversionedSchema bool
 }
 
 func (draft *geminiDraft) HasExplicitIntent(path string) bool {
@@ -25,7 +28,35 @@ func (draft *geminiDraft) HasExplicitIntent(path string) bool {
 }
 
 func (draft *geminiDraft) PolicyFingerprintIdentity() string {
-	return draft.profile.fingerprintIdentity + "\ncapabilities=" + capabilitySnapshotVersion
+	format := draft.outputFormatIdentity()
+	if draft.unversionedSchema || format == "" {
+		return ""
+	}
+	paths := draft.profile.generationPaths()
+	effort, _ := draft.Get(paths.ReasoningLevel)
+	tier, _ := draft.Get("/service_tier")
+	return fmt.Sprintf("%s\ncapabilities=%s\neffort=%v\ntier=%v\nformat=%s", draft.profile.fingerprintIdentity, capabilitySnapshotVersion, effort, tier, format)
+}
+
+func (draft *geminiDraft) outputFormatIdentity() string {
+	value, exists := draft.Get("/generationConfig/responseFormat/text/mimeType")
+	if !exists {
+		value, exists = draft.Get(draft.profile.generationPaths().ResponseFormat)
+	}
+	if !exists {
+		return "text"
+	}
+	mime, _ := wirevalue.String(value)
+	switch mime {
+	case "TEXT_PLAIN", "MIME_TYPE_UNSPECIFIED", "text/plain":
+		return "text"
+	case "APPLICATION_JSON", "application/json":
+		return "json"
+	case "text/x.enum":
+		return "enum"
+	default:
+		return ""
+	}
 }
 
 func (draft *geminiDraft) EffectiveGenerationPaths() (string, string) {
@@ -75,24 +106,33 @@ func validateGeminiMutationPath(path string) error {
 		if top != "systemInstruction" {
 			return fmt.Errorf("gemini request path %q must use canonical GenerateContent casing", path)
 		}
+	case "servicetier":
+		if top != "service_tier" {
+			return errors.New("gemini service_tier must use canonical spelling")
+		}
 	case "temperature", "topp", "topk", "maxoutputtokens", "candidatecount",
-		"responsemimetype", "responseformat", "thinkingconfig", "thinkinglevel", "thinkingbudget":
+		"responsemimetype", "responseschema", "responsejsonschema", "responseformat", "thinkingconfig", "thinkinglevel", "thinkingbudget":
 		return fmt.Errorf("gemini request path %q places a generation field outside generationConfig", path)
 	}
 	if top != "generationConfig" || len(segments) < 3 {
 		return nil
 	}
 	canonicalGenerationFields := map[string]string{
-		"temperature":      "temperature",
-		"topp":             "topP",
-		"topk":             "topK",
-		"maxoutputtokens":  "maxOutputTokens",
-		"candidatecount":   "candidateCount",
-		"responsemimetype": "responseMimeType",
-		"responseschema":   "responseSchema",
-		"thinkingconfig":   "thinkingConfig",
+		"temperature":        "temperature",
+		"topp":               "topP",
+		"topk":               "topK",
+		"maxoutputtokens":    "maxOutputTokens",
+		"candidatecount":     "candidateCount",
+		"responsemimetype":   "responseMimeType",
+		"responseschema":     "responseSchema",
+		"responsejsonschema": "responseJsonSchema",
+		"responseformat":     "responseFormat",
+		"thinkingconfig":     "thinkingConfig",
 	}
 	field := segments[2]
+	if normalizedFieldName(field) == "servicetier" {
+		return errors.New("gemini service_tier must be at the request root")
+	}
 	if canonical, known := canonicalGenerationFields[normalizedFieldName(field)]; known && field != canonical {
 		return fmt.Errorf("gemini request path %q must use canonical GenerateContent casing", path)
 	}
@@ -140,10 +180,10 @@ func (draft *geminiDraft) Validate() error {
 	if err := draft.validateIntCapability(paths.TopK, "topK", capabilities.TopK, capabilities.ForbidTopK); err != nil {
 		return err
 	}
-	if capabilities.ForbidCandidateCount && containsNormalizedKey(draft.Body(), "candidatecount") {
-		return fmt.Errorf("gemini model %q does not accept candidateCount", capabilities.ModelID)
-	}
 	if value, exists := draft.Get(paths.CandidateCount); exists {
+		if capabilities.ForbidCandidateCount {
+			return fmt.Errorf("gemini model %q does not accept candidateCount", capabilities.ModelID)
+		}
 		candidateCount, ok := integerValue(value)
 		if !ok || candidateCount < 1 || candidateCount > 8 {
 			return errors.New("gemini candidateCount must be an integer between 1 and 8")
@@ -154,15 +194,25 @@ func (draft *geminiDraft) Validate() error {
 		if !ok || maxTokens <= 0 {
 			return errors.New("gemini maxOutputTokens must be a positive integer")
 		}
-		if capabilities.OutputTokenLimit > 0 && maxTokens > capabilities.OutputTokenLimit {
-			return fmt.Errorf("gemini maxOutputTokens exceeds model limit %d", capabilities.OutputTokenLimit)
+		limit := capabilities.OutputTokenLimit
+		if draft.stream {
+			limit = capabilities.StreamOutputTokenLimit
+		}
+		if limit > 0 && maxTokens > limit {
+			return fmt.Errorf("gemini maxOutputTokens exceeds model limit %d", limit)
 		}
 	}
 	if value, exists := draft.Get(paths.ReasoningLevel); exists {
-		level, ok := value.(string)
-		if !ok || !capabilities.ThinkingLevels.supports(level) {
-			return fmt.Errorf("gemini model %q does not accept thinking level", capabilities.ModelID)
+		level, ok := wirevalue.String(value)
+		if !ok || level != strings.ToLower(strings.TrimSpace(level)) || !capabilities.ThinkingLevels.supports(level) {
+			return &core.AIRequestFeatureError{ClientType: "*gemini.Client", Feature: "generation.reasoning_effort"}
 		}
+	}
+	if err := draft.validateProcessingTier(); err != nil {
+		return err
+	}
+	if err := draft.validateResponseFormat(); err != nil {
+		return err
 	}
 	if capabilities.RejectPrefilledModelTurn {
 		if err := validateNoPrefilledModelTurn(draft); err != nil {
@@ -183,7 +233,7 @@ func validateCanonicalGenerationShape(body map[string]interface{}) error {
 				return fmt.Errorf("gemini generation field %q must use canonical GenerateContent casing", key)
 			}
 			var ok bool
-			config, ok = value.(map[string]interface{})
+			config, ok = wirevalue.Object(value)
 			if !ok {
 				return errors.New("gemini generationConfig must be an object")
 			}
@@ -191,8 +241,12 @@ func validateCanonicalGenerationShape(body map[string]interface{}) error {
 			if key != "systemInstruction" {
 				return fmt.Errorf("gemini generation field %q must use canonical GenerateContent casing", key)
 			}
+		case "servicetier":
+			if key != "service_tier" {
+				return errors.New("gemini service_tier must use canonical spelling")
+			}
 		case "temperature", "topp", "topk", "maxoutputtokens", "candidatecount",
-			"responsemimetype", "responseformat", "thinkingconfig", "thinkinglevel", "thinkingbudget":
+			"responsemimetype", "responseschema", "responsejsonschema", "responseformat", "thinkingconfig", "thinkinglevel", "thinkingbudget":
 			return fmt.Errorf("gemini generation field %q is outside generationConfig", key)
 		}
 	}
@@ -207,6 +261,8 @@ func validateCanonicalGenerationShape(body map[string]interface{}) error {
 		"candidatecount":     "candidateCount",
 		"responsemimetype":   "responseMimeType",
 		"responseschema":     "responseSchema",
+		"responsejsonschema": "responseJsonSchema",
+		"responseformat":     "responseFormat",
 		"thinkingconfig":     "thinkingConfig",
 		"stopsequences":      "stopSequences",
 		"presencepenalty":    "presencePenalty",
@@ -215,14 +271,18 @@ func validateCanonicalGenerationShape(body map[string]interface{}) error {
 	}
 	for _, key := range sortedAnyMapKeys(config) {
 		value := config[key]
-		canonical, known := canonicalFields[normalizedFieldName(key)]
+		normalized := normalizedFieldName(key)
+		if normalized == "servicetier" {
+			return errors.New("gemini service_tier must be at the request root")
+		}
+		canonical, known := canonicalFields[normalized]
 		if known && key != canonical {
 			return fmt.Errorf("gemini generationConfig field %q must use canonical GenerateContent casing", key)
 		}
 		if canonical != "thinkingConfig" {
 			continue
 		}
-		thinking, ok := value.(map[string]interface{})
+		thinking, ok := wirevalue.Object(value)
 		if !ok {
 			return errors.New("gemini thinkingConfig must be an object")
 		}
@@ -291,30 +351,12 @@ func generationConfigContains(body map[string]interface{}, target string) bool {
 		if normalizedFieldName(key) != "generationconfig" {
 			continue
 		}
-		config, ok := value.(map[string]interface{})
+		config, ok := wirevalue.Object(value)
 		if !ok {
 			return false
 		}
 		for configKey := range config {
 			if normalizedFieldName(configKey) == normalizedFieldName(target) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func containsNormalizedKey(value interface{}, target string) bool {
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		for key, child := range typed {
-			if normalizedFieldName(key) == target || containsNormalizedKey(child, target) {
-				return true
-			}
-		}
-	case []interface{}:
-		for _, child := range typed {
-			if containsNormalizedKey(child, target) {
 				return true
 			}
 		}

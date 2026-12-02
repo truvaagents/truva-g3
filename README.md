@@ -608,7 +608,7 @@ Each framework module ships with its own README covering interfaces, usage patte
 **Building:**
 - [Tool Development Guide](docs/building/TOOL_DEVELOPMENT_GUIDE.md) — building a Tool from scratch
 - [Agent Development Guide](docs/building/AGENT_DEVELOPMENT_GUIDE.md) — building an Agent
-- [AI Providers Setup Guide](docs/building/AI_PROVIDERS_SETUP_GUIDE.md) — provider aliases, model aliases, env-based configuration
+- [AI Providers Setup Guide](docs/building/AI_PROVIDERS_SETUP_GUIDE.md) — provider and model selection, reasoning effort, processing tiers, and structured output
 - [Custom AI Providers and Enterprise Integration](docs/building/CUSTOM_AI_PROVIDER_GUIDE.md) — advanced companion to the AI provider setup guide: policy, enterprise routing and credentials, custom factories, and reusable codecs
 - [AI Provider Change Playbook](docs/building/AI_PROVIDER_CHANGE_PLAYBOOK.md) — day-0 responses when providers change: broken parameter contracts, new models and providers, auth/endpoint churn, cache safety
 - [Effective Prompts Guide](docs/building/EFFECTIVE_PROMPTS_GUIDE.md) — capability descriptions and prompt quality

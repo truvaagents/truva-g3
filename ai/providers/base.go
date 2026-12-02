@@ -125,6 +125,8 @@ type ResponseObservation struct {
 	SemanticModel     string
 	ResponseModel     string
 	ProviderRequestID string
+	ServiceTier       string // Adapter-normalized served tier.
+	Speed             string // Adapter-normalized served speed.
 	Usage             core.TokenUsage
 	Duration          time.Duration
 }
@@ -323,6 +325,12 @@ func (b *BaseClient) LogResponseMetadata(ctx context.Context, observation Respon
 	}
 	if observation.ProviderRequestID != "" {
 		fields["provider_request_id"] = observation.ProviderRequestID
+	}
+	if observation.ServiceTier != "" {
+		fields["service_tier"] = observation.ServiceTier
+	}
+	if observation.Speed != "" {
+		fields["speed"] = observation.Speed
 	}
 	ctx = normalizeObservationContext(ctx)
 	AddObservationRequestID(ctx, fields)

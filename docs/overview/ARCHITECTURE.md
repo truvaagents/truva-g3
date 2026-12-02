@@ -734,6 +734,9 @@ Phase 3: Enterprise Scale (Months 7-12)
 
 #### Total Cost of Ownership (TCO) Analysis
 
+This hypothetical budget shows how to compare three-year costs. Replace the
+assumptions with measurements and rates for your own deployment.
+
 ```
 Traditional AI Framework vs TruvaG3 (3-Year Analysis):
 
@@ -764,21 +767,9 @@ Net Savings: $334,500 (43% reduction)
 
 #### Return on Investment (ROI) Metrics
 
-```
-Performance Improvements:
-├── Development Velocity: 40% faster (smaller, focused components)
-├── Deployment Speed: 10x faster (lightweight containers)
-├── Scaling Response: 5x faster (rapid startup times)
-├── Resource Efficiency: 8x better (memory usage)
-└── Operational Overhead: 50% reduction (Go ecosystem tools)
-
-Business Impact:
-├── Time to Market: 3-6 months faster feature delivery
-├── Infrastructure Costs: 60-80% reduction
-├── Development Productivity: 25-40% improvement
-├── System Reliability: 99.9%+ uptime achievable
-└── Scaling Capability: 10x more agents per dollar
-```
+Compare deployments under the same workload and reliability target. Track
+pod startup and rollout time, successful requests per replica, peak memory,
+infrastructure spend, and operator time.
 
 ---
 

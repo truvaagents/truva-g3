@@ -391,7 +391,9 @@ TruvaG3 defines standard environment variables for configuration. The framework 
 
 #### Required Configuration
 
-These environment variables **must** be set for the framework to function:
+For standalone discovery, `REDIS_URL` supplies the Redis connection. The
+framework also accepts structured Redis/Valkey configuration and an injected
+discovery implementation.
 
 | Constant | Environment Variable | Description | Example |
 |----------|---------------------|-------------|---------|
@@ -401,10 +403,14 @@ These environment variables **must** be set for the framework to function:
 
 | Constant | Environment Variable | Default | Description |
 |----------|---------------------|---------|-------------|
-| `core.EnvPort` | `PORT` | `8080` | HTTP server port |
-| `core.EnvDevMode` | `DEV_MODE` | `false` | Enable development mode |
-| `core.EnvNamespace` | `NAMESPACE` | `"default"` | Kubernetes namespace (auto-detected in K8s) |
+| — | `TRUVAG3_PORT` | `8080` | Framework HTTP server port |
+| — | `TRUVAG3_DEV_MODE` | `false` | Framework development-mode setting |
+| — | `TRUVAG3_NAMESPACE` | `"default"` | Framework discovery namespace |
 | `core.EnvServiceName` | `TRUVAG3_K8S_SERVICE_NAME` | Auto-detected | Service name in Kubernetes |
+
+`core.EnvPort`, `core.EnvDevMode`, and `core.EnvNamespace` name the unprefixed
+environment variables used by example binaries that translate them into
+framework options.
 
 #### Orchestration Configuration
 
@@ -556,7 +562,8 @@ framework.Run(ctx)  // Initializes, connects to Redis, registers, starts server
 ## 4. Quick Start: Your First Components
 
 ### Prerequisites
-- Go 1.27 or later
+- Go 1.27.3 or later for the published module. Use Go 1.27.4 or later when
+  building from the repository workspace.
 - Basic Go knowledge (packages, functions, structs)
 - Redis (optional, for discovery between components)
 
@@ -1158,56 +1165,42 @@ type Memory interface {
 package main
 
 import (
-    "context"
+    "encoding/json"
+    "net/http"
+    "strconv"
     "time"
+
     "github.com/truvaagents/truva-g3/core"
 )
 
-func main() {
-    // Create a tool with memory
-    calculator := core.NewTool("smart-calculator")
-    
-    // Use the default in-memory store
-    // Note: The current NewInMemoryStore() implementation ignores TTL
-    // For production with TTL support, configure Redis via framework options
-    calculator.Memory = core.NewInMemoryStore()
-    
-    // Register a capability that uses memory
-    calculator.RegisterCapability(core.Capability{
+func newCalculator(calculate func() float64) *core.BaseTool {
+    tool := core.NewTool("smart-calculator")
+    cache := core.NewMemoryStore()
+
+    tool.RegisterCapability(core.Capability{
         Name:        "calculate_with_memory",
-        Description: "Calculator that remembers previous results",
+        Description: "Calculate and report the previous result from this replica",
         Endpoint:    "/calculate",
         Handler: func(w http.ResponseWriter, r *http.Request) {
             ctx := r.Context()
-            
-            // Store the last result
-            result := performCalculation()
-            calculator.Memory.Set(ctx, "last_result", 
-                strconv.FormatFloat(result, 'f', 2, 64), 
-                5*time.Minute) // Remember for 5 minutes
-            
-            // Retrieve previous result
-            lastResult, _ := calculator.Memory.Get(ctx, "last_result")
-            
-            json.NewEncoder(w).Encode(map[string]interface{}{
-                "result":      result,
-                "last_result": lastResult,
+            previous, _ := cache.Get(ctx, "last_result")
+            result := calculate()
+            _ = cache.Set(ctx, "last_result", strconv.FormatFloat(result, 'f', 2, 64), 5*time.Minute)
+
+            w.Header().Set("Content-Type", "application/json")
+            _ = json.NewEncoder(w).Encode(map[string]any{
+                "result": result, "last_result": previous,
             })
         },
     })
+    return tool
 }
 ```
 
-#### Memory with Redis (for distributed systems)
-
-```go
-// When using Redis, memory is automatically shared across instances
-// Set environment: export REDIS_URL="redis://localhost:6379"
-framework, _ := core.NewFramework(tool,
-    core.WithRedisURL(os.Getenv("REDIS_URL")),  // e.g., "redis://localhost:6379"
-    // Memory automatically uses Redis when available
-)
-```
+The store is local to a process and treats an expired entry as a cache miss.
+Use `core.NewMemoryStoreSweeper` to reclaim expired entries periodically.
+For cross-replica state, inject an application-owned shared store.
+`core.WithRedisURL` configures discovery.
 
 ### 🧠 Shared Memory Interfaces: Cross-Agent Coordination
 

@@ -69,9 +69,13 @@ func (logger *captureLogger) ErrorWithContext(context.Context, string, map[strin
 }
 
 func TestClient_GenerateResponse_ResponseFormatIsNestedUnderGenerationConfig(t *testing.T) {
+	t.Setenv("TRUVAG3_GEMINI_MODEL_DEFAULT", "")
 	var captured map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/gemini-4-neon:generateContent") {
+			t.Errorf("unexpected Gemini default model route: %s", r.URL.Path)
+		}
 		defer func() {
 			_ = r.Body.Close()
 		}()
@@ -141,7 +145,7 @@ func TestClient_GenerateResponse_MergesExtrasAndHeaders(t *testing.T) {
 	}
 
 	_, err := client.GenerateResponse(context.Background(), "hello", &core.AIOptions{
-		Model:          "default",
+		Model:          "gemini-2.5-flash",
 		ResponseFormat: "application/json",
 		Extra: map[string]interface{}{
 			"topK": 7,
@@ -189,9 +193,13 @@ func TestClient_GenerateResponse_MergesExtrasAndHeaders(t *testing.T) {
 }
 
 func TestClient_StreamResponse_AppliesHeaders(t *testing.T) {
+	t.Setenv("TRUVAG3_GEMINI_MODEL_DEFAULT", "")
 	var capturedHeaders http.Header
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/gemini-4-neon:streamGenerateContent") {
+			t.Errorf("unexpected Gemini default streaming model route: %s", r.URL.Path)
+		}
 		capturedHeaders = r.Header.Clone()
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher, ok := w.(http.Flusher)
@@ -213,7 +221,6 @@ func TestClient_StreamResponse_AppliesHeaders(t *testing.T) {
 
 	var chunks []string
 	_, err := client.StreamResponse(context.Background(), "hello", &core.AIOptions{
-		Model: "default",
 		Headers: map[string]string{
 			"x-default": "request",
 			"Accept":    "bad-value",

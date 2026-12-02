@@ -384,7 +384,7 @@ Agents receive errors from tools and decide how to handle them. With AI, agents 
 > - **Automatic Parameter Correction**: AI fixes payloads based on error context
 > - **Workflow-Level Coordination**: Retry logic integrated with multi-step workflows
 >
-> See: [orchestration/README.md](https://github.com/truvaagents/truva-g3/blob/main/orchestration/README.md#-when-to-use-the-orchestration-module)
+> [When to use the orchestration module](https://github.com/truvaagents/truva-g3/blob/main/orchestration/README.md#51-when-to-use-the-orchestration-module)
 
 ### The Retry Decision Flow
 
@@ -1040,9 +1040,11 @@ sum(rate(orchestration_validation_feedback_attempts_total[5m]))
 | **Agent** | Retry with AI-corrected payloads | Agent retry logic |
 | **Orchestrator** | Type coercion + validation feedback + semantic retry | Orchestration executor |
 
-The orchestration layer adds automatic type safety *before* requests reach tools, reducing the burden on both tools and agents. When combined with proper tool error reporting and agent retry logic, this creates a robust error handling system that achieves ~99% success rates in production.
+The orchestration layer validates and coerces parameters before requests reach
+tools. Structured tool errors then give retry logic enough information to
+distinguish recoverable parameter problems from terminal failures.
 
-For detailed implementation information, see the [orchestration module documentation](https://github.com/truvaagents/truva-g3/blob/main/orchestration/README.md#multi-layer-type-safety).
+For implementation details, see [Layered parameter resolution](https://github.com/truvaagents/truva-g3/blob/main/orchestration/ARCHITECTURE.md#layered-parameter-resolution).
 
 ---
 
