@@ -188,6 +188,10 @@ Follow the guide's actual lifecycle and framework interfaces:
   validated identity and trace links and clear stale worker context on restore.
   Do not invent parent edges from shared trace/root IDs. Use supported HITL
   coordinator/BuildResumeContext lifecycle if implementing approval/resume.
+- Implement application-owned `GET /live` and `GET /ready` before deploying.
+  Keep liveness process-only. Check required dependencies for the role within
+  a response budget shorter than the manifest timeout. See
+  [the development guide](../../docs/building/AGENT_DEVELOPMENT_GUIDE.md#health-and-readiness-handlers-both-agent-types).
 - Register chat/session/health/readiness endpoints Internal:true. Public domain
   orchestration capabilities use CapabilityOrchestrator and complete schemas.
   Exclude the agent's own public capabilities from its investigation catalog so
@@ -340,7 +344,7 @@ Step 12 of 12: verify the implemented agent through its setup.sh.
    exist. Never hand-run container build, Kind image loading or kubectl apply.
    Confirm setup.sh help first. After changes use rollout for config only and
    rebuild for code/assets. Preserve unrelated workloads.
-2. Check rollout, /health and /ready, registry identity, discovered dependencies
+2. Check rollout, /live and /ready, registry identity, discovered dependencies
    and public capability schemas. Run ./setup.sh test for non-model smoke checks.
 3. If skills are authored, run skills-sync then skills-check. Confirm runtime
    selection, exact revision/hash verification and projection in execution data.

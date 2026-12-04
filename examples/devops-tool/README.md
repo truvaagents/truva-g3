@@ -151,7 +151,7 @@ sudo mv kubectl /usr/local/bin/
 kubectl version --client
 ```
 
-#### 4. Go 1.27.3+
+#### 4. Go 1.27.4+
 
 ```bash
 # macOS (Homebrew)

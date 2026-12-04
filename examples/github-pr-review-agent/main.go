@@ -264,6 +264,11 @@ func newWorkerPool(
 }
 
 func newFramework(agent *PRReviewAgent, cfg *ReviewConfig, name string) (*core.Framework, error) {
+	if err := agent.BaseAgent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		return nil, fmt.Errorf("register liveness probe: %w", err)
+	}
 	fw, err := core.NewFramework(agent.BaseAgent,
 		core.WithName(name),
 		core.WithPort(cfg.Port),
@@ -274,7 +279,7 @@ func newFramework(agent *PRReviewAgent, cfg *ReviewConfig, name string) (*core.F
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("github-pr-review-agent",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

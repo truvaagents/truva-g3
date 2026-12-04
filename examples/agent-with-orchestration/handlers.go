@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/truvaagents/truva-g3/core"
@@ -536,6 +537,42 @@ func (t *TravelResearchAgent) handleGetHistory(w http.ResponseWriter, r *http.Re
 	}
 
 	writeJSON(w, http.StatusOK, response)
+}
+
+// registerHealthProbes leaves /health available for diagnostics.
+func registerHealthProbes(agent *TravelResearchAgent) error {
+	config, err := loadProbeConfig()
+	if err != nil {
+		return err
+	}
+	if err := agent.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		return err
+	}
+
+	var probe sync.Mutex
+	readiness := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Limit the backend work even if a Redis call outlives the HTTP timeout.
+		if !probe.TryLock() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer probe.Unlock()
+
+		discovery := agent.GetDiscovery()
+		if discovery == nil || agent.currentOrchestrator() == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// Check discovery with a named read that avoids scanning the registry.
+		if _, err := discovery.FindService(r.Context(), agent.GetName()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), config.Timeout, "readiness check timed out")
+	return agent.HandleFunc("/ready", readiness.ServeHTTP)
 }
 
 // handleHealth returns health status with orchestrator metrics

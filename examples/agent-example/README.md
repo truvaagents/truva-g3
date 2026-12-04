@@ -413,7 +413,7 @@ brew install go
 **Verify installation:**
 ```bash
 go version
-# Expected: go version go1.27.x darwin/arm64 (or darwin/amd64)
+# Example: go version go1.27.4 darwin/arm64 (or darwin/amd64)
 ```
 
 **Set up Go workspace (if not using modules):**
@@ -442,7 +442,7 @@ choco install golang
 **Verify installation:**
 ```powershell
 go version
-# Expected: go version go1.27.x windows/amd64
+# Example: go version go1.27.4 windows/amd64
 ```
 
 </details>
@@ -453,11 +453,11 @@ go version
 **Manual installation (recommended for latest version):**
 ```bash
 # Download Go (replace version as needed)
-curl -LO https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
+curl -LO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
 
 # Remove any previous installation and extract
 sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf go1.27.3.linux-amd64.tar.gz
+sudo tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
 
 # Add to PATH (add to ~/.bashrc or ~/.profile for persistence)
 export PATH=$PATH:/usr/local/go/bin
@@ -477,7 +477,7 @@ sudo snap install go --classic
 **Verify installation:**
 ```bash
 go version
-# Expected: go version go1.27.x linux/amd64
+# Example: go version go1.27.4 linux/amd64
 ```
 
 </details>
@@ -1217,48 +1217,18 @@ core.WithPort(getPortFromEnv())
 ```
 
 ### 2. Health Checks and Readiness Probes
-Always implement comprehensive health checks:
 
-```go
-// Liveness probe - is the service running?
-func (r *ResearchAgent) handleHealth(w http.ResponseWriter, req *http.Request) {
-    health := map[string]interface{}{
-        "status": "healthy",
-        "timestamp": time.Now().Unix(),
-    }
+The application registers `/live` for process liveness and `/ready` for bounded
+discovery readiness. Use `/health` when you need detailed diagnostics.
 
-    // Check critical dependencies
-    if err := r.checkRedis(); err != nil {
-        health["status"] = "unhealthy"
-        health["redis"] = err.Error()
-        w.WriteHeader(http.StatusServiceUnavailable)
-    }
-
-    json.NewEncoder(w).Encode(health)
-}
-
-// Readiness probe - is the service ready to handle requests?
-func (r *ResearchAgent) handleReady(w http.ResponseWriter, req *http.Request) {
-    // Check if discovery is initialized
-    if r.Discovery == nil {
-        http.Error(w, "Discovery not ready", http.StatusServiceUnavailable)
-        return
-    }
-
-    // Check if we can discover services
-    ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
-    defer cancel()
-
-    _, err := r.Discovery.Discover(ctx, core.DiscoveryFilter{})
-    if err != nil {
-        http.Error(w, "Discovery check failed", http.StatusServiceUnavailable)
-        return
-    }
-
-    w.WriteHeader(http.StatusOK)
-    json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
-}
+```bash
+curl -i http://localhost:8090/live
+curl -i http://localhost:8090/ready
 ```
+
+Use the port selected by your deployment or local run. See
+[the probe handlers](handlers.go) and
+[the Agent Development Guide](../../docs/building/AGENT_DEVELOPMENT_GUIDE.md#health-and-readiness-handlers-both-agent-types).
 
 ### 3. Graceful Shutdown
 Use a signal context and let the framework finish HTTP draining before closing

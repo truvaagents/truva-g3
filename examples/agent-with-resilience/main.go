@@ -77,6 +77,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create research agent: %v", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		log.Fatalf("Register health probes: %v", err)
+	}
 
 	// Initialize the optional schema cache from the same topology as discovery.
 	if redisClient, cacheErr := core.NewRedisUniversalClient(redisResolution); cacheErr != nil {
@@ -107,7 +110,7 @@ func main() {
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("research-assistant-resilience",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/live", "/api/capabilities"},
 			})),
 	)
 	if err != nil {

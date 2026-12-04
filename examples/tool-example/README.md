@@ -1308,7 +1308,7 @@ The 4-file structure provides clear benefits:
 ### Production Patterns
 
 - **Structured Logging**: Framework provides context-aware JSON logs for debugging
-- **Health Checks**: Built-in readiness/liveness endpoints
+- **Health Checks**: Application-owned `/live` and `/ready` endpoints
 - **Discovery Integration**: Automatic Redis registration and heartbeat
 - **CORS Support**: Browser-friendly API access
 - **Multi-Stage Builds**: Optimized Docker images (~10MB)

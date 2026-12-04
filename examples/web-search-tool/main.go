@@ -68,6 +68,7 @@ func run() error {
 
 	// 5. Create the framework with options
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		// Core configuration
 		core.WithName("web-search-tool"),
 		core.WithPort(port),
@@ -85,7 +86,7 @@ func run() error {
 		// Distributed tracing middleware — excludes health endpoints to reduce noise
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("web-search",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

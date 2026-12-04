@@ -91,6 +91,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("Failed to create travel research agent: %w", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		return fmt.Errorf("register health probes: %w", err)
+	}
 
 	// Initialize the optional schema cache from the same topology as discovery.
 	if redisClient, cacheErr := core.NewRedisUniversalClient(redisResolution); cacheErr != nil {
@@ -125,7 +128,7 @@ func run() error {
 		// Distributed tracing middleware for context propagation
 		// Exclude health/readiness endpoints to reduce noise in traces
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("travel-research-orchestration", &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/ready", "/metrics", "/api/capabilities"},
+			ExcludedPaths: []string{"/health", "/ready", "/live", "/metrics", "/api/capabilities"},
 		})),
 	)
 	if err != nil {

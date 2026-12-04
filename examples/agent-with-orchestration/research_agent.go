@@ -352,7 +352,7 @@ Provide practical, actionable recommendations and prioritize traveler needs.`,
 	})
 
 	// Start the orchestrator
-	if err := orchestrator.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orchestrator, t.Config.Discovery.RetryInterval, t.Logger); err != nil {
 		orchestrator.Stop()
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}

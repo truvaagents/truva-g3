@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Require Go 1.27.4 or later across all seven framework modules and the examples.
+  The example Go builder images use the same patch release. This includes
+  the standard-library fix for [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859).
+  Rebuild deployed binaries with a patched toolchain to apply the fix.
+
 ## v0.6.2
 
 All seven Go modules are co-versioned and require Go 1.27.3 or newer. Update

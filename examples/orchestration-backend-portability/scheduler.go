@@ -40,6 +40,10 @@ func RunSchedulerTool(
 		return fmt.Errorf("live portability: service namespace is required")
 	}
 
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		return err
+	}
 	tool := core.NewTool(SchedulerServiceName)
 	tool.Registry = backends.Registry
 	framework, err := core.NewFramework(
@@ -51,6 +55,7 @@ func RunSchedulerTool(
 		core.WithRedisDeployment(redisKeyspace.Deployment()),
 		core.WithDiscovery(true, "redis"),
 		core.WithCORSDefaults(),
+		core.WithMiddleware(applicationProbes(probeSettings, backends.Ready)),
 	)
 	if err != nil {
 		return fmt.Errorf("live portability: construct scheduler framework: %w", err)

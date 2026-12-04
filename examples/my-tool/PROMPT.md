@@ -221,6 +221,10 @@ Step 5 of 12: implement the tool.
 - Mirror the reference example's file layout: main.go, <tool>_tool.go,
   the integration-boundary file (named <service>_client.go for an
   external HTTP API or <binary>_executor.go for local-exec), handlers.go.
+- Implement application-owned `GET /live` and `GET /ready` before deploying.
+  Keep liveness process-only. Check required dependencies for the role within
+  a response budget shorter than the manifest timeout. See
+  [the development guide](../../docs/building/TOOL_DEVELOPMENT_GUIDE.md#application-owned-probes).
 - Use the deployment skeleton already in this folder (setup.sh,
   k8-deployment.yaml, Dockerfile.workspace, Dockerfile, .env.example,
   go.mod, README.md). Rename "my-tool" everywhere to the actual tool name

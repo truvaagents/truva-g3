@@ -2,7 +2,7 @@
 # This Dockerfile explicitly selects the local framework modules
 # Workspace build context: repository root, selected by setup.sh docker/rebuild.
 
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 # Install build dependencies (CGO disabled, so no C toolchain needed)
 RUN apk add --no-cache git ca-certificates

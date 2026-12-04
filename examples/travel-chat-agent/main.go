@@ -47,6 +47,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		log.Fatalf("Register health probes: %v", err)
+	}
 	skillRegistry, skillClients, err := newSkillRegistry(agent.Logger)
 	if err != nil {
 		log.Fatalf("Failed to create skill registry: %v", err)
@@ -81,39 +84,13 @@ func main() {
 	// - Initialization logic is centralized in main.go
 	// - Orchestrator is ready as soon as possible after framework starts
 	// - No mixing of init logic with health check logic
-	go func() {
-		// Wait for Discovery, logging warnings if it takes too long
-		startTime := time.Now()
-		lastWarning := time.Time{}
-
-		for agent.GetDiscovery() == nil {
-			time.Sleep(100 * time.Millisecond)
-
-			elapsed := time.Since(startTime)
-			// Log warning after 30s, then every 60s thereafter
-			if elapsed > 30*time.Second && time.Since(lastWarning) > 60*time.Second {
-				if lastWarning.IsZero() {
-					agent.Logger.Warn("Discovery not available after 30s", map[string]interface{}{
-						"hint": "check Redis connectivity (REDIS_URL)",
-					})
-				} else {
-					agent.Logger.Warn("Still waiting for Discovery", map[string]interface{}{
-						"elapsed": elapsed.Round(time.Second).String(),
-					})
-				}
-				lastWarning = time.Now()
-			}
+	framework.RegisterRunnable(startupTask(func(ctx context.Context) error {
+		discovery := waitForDiscovery(ctx, agent.GetDiscovery)
+		if discovery == nil {
+			return ctx.Err()
 		}
-
-		// Discovery is available, initialize orchestrator
-		if err := agent.InitializeOrchestrator(agent.GetDiscovery(), skillRegistry); err != nil {
-			agent.Logger.Warn("Failed to initialize orchestrator", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			agent.Logger.Info("Orchestrator initialized successfully", nil)
-		}
-	}()
+		return agent.InitializeOrchestrator(ctx, discovery, skillRegistry)
+	}))
 
 	// Register scheduled endpoint BEFORE framework.Run() — HandleFunc rejects
 	// registrations after the HTTP server starts. The orchestrator is resolved
@@ -148,6 +125,9 @@ func main() {
 	log.Printf("Starting travel-chat-agent on port %d", getPort())
 	if err := framework.Run(ctx); err != nil && err != context.Canceled {
 		log.Fatalf("Framework error: %v", err)
+	}
+	if orchestrator := agent.GetOrchestrator(); orchestrator != nil {
+		orchestrator.Stop()
 	}
 
 	// Drain in-flight async user-memory extraction goroutines BEFORE releasing

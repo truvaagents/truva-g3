@@ -38,12 +38,19 @@ spec:
           value: scheduled-executor
         - name: PORT
           value: "8080"
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 3
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: 8080
           initialDelaySeconds: 2
           periodSeconds: 3
+          timeoutSeconds: 3
         resources:
           requests:
             cpu: 20m

@@ -2539,3 +2539,23 @@ Example-owned settings are documented with the component that reads them:
 - [AI Module README](https://github.com/truvaagents/truva-g3/blob/main/ai/README.md)
 - [Telemetry README](https://github.com/truvaagents/truva-g3/blob/main/telemetry/README.md)
 - [Auto-Discovery Guide](../operations/AUTO_DISCOVERY_GUIDE.md)
+
+### Application readiness budgets in reference examples
+
+`TRUVAG3_READINESS_TIMEOUT` is owned by examples, not Core. It defaults to `2s`
+and accepts a positive Go duration; explicit empty, invalid or nonpositive
+values fail startup. Kubernetes `readinessProbe.timeoutSeconds` must be greater
+than the application budget. For example, `TRUVAG3_READINESS_TIMEOUT=4s` needs
+at least a five-second Kubernetes timeout.
+
+This setting applies to Research Agent (basic, telemetry and resilience),
+Travel Research Orchestration, Travel Chat, QA, Human Approval, Async Travel,
+Event-Driven, Scheduled Executor, Scheduler Tool, Agentic Memory Tool, GitHub
+Tool, Playwright Tool and the orchestration backend portability roles.
+Playwright also uses it for each local browser prerequisite check and retries
+failed checks at `TRUVAG3_DISCOVERY_RETRY_INTERVAL` (default `30s`) until success
+or shutdown. Stateless wrapper tools need no dependency-check budget.
+Existing DevOps/PR-review readiness settings retain their example-specific
+names and validation. See the [agent guide](../building/AGENT_DEVELOPMENT_GUIDE.md#health-and-readiness-handlers-both-agent-types)
+and [tool guide](../building/TOOL_DEVELOPMENT_GUIDE.md#application-owned-probes)
+for wiring examples.

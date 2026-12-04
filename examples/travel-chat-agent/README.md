@@ -35,7 +35,7 @@ Before running this example in your local machine, ensure you have the following
 | **Docker Desktop** | Latest | [Download](https://www.docker.com/products/docker-desktop/) | [Download](https://www.docker.com/products/docker-desktop/) |
 | **Kind** | v0.20+ | `brew install kind` | `choco install kind` or [Download](https://kind.sigs.k8s.io/docs/user/quick-start/) |
 | **kubectl** | v1.28+ | `brew install kubectl` | `choco install kubernetes-cli` or [Download](https://kubernetes.io/docs/tasks/tools/) |
-| **Go** | 1.27+ | `brew install go` | `choco install golang` or [Download](https://golang.org/dl/) |
+| **Go** | 1.27.4+ | `brew install go` | `choco install golang` or [Download](https://golang.org/dl/) |
 | **AI Provider API Key** | - | At least one: [OpenAI](https://platform.openai.com/api-keys), [Anthropic](https://console.anthropic.com/), [OpenRouter](https://openrouter.ai/settings/keys), [Groq](https://console.groq.com/keys), [Gemini](https://aistudio.google.com/apikey), or any [OpenAI-compatible](#openai-compatible-providers) provider | Same as macOS |
 
 > **Note:** This agent serves as the backend for the [chat-ui](../chat-ui/) example. The chat-ui provides a web interface that connects to this agent's SSE streaming API. While the agent can be used standalone via its REST API, the chat-ui offers a convenient way to interact with it.
@@ -381,9 +381,13 @@ Non-streaming orchestration endpoint registered as the `travel_query` capability
 
 Stateless one-shot orchestration endpoint, mounted by `orchestration.RegisterScheduledEndpoint` in [main.go:107](main.go#L107). The [scheduler-tool](../scheduler-tool/README.md) calls this when a cron entry fires — useful for periodic itinerary refreshes, recurring price checks, or "tell me the weather in my saved destinations every Monday" workflows. Request and response shapes match `POST /query` above (no SSE).
 
-### `GET /health`
+### Kubernetes probes and diagnostics
 
-Health check endpoint.
+| Endpoint | Check |
+|----------|-------|
+| `GET /live` | Startup and liveness. Returns HTTP 200 when the process can answer. |
+| `GET /ready` | Readiness. Requires initialized discovery and orchestration and a successful PING from the session store's Redis client. Returns HTTP 503 if the check fails or exceeds 2 seconds. |
+| `GET /health` | Detailed diagnostics for Redis, orchestration, the AI provider, and active sessions. |
 
 **Response:**
 ```json

@@ -47,6 +47,7 @@ func run() error {
 	}
 
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		core.WithName("devops-observability-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),

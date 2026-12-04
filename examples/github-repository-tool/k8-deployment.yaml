@@ -122,13 +122,13 @@ spec:
             memory: 128Mi
         startupProbe:
           httpGet:
-            path: /health
+            path: /live
             port: http
           periodSeconds: 5
           failureThreshold: 24
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: http
           periodSeconds: 30
           timeoutSeconds: 5
