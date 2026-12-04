@@ -70,6 +70,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -165,12 +166,26 @@ func main() {
 // runAPIMode runs HTTP API server only (no workers)
 // Workers are deployed separately with TRUVAG3_MODE=worker
 func runAPIMode(redisConnection core.RedisConnectionConfig, redisClient redis.UniversalClient, taskQueue *orchestration.RedisTaskQueue, taskStore *orchestration.RedisTaskStore, port int, startupStart time.Time) {
+	probes, probeErr := loadProbeConfig()
+	if probeErr != nil {
+		log.Fatal(probeErr)
+	}
 	log.Println("Starting in API mode (HTTP server only, workers run separately)")
 
 	// Create the agent
 	agent, err := NewAsyncTravelAgent(redisClient)
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
+	}
+	if err := agent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		log.Fatalf("Register liveness probe: %v", err)
+	}
+	if err := agent.HandleFunc("/ready", newReadinessHandler(probes, redisClient, func() bool {
+		return true
+	})); err != nil {
+		log.Fatalf("Register readiness probe: %v", err)
 	}
 
 	// Create Task API handler
@@ -200,7 +215,7 @@ func runAPIMode(redisConnection core.RedisConnectionConfig, redisClient redis.Un
 		core.WithCORS([]string{"*"}, true),
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("async-travel-agent-api", &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/ready", "/metrics", "/api/capabilities"},
+			ExcludedPaths: []string{"/health", "/live", "/ready", "/metrics", "/api/capabilities"},
 		})),
 	)
 	if err != nil {
@@ -240,6 +255,10 @@ func runAPIMode(redisConnection core.RedisConnectionConfig, redisClient redis.Un
 // runWorkerMode runs task workers only with minimal health endpoint
 // API is deployed separately with TRUVAG3_MODE=api
 func runWorkerMode(keyspace core.RedisKeyspace, redisClient redis.UniversalClient, taskQueue *orchestration.RedisTaskQueue, taskStore *orchestration.RedisTaskStore, port int, startupStart time.Time) {
+	probes, probeErr := loadProbeConfig()
+	if probeErr != nil {
+		log.Fatal(probeErr)
+	}
 	log.Println("Starting in Worker mode (task processing only, API runs separately)")
 
 	// Create worker pool configuration
@@ -265,29 +284,37 @@ func runWorkerMode(keyspace core.RedisKeyspace, redisClient redis.UniversalClien
 		log.Fatalf("Failed to create agent: %v", err)
 	}
 
+	// Standalone mode has no Framework.Run to apply the worker configuration.
+	config, err := core.NewConfig(core.WithName("async-travel-agent-worker"))
+	if err != nil {
+		log.Fatalf("Configure worker: %v", err)
+	}
+	agent.Config = config
+	agent.Logger = core.NewProductionLogger(config.Logging, config.Development, config.Name)
+
 	// Register task handlers
 	workerPool.RegisterHandler("query", agent.HandleQuery)
 	workerPool.RegisterHandler("travel_research", agent.HandleLegacyTravelResearch)
 	workerPool.SetLogger(agent.Logger)
 
-	// Initialize AI orchestrator (workers need it for task execution) using the
-	// same application-owned topology-aware client.
+	// Standalone workers use the same discovery for initialization and queries.
 	discovery, err := core.NewRedisDiscoveryWithClient(redisClient, keyspace, 0)
 	if err != nil {
-		log.Printf("Warning: Failed to create discovery: %v (AI orchestration will be disabled)", err)
-	} else {
-		if err := agent.InitializeOrchestrator(discovery); err != nil {
-			log.Printf("Warning: Failed to initialize orchestrator: %v (AI orchestration will be disabled)", err)
-		} else {
-			agent.Logger.Info("AI orchestrator initialized", nil)
-		}
+		log.Fatalf("Create worker discovery: %v", err)
 	}
+	agent.Discovery = discovery
+	defer agent.stopOrchestrator()
 
+	readiness := newReadinessHandler(probes, redisClient, func() bool { return agent.AI == nil || agent.orchestratorReady() })
 	// Start minimal health server for K8s probes
 	healthServer := &http.Server{
 		Addr: fmt.Sprintf(":%d", port),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/health" || r.URL.Path == "/ready" {
+			if r.URL.Path == "/ready" {
+				readiness(w, r)
+			} else if r.URL.Path == "/live" {
+				w.WriteHeader(http.StatusOK)
+			} else if r.URL.Path == "/health" {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				fmt.Fprintf(w, `{"status":"healthy","mode":"worker","workers":%d}`, workerCount)
@@ -339,6 +366,13 @@ func runWorkerMode(keyspace core.RedisKeyspace, redisClient redis.UniversalClien
 		workerCancel()
 	}()
 
+	if err := agent.InitializeOrchestrator(workerCtx, discovery); err != nil {
+		if workerCtx.Err() == nil {
+			log.Fatalf("Initialize worker orchestrator: %v", err)
+		}
+		return
+	}
+
 	// Run worker pool (blocking)
 	if err := workerPool.Start(workerCtx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("Worker pool error: %v", err)
@@ -350,6 +384,10 @@ func runWorkerMode(keyspace core.RedisKeyspace, redisClient redis.UniversalClien
 // runEmbeddedMode runs both API and workers in the same process
 // This is the default for local development
 func runEmbeddedMode(redisConnection core.RedisConnectionConfig, redisClient redis.UniversalClient, taskQueue *orchestration.RedisTaskQueue, taskStore *orchestration.RedisTaskStore, port int, startupStart time.Time) {
+	probes, probeErr := loadProbeConfig()
+	if probeErr != nil {
+		log.Fatal(probeErr)
+	}
 	log.Println("Starting in Embedded mode (API + workers in same process)")
 
 	// Create worker pool configuration
@@ -373,6 +411,16 @@ func runEmbeddedMode(redisConnection core.RedisConnectionConfig, redisClient red
 	agent, err := NewAsyncTravelAgent(redisClient)
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
+	}
+	if err := agent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		log.Fatalf("Register liveness probe: %v", err)
+	}
+	if err := agent.HandleFunc("/ready", newReadinessHandler(probes, redisClient, func() bool {
+		return agent.AI == nil || agent.orchestratorReady()
+	})); err != nil {
+		log.Fatalf("Register readiness probe: %v", err)
 	}
 
 	// Register task handlers
@@ -407,58 +455,30 @@ func runEmbeddedMode(redisConnection core.RedisConnectionConfig, redisClient red
 		core.WithCORS([]string{"*"}, true),
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("async-travel-agent", &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/ready", "/metrics", "/api/capabilities"},
+			ExcludedPaths: []string{"/health", "/live", "/ready", "/metrics", "/api/capabilities"},
 		})),
 	)
 	if err != nil {
 		log.Fatalf("Failed to create framework: %v", err)
 	}
 
-	// Initialize AI orchestrator in background (Discovery is set during framework.Run())
-	// This goroutine waits for Discovery to become available and then initializes the orchestrator.
-	// This is cleaner than lazy initialization in handlers because:
-	// - Initialization logic is centralized in main.go
-	// - Orchestrator is ready as soon as possible after framework starts
-	// - No mixing of init logic with health check logic
-	go func() {
-		// Wait for Discovery, logging warnings if it takes too long
-		startTime := time.Now()
-		lastWarning := time.Time{}
-
-		for agent.GetDiscovery() == nil {
-			time.Sleep(100 * time.Millisecond)
-
-			elapsed := time.Since(startTime)
-			// Log warning after 30s, then every 60s thereafter
-			if elapsed > 30*time.Second && time.Since(lastWarning) > 60*time.Second {
-				if lastWarning.IsZero() {
-					agent.Logger.Warn("Discovery not available after 30s", map[string]interface{}{
-						"hint": "check Redis connectivity (REDIS_URL)",
-					})
-				} else {
-					agent.Logger.Warn("Still waiting for Discovery", map[string]interface{}{
-						"elapsed": elapsed.Round(time.Second).String(),
-					})
-				}
-				lastWarning = time.Now()
-			}
-		}
-
-		// Discovery is available, initialize orchestrator
-		if err := agent.InitializeOrchestrator(agent.GetDiscovery()); err != nil {
-			agent.Logger.Warn("Failed to initialize orchestrator", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			agent.Logger.Info("AI orchestrator initialized successfully", nil)
-		}
-	}()
-
 	// Start worker pool in background
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
+		if agent.AI != nil {
+			discovery := waitForDiscovery(workerCtx, agent.GetDiscovery)
+			if discovery == nil {
+				return
+			}
+			if err := agent.InitializeOrchestrator(workerCtx, discovery); err != nil {
+				if workerCtx.Err() == nil {
+					log.Fatalf("Initialize embedded orchestrator: %v", err)
+				}
+				return
+			}
+		}
 		agent.Logger.Info("Starting worker pool", map[string]interface{}{
 			"worker_count": workerCount,
 		})
@@ -514,6 +534,7 @@ func runEmbeddedMode(redisConnection core.RedisConnectionConfig, redisClient red
 
 	// Wait for worker pool cleanup
 	<-workerDone
+	agent.stopOrchestrator()
 	agent.Logger.Info("Shutdown complete", nil)
 }
 
@@ -571,4 +592,22 @@ func initTelemetry(serviceName string) {
 
 	telemetry.EnableFrameworkIntegration(nil)
 	log.Printf("Telemetry initialized: %s (%s)", serviceName, env)
+}
+
+func newReadinessHandler(config probeConfig, client redis.UniversalClient, initialized func() bool) http.HandlerFunc {
+	var probe sync.Mutex
+	handler := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Limit the backend work even if a Redis call outlives the HTTP timeout.
+		if !probe.TryLock() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer probe.Unlock()
+		if !initialized() || client.Ping(r.Context()).Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), config.Timeout, "readiness check timed out")
+	return handler.ServeHTTP
 }

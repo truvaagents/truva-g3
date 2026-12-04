@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/truvaagents/truva-g3/core"
@@ -115,6 +117,44 @@ func (t *TravelChatAgent) handleGetHistory(w http.ResponseWriter, r *http.Reques
 		"messages":   messages,
 		"count":      len(messages),
 	})
+}
+
+// registerHealthProbes leaves /health available for diagnostics.
+func registerHealthProbes(agent *TravelChatAgent) error {
+	config, err := loadProbeConfig()
+	if err != nil {
+		return err
+	}
+	if err := agent.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		return err
+	}
+
+	return agent.HandleFunc("/ready", readinessHandler(agent, config.Timeout, agent.sessionStore.client.HealthCheck))
+}
+
+func readinessHandler(agent *TravelChatAgent, timeout time.Duration, checkSessionStore func(context.Context) error) http.HandlerFunc {
+	var probe sync.Mutex
+	readiness := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Limit the backend work even if a Redis call outlives the HTTP timeout.
+		if !probe.TryLock() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer probe.Unlock()
+
+		if agent.GetDiscovery() == nil || agent.GetOrchestrator() == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if err := checkSessionStore(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), timeout, "readiness check timed out")
+	return readiness.ServeHTTP
 }
 
 // handleHealth returns health status with orchestrator metrics.

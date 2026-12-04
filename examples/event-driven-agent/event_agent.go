@@ -108,6 +108,7 @@ func (a *EventDrivenAgent) alertDedupKey(fingerprint string) string {
 // memoryHooks are optional pipeline hooks for shared agent memory (episodic, knowledge, coordination).
 // activityCoordinator is optional — enables real-time status updates at phase boundaries.
 func (a *EventDrivenAgent) InitializeOrchestrator(
+	ctx context.Context,
 	discovery core.Discovery,
 	hitl *HITLInfrastructure,
 	hitlConfig orchestration.HITLConfig,
@@ -115,9 +116,6 @@ func (a *EventDrivenAgent) InitializeOrchestrator(
 	activityCoordinator core.ActivityCoordinator,
 	skillRegistry orchestration.SkillRegistry,
 ) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	if discovery == nil {
 		return fmt.Errorf("discovery service not available")
 	}
@@ -217,7 +215,6 @@ Phase 1 establishes whether the alert reflects a real incident. Phase 2 performs
 		}
 		hitl.Resumer = resumer
 		orch.SetInterruptController(hitl.Controller)
-		a.hitl = hitl
 		a.Logger.Info("HITL controller configured for write operations", map[string]interface{}{
 			"operation":              "orchestrator_init",
 			"enabled":                hitlConfig.Enabled,
@@ -225,12 +222,19 @@ Phase 1 establishes whether the alert reflects a real incident. Phase 2 performs
 		})
 	}
 
-	ctx := context.Background()
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, a.Config.Discovery.RetryInterval, a.Logger); err != nil {
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
+	a.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		orch.Stop()
+		return err
+	}
 	a.orchestrator = orch
+	a.hitl = hitl
+	a.mu.Unlock()
 
 	a.Logger.Info("Orchestrator initialized for incident response", map[string]interface{}{
 		"operation":          "orchestrator_init",

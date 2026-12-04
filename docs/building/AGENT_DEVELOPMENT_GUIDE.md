@@ -152,7 +152,7 @@ separate API/worker deployments and new test suites are not required for every a
 | Tracing and delegation | Test configured primary/fallback providers and HTTP/queue paths. Verify caller and conversation IDs. A fresh root has no parent; each child's `parent_request_id` and `parent_step_id` match its immediate caller and invoking step. Keep replay keys in their documented field. Check links for workers that start a separate trace. | [Correlation taxonomy](../observability/DISTRIBUTED_TRACING_GUIDE.md#correlation-taxonomy) · [AI tracing](../observability/DISTRIBUTED_TRACING_GUIDE.md#17-ai-module-distributed-tracing) · [Async tracing](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#8-distributed-tracing-across-async-boundaries) |
 | Registry Viewer, when used | Confirm Root and L1 labels on parent/child executions. Enable execution and LLM debug storage on the agent being checked; set access and retention. In a fresh run, follow the first Planning node in Full Flow to its LLM Calls card. | [Delegated execution navigation](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#delegated-execution-navigation) · [LLM debug storage](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#llm-debug-storage) |
 | Logging and delivery | Check correlated completion logs for success and failure, with `operation`, `status` and `duration_ms`. Server failures need `ERROR` logs, safe error text and an `error_type` from a limited set of categories. Test write/flush failure separately from completed external actions. Keep credentials and full source/prompt bodies out of ordinary logs and spans. | [Logging checklist](../observability/LOGGING_IMPLEMENTATION_GUIDE.md#logging-checklist-for-new-code) · [SSE delivery](#8-step-5-add-sse-streaming-streaming-agents-only) |
-| Liveness and readiness | Prove `/health` avoids dependency I/O. Check only dependencies required by the process role in `/ready`. Stall a dependency and verify the response respects its deadline, including clients that ignore command-context cancellation. | [Handlers and probes](#7-step-4-implement-handlers); [Core shutdown limits](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management) |
+| Liveness and readiness | Prove `/live` avoids dependency I/O. Check only dependencies required by the process role in `/ready`. Stall a dependency and verify the response respects its deadline, including clients that ignore command-context cancellation. | [Handlers and probes](#7-step-4-implement-handlers); [Core shutdown limits](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management) |
 | Skills, when used | Verify Git package/publication agreement, effective binding, pinned version/hash and phase-appropriate projection. Exercise activation/resource selection modes in use, required-content failure and resume pinning if HITL is used; keep stored lifecycle evidence free of instruction bodies. | [Skills §§6–9, 11, 13–15](../orchestration/AGENT_SKILLS_GUIDE.md) |
 | Capability outcomes and external effects | Check schemas, self-call exclusions and the distinction between task acceptance and completion. Pass valid and unusable results through the caller's parser; verify the reported outcome against the capability contract. For writes, test retries and uncertain outcomes. Test approval and resume when enabled. | [Capabilities](#6-step-3-register-capabilities) · [Async responsibilities](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#48-framework-vs-developer-responsibilities) · [HITL](#15-adding-human-in-the-loop-hitl-approval) |
 | Configuration and deployment | Check effective precedence, invalid explicit values, selected backend roles, service identity and probe/drain budgets. Validate the setup paths being changed; use the documented skills-specific precedence and publication rules. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
@@ -971,11 +971,6 @@ func (a *YourAgent) registerCapabilities() {
         Internal:    true,
     })
 
-    a.RegisterCapability(core.Capability{
-        Name: "ready", Description: "Initialized orchestration and dependency readiness",
-        Endpoint: "/ready", Handler: a.handleReady, Internal: true,
-    })
-
 }
 ```
 
@@ -1000,7 +995,6 @@ func (a *YourChatAgent) registerCapabilities() {
     a.RegisterCapability(core.Capability{Name: "update_title", Endpoint: "/chat/session/{id}/title", Handler: a.handleUpdateTitle, Internal: true})
     a.RegisterCapability(core.Capability{Name: "delete_session", Endpoint: "/chat/session/delete", Handler: a.handleDeleteSession, Internal: true})
     a.RegisterCapability(core.Capability{Name: "health", Endpoint: "/health", Handler: a.handleHealth, Internal: true})
-    a.RegisterCapability(core.Capability{Name: "ready", Endpoint: "/ready", Handler: a.handleReady, Internal: true})
     a.RegisterCapability(core.Capability{Name: "discover", Endpoint: "/discover", Handler: a.handleDiscover, Internal: true})
 }
 ```
@@ -1561,51 +1555,117 @@ For a dedicated walkthrough of Tier 1 defaults, Tier 2 recursive compaction, and
 
 ### Health and Readiness Handlers (Both Agent Types)
 
-Keep process liveness independent of Redis/model availability. Readiness checks
-initialized orchestration and the dependencies needed to accept work. Adapt the
-receiver to the concrete streaming/non-streaming type. Register both endpoints
-as internal. Framework CORS middleware owns the response policy; helpers must not
-replace it with unconditional wildcard headers.
+The application owns its probe handlers and the deployment chooses their paths
+and budgets. Use `/live` for process liveness and for the startup probe when one
+is needed. Check local initialization and the backends required by the role in
+`/ready`. Reserve `/health` for diagnostics.
 
 ```go
+// Diagnostic endpoint retained by the capability registrations in Step 3.
+// For YourChatAgent, use the same method with that receiver type.
 func (a *YourAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
-    a.writeProbeResponse(w, r, http.StatusOK, map[string]interface{}{
-        "status":                   "healthy",
-        "timestamp":                time.Now().Unix(),
+    if err := writeJSON(w, http.StatusOK, map[string]interface{}{
+        "status": "healthy",
         "orchestrator_initialized": a.GetOrchestrator() != nil,
-        "ai_configured":            a.AI != nil,
-    })
-}
-
-func (a *YourAgent) handleReady(w http.ResponseWriter, r *http.Request) {
-    discovery := a.GetDiscovery()
-    if a.GetOrchestrator() == nil || discovery == nil {
-        a.writeProbeResponse(w, r, http.StatusServiceUnavailable, map[string]string{"status": "initializing"})
-        return
-    }
-    // An illustrative bounded probe; use the application's documented budget.
-    ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-    defer cancel()
-    if _, err := discovery.Discover(ctx, core.DiscoveryFilter{}); err != nil {
-        a.writeProbeResponse(w, r, http.StatusServiceUnavailable, map[string]string{"status": "dependency_unavailable"})
-        return
-    }
-    a.writeProbeResponse(w, r, http.StatusOK, map[string]string{"status": "ready"})
-}
-
-// Probe success stays quiet; failed local delivery is still observable.
-func (a *YourAgent) writeProbeResponse(w http.ResponseWriter, r *http.Request, code int, body interface{}) {
-    started := time.Now()
-    if err := writeJSON(w, code, body); err != nil {
-        telemetry.RecordSpanError(r.Context(), fmt.Errorf("probe response write failed"))
-        a.Logger.ErrorWithContext(r.Context(), "Probe response write failed", map[string]interface{}{
-            "operation": "probe_response", "status": "failure",
-            "error_type": "response_write", "error": "probe response write failed",
-            "duration_ms": time.Since(started).Milliseconds(),
+        "ai_configured": a.AI != nil,
+    }); err != nil {
+        a.Logger.ErrorWithContext(r.Context(), "Diagnostic response write failed", map[string]interface{}{
+            "operation": "health_response", "error_type": "response_write",
         })
     }
 }
 
+// Register once before Framework.Run. The caller supplies the application
+// readiness budget and a check for the backend this role needs.
+func (a *YourAgent) registerProbes(
+    budget time.Duration,
+    checkBackend func(context.Context) error,
+) error {
+    if err := a.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusOK)
+    }); err != nil {
+        return err
+    }
+
+    var inFlight sync.Mutex
+    ready := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if !inFlight.TryLock() {
+            w.WriteHeader(http.StatusServiceUnavailable)
+            return
+        }
+        defer inFlight.Unlock()
+
+        if a.GetOrchestrator() == nil || checkBackend(r.Context()) != nil {
+            w.WriteHeader(http.StatusServiceUnavailable)
+            return
+        }
+        w.WriteHeader(http.StatusOK)
+    }), budget, "readiness check timed out")
+    return a.HandleFunc("GET /ready", ready.ServeHTTP)
+}
+```
+
+Load the application budget once at startup. Add `fmt`, `os`, and `time`
+to this file's imports (`registerProbes` also uses `context`, `net/http`, and `sync`).
+
+```go
+// probeConfig belongs to this application; it does not configure Core.
+type probeConfig struct{ Timeout time.Duration }
+
+func defaultProbeConfig() probeConfig { return probeConfig{Timeout: 2 * time.Second} }
+
+func loadProbeConfig() (probeConfig, error) {
+	config := defaultProbeConfig()
+	if raw, set := os.LookupEnv("TRUVAG3_READINESS_TIMEOUT"); set {
+		duration, err := time.ParseDuration(raw)
+		if err != nil || duration <= 0 {
+			return probeConfig{}, fmt.Errorf("TRUVAG3_READINESS_TIMEOUT must be a positive Go duration")
+		}
+		config.Timeout = duration
+	}
+	return config, nil
+}
+```
+
+In Travel Chat the backend check is a Redis PING through the session store's
+existing client. An API that only enqueues work checks its queue backend and
+can serve before its separate worker has initialized. A worker that requires
+an orchestrator waits for initialization before consuming tasks. [Travel Chat
+probes](../../examples/travel-chat-agent/handlers.go) and [Async Travel
+roles](../../examples/agent-with-async/main.go).
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /live
+    port: http
+  periodSeconds: 30
+  timeoutSeconds: 5
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+```
+
+Set `TRUVAG3_READINESS_TIMEOUT=2s` in the application environment. Invalid or
+nonpositive durations fail startup. Keep Kubernetes' timeout greater than this
+setting when changing either value. This is an example-owned setting, not a
+Core option. With a two-second application budget, Kubernetes has an extra second to
+receive the response. The mutex stays held until the underlying check returns,
+even if the HTTP response has already timed out. Exclude successful probe traffic
+from request tracing. During a required backend outage, confirm that `/live`
+stays available and `/ready` recovers after the backend returns. Exercise the
+role's actual request or task after recovery.
+
+A transient initial catalog failure needs the same recovery path as a later
+outage. Validate configuration before retrying catalog startup. Run bounded
+attempts with an interval and cancellation from the application's lifecycle.
+Publish the orchestrator only after a successful start and stop it after HTTP
+drains. [Travel Chat startup](../../examples/travel-chat-agent/orchestrator_startup.go).
+
+```go
 // Helper functions
 
 func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) error {
@@ -1621,16 +1681,6 @@ func writeError(w http.ResponseWriter, statusCode int, message string) error {
     })
 }
 ```
-
-The readiness example passes a deadline to discovery; it only meets that deadline
-if the discovery client honors cancellation. Verify the actual client behavior.
-For a Redis connectivity probe, use the existing bounded
-`core.CheckRedisStartup` helper with the application's client and probe budget,
-as [the PR review agent](../../examples/github-pr-review-agent/handlers.go) does.
-Keep the response budget below the Kubernetes probe timeout and account for
-any underlying call that outlives the response. Probe delivery failures are
-observed separately from application request metrics; routine successful probes
-remain quiet.
 
 ---
 
@@ -2096,6 +2146,17 @@ func run() error {
         return fmt.Errorf("create framework: %w", err)
     }
 
+    // Configure probes before Run. Resolve discovery inside the check because
+    // Framework.Run initializes it after this wiring step.
+    probeSettings, err := loadProbeConfig()
+    if err != nil { return err }
+    if err := agent.registerProbes(probeSettings.Timeout, func(ctx context.Context) error {
+        discovery := agent.GetDiscovery()
+        if discovery == nil { return fmt.Errorf("discovery is initializing") }
+        _, err := discovery.FindService(ctx, agent.GetName())
+        return err
+    }); err != nil { return err }
+
     // 6. Register the application's discovery-dependent initializer.
     framework.RegisterRunnable(&orchestratorInitializer{agent: agent})
     defer agent.stopOrchestrator() // after HTTP and runnable draining
@@ -2167,6 +2228,13 @@ if err != nil {
     return err
 }
 defer agent.sessionStore.client.Close() // after Run drains request handlers
+// Replace the non-streaming probe registration above with this one; do not
+// register the same routes twice. Define registerProbes on YourChatAgent too.
+probeSettings, err := loadProbeConfig()
+if err != nil { return err }
+if err := agent.registerProbes(probeSettings.Timeout, agent.sessionStore.client.HealthCheck); err != nil {
+    return err
+}
 ```
 
 The retention/window above are example defaults. Expose your selected budgets
@@ -2174,8 +2242,9 @@ in application configuration; the session-store implementation remains owned by
 the example (see Step 6).
 
 When discovery retry is enabled, `BaseAgent.Initialize` can return before Redis
-becomes available. This initializer waits without blocking health endpoints;
-request handlers return 503 until the orchestrator is published.
+becomes available. The initializer waits without blocking liveness. Readiness
+and execution return 503 until the orchestrator is published. Use the Travel
+Chat catalog startup loop to recover if the first catalog read fails.
 
 ```go
 // Add to main.go; InitializeOrchestrator and stopOrchestrator are in Step 2.
@@ -2343,9 +2412,7 @@ For the full story on scheduling -- architecture, delivery semantics, observabil
 
 ### go.mod
 
-Use Go **1.27.4 or newer** to build this source workspace, as required by
-`go.work`. The module declaration below mirrors the existing example modules'
-`go 1.27.3` directive; it does not lower the workspace toolchain requirement.
+Use Go **1.27.4 or newer** for workspace and standalone builds.
 
 The basic orchestration agent in this guide directly depends on four framework
 modules: `ai`, `core`, `orchestration`, and `telemetry`.
@@ -2353,7 +2420,7 @@ modules: `ai`, `core`, `orchestration`, and `telemetry`.
 ```gomod
 module github.com/truvaagents/truva-g3/examples/your-agent
 
-go 1.27.3
+go 1.27.4
 
 require (
     github.com/google/uuid v1.6.0

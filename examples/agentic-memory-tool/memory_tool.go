@@ -1,11 +1,11 @@
 package main
 
 import (
-	"io"
 	"log"
 	"os"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/truvaagents/truva-g3/core"
 )
 
@@ -13,19 +13,19 @@ import (
 // HTTP capabilities. No AI client needed — this tool only reads from memory backends.
 type MemoryTool struct {
 	*core.BaseTool
-	episodic      core.EpisodicMemory
-	knowledge     core.SharedKnowledge          // may be nil (graceful degradation)
-	coordinator   core.InvestigationCoordinator // may be nil (graceful degradation)
-	embedder      core.EmbeddingClient          // may be nil (needed for vector search)
-	backendCloser io.Closer
-	domain        string
+	episodic    core.EpisodicMemory
+	knowledge   core.SharedKnowledge          // may be nil (graceful degradation)
+	coordinator core.InvestigationCoordinator // may be nil (graceful degradation)
+	embedder    core.EmbeddingClient          // may be nil (needed for vector search)
+	redisClient redis.UniversalClient
+	domain      string
 }
 
 func (t *MemoryTool) Close() error {
-	if t.backendCloser == nil {
+	if t.redisClient == nil {
 		return nil
 	}
-	return t.backendCloser.Close()
+	return t.redisClient.Close()
 }
 
 // --- Request Types ---

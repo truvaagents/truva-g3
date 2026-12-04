@@ -22,6 +22,10 @@ func main() {
 }
 
 func run() error {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		return err
+	}
 	// Validate configuration first
 	if err := validateConfig(); err != nil {
 		return fmt.Errorf("Configuration error: %w", err)
@@ -85,7 +89,11 @@ func run() error {
 	}
 
 	// Framework handles all the complexity
+
+	runtime := &browserRuntimeStartup{check: tool.browser.checkRuntime, timeout: probeSettings.Timeout}
+	probes := toolProbes(probeSettings, runtime.ready)
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(probes),
 		core.WithName("playwright-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),
@@ -103,13 +111,16 @@ func run() error {
 		// Distributed tracing middleware
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("playwright-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)
 	if err != nil {
 		return fmt.Errorf("Failed to create framework: %w", err)
 	}
+	runtime.logger = tool.Logger
+	runtime.interval = tool.Config.Discovery.RetryInterval
+	framework.RegisterRunnable(runtime)
 	if recovery != nil {
 		// Register only after framework construction configures the logger.
 		tool.Logger.WarnWithContext(ctx, "Test store initialization failed; background recovery enabled", map[string]interface{}{

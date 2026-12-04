@@ -52,9 +52,9 @@ Verify discovery: `curl http://travel-chat-agent.localhost/discover`.
 
 ## Gotchas
 
-- Health check is `/health` — the root `/` returns 404 **by design**; that is
-  not a failed deploy.
-- This agent is browser-facing, so it uses `core.WithCORSDefaults()`. If you see
-  "Failed to connect to backend" in the UI, a CORS preflight is being rejected —
-  see [../../GETTING_STARTED.md](../../GETTING_STARTED.md) §7.
+- Kubernetes uses `/live` for startup and liveness and `/ready` for readiness.
+  Use `/health` for diagnostics.
+- This agent is browser-facing and uses `core.WithCORSDefaults()`. For a
+  connection error, check CORS and whether the stream was interrupted. See
+  [../../GETTING_STARTED.md](../../GETTING_STARTED.md) §7.
 - API: `POST /chat/session` to get a `session_id`, then `POST /chat/stream` (SSE).

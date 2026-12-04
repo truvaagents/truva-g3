@@ -251,6 +251,10 @@ Step 5 of 12: implement the agent.
     <domain>_agent.go (analog of event_agent.go), webhook_receiver.go,
     queue_consumer.go, event_processor.go, plus hitl_setup.go and
     handlers.go if applicable.
+- Implement application-owned `GET /live` and `GET /ready` before deploying.
+  Keep liveness process-only. Check required dependencies for the role within
+  a response budget shorter than the manifest timeout. See
+  [the development guide](../../docs/building/AGENT_DEVELOPMENT_GUIDE.md#health-and-readiness-handlers-both-agent-types).
 - Use the deployment skeleton already in this folder. Rename
   "my-async-agent" everywhere to the actual agent name from plan.md.
   Keep port 8392 for now — Step 10 will replace it with the

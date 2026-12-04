@@ -1,8 +1,6 @@
 module github.com/truvaagents/truva-g3/examples/github-repository-tool
 
-go 1.27.2
-
-toolchain go1.27.4
+go 1.27.4
 
 require (
 	github.com/alicebob/miniredis/v2 v2.39.0

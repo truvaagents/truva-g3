@@ -112,7 +112,7 @@ func run() error {
 }
 
 func runAPI(ctx context.Context, config Config, backends APIBackends, port int) error {
-	agent, framework, err := newAgentFramework(portableAPIService, config, port, false)
+	agent, framework, err := newAgentFramework(portableAPIService, config, port, false, backends.Ready)
 	if err != nil {
 		return err
 	}
@@ -128,7 +128,7 @@ func runAPI(ctx context.Context, config Config, backends APIBackends, port int) 
 }
 
 func runWorker(ctx context.Context, config Config, backends WorkerBackends, port int) error {
-	agent, framework, err := newAgentFramework(portableWorkerService, config, port, false)
+	agent, framework, err := newAgentFramework(portableWorkerService, config, port, false, backends.Ready)
 	if err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func runWorker(ctx context.Context, config Config, backends WorkerBackends, port
 }
 
 func runScheduledExecutor(ctx context.Context, config Config, backends ExecutorBackends, port int) error {
-	agent, framework, err := newAgentFramework(portableExecutorService, config, port, false)
+	agent, framework, err := newAgentFramework(portableExecutorService, config, port, false, backends.Ready)
 	if err != nil {
 		return err
 	}
@@ -164,7 +164,12 @@ func newAgentFramework(
 	config Config,
 	port int,
 	discoveryEnabled bool,
+	checkReady func(context.Context) error,
 ) (*core.BaseAgent, *core.Framework, error) {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		return nil, nil, err
+	}
 	agent := core.NewBaseAgent(serviceName)
 	framework, err := core.NewFramework(
 		agent,
@@ -175,11 +180,12 @@ func newAgentFramework(
 		core.WithRedisDeployment(config.RedisKeyspace.Deployment()),
 		core.WithDiscovery(discoveryEnabled, "redis"),
 		core.WithCORSDefaults(),
+		core.WithMiddleware(applicationProbes(probeSettings, checkReady)),
 		core.WithDevelopmentMode(strings.EqualFold(envOrDefault("DEV_MODE", "false"), "true")),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig(
 			serviceName,
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

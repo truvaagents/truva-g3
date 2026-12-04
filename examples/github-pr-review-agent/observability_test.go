@@ -67,15 +67,29 @@ func TestReviewLivenessAndBoundedReadiness(t *testing.T) {
 	// Simulate go-redis ignoring the command's deadline on a stalled socket.
 	// Release it explicitly so this fixture also proves bounded cleanup.
 	release, finished := make(chan struct{}), make(chan struct{})
-	redisClient.ping = func(context.Context) error { defer close(finished); <-release; return errors.New("unavailable") }
+	var finish sync.Once
+	redisClient.ping = func(context.Context) error {
+		defer finish.Do(func() { close(finished) })
+		<-release
+		return errors.New("unavailable")
+	}
 	a.Config.Mode, a.Config.ReadinessTimeout = "api", 20*time.Millisecond
 	start := time.Now()
 	rr = httptest.NewRecorder()
 	a.handleReady(rr, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	stalledStatus := rr.Code
+	stalledDuration := time.Since(start)
+	calls := redisClient.calls.Load()
+	rr = httptest.NewRecorder()
+	a.handleReady(rr, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	overlappingCalls := redisClient.calls.Load()
 	close(release)
 	<-finished
-	if rr.Code != 503 || time.Since(start) > time.Second {
+	if stalledStatus != 503 || stalledDuration > time.Second {
 		t.Fatal("stalled Redis escaped readiness budget")
+	}
+	if rr.Code != 503 || overlappingCalls != calls {
+		t.Fatalf("second request during a stalled check returned HTTP %d and ran %d extra checks", rr.Code, overlappingCalls-calls)
 	}
 }
 

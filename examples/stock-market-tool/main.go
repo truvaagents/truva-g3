@@ -55,6 +55,7 @@ func run() error {
 
 	// Framework handles all the complexity
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		// Core configuration from environment
 		core.WithName("stock-market-tool"),
 		core.WithPort(port),
@@ -72,7 +73,7 @@ func run() error {
 		// Distributed tracing middleware — excludes health endpoints to reduce noise
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("stock-market-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

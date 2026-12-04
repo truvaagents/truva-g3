@@ -316,7 +316,7 @@ is always more valuable than giving up early.`,
 	if hitl != nil {
 		orch.SetInterruptController(hitl.Controller)
 	}
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, t.Config.Discovery.RetryInterval, t.Logger); err != nil {
 		orch.Stop()
 		_ = backends.Close()
 		return fmt.Errorf("start orchestrator: %w", err)

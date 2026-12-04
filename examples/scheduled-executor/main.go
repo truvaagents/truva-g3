@@ -30,6 +30,10 @@ const (
 )
 
 func main() {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 	if err := validateConfig(); err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
@@ -63,6 +67,23 @@ func main() {
 	}
 	defer redisClient.Close()
 
+	var probe sync.Mutex
+	readiness := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !probe.TryLock() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer probe.Unlock()
+		if agent.GetDiscovery() == nil || redisClient.Ping(r.Context()).Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), probeSettings.Timeout, "readiness check timed out")
+	if err := agent.HandleFunc("/ready", readiness.ServeHTTP); err != nil {
+		log.Fatalf("Register readiness probe: %v", err)
+	}
+
 	// Build scheduler backends (producer + consumer from same Redis).
 	backends, err := orchestration.NewRedisSchedulerBackends(
 		redisClient,
@@ -74,6 +95,11 @@ func main() {
 
 	// Create the framework with full agent configuration.
 	port := resolvePort()
+	if err := agent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		log.Fatalf("Register liveness probe: %v", err)
+	}
 	framework, err := core.NewFramework(agent,
 		core.WithName(serviceName),
 		core.WithPort(port),
@@ -83,7 +109,7 @@ func main() {
 		core.WithCORS([]string{"*"}, true),
 		core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig(serviceName, &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+			ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 		})),
 	)
 	if err != nil {

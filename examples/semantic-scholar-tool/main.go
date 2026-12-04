@@ -53,6 +53,7 @@ func run() error {
 
 	// Framework handles all the complexity
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		core.WithName("semantic-scholar-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),
@@ -63,7 +64,7 @@ func run() error {
 		// Distributed tracing middleware — excludes health endpoints to reduce noise
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("semantic-scholar-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

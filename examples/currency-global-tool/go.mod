@@ -1,6 +1,6 @@
 module github.com/truvaagents/truva-g3/examples/currency-global-tool
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/truvaagents/truva-g3/core v0.6.2

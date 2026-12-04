@@ -36,6 +36,10 @@ type Config struct {
 }
 
 func main() {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 	startupStart := time.Now()
 
 	cfg, err := LoadConfig()
@@ -64,7 +68,14 @@ func main() {
 		log.Fatalf("create github tool: %v", err)
 	}
 
+	probes := toolProbes(probeSettings, func(ctx context.Context) error {
+		if cfg.ArtifactBackend == "redis" {
+			return redisClient.Ping(ctx).Err()
+		}
+		return nil
+	})
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(probes),
 		core.WithName("github-tool"),
 		core.WithPort(cfg.Port),
 		core.WithNamespace(cfg.Namespace),
@@ -78,7 +89,7 @@ func main() {
 		// and travel-chat-agent conventions).
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("github-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

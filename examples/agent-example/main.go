@@ -63,6 +63,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("Failed to create research agent: %w", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		return fmt.Errorf("register health probes: %w", err)
+	}
 
 	// Initialize the optional schema cache from the same topology as discovery.
 	if redisClient, cacheErr := core.NewRedisUniversalClient(redisResolution); cacheErr != nil {

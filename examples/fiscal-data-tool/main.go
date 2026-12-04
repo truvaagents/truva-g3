@@ -43,6 +43,7 @@ func run() error {
 	}
 
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		core.WithName("fiscal-data-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),
@@ -52,7 +53,7 @@ func run() error {
 		// Distributed tracing middleware — excludes health endpoints to reduce noise
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("fiscal-data-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

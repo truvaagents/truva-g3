@@ -54,6 +54,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		log.Fatalf("Register health probes: %v", err)
+	}
 	// Construct the host before borrowing agent.Logger for long-lived helpers.
 	// NewBaseAgent starts with a no-op logger; NewFramework installs the real one.
 	middlewareConfig := &telemetry.TracingMiddlewareConfig{
@@ -120,37 +123,13 @@ func main() {
 	})
 
 	// 7. Initialize orchestrator with HITL in background (after discovery is ready)
-	go func() {
-		startTime := time.Now()
-		lastWarning := time.Time{}
-
-		for agent.GetDiscovery() == nil {
-			time.Sleep(100 * time.Millisecond)
-
-			elapsed := time.Since(startTime)
-			if elapsed > 30*time.Second && time.Since(lastWarning) > 60*time.Second {
-				if lastWarning.IsZero() {
-					agent.Logger.Warn("Discovery not available after 30s", map[string]interface{}{
-						"hint": "check Redis topology configuration and connectivity",
-					})
-				} else {
-					agent.Logger.Warn("Still waiting for Discovery", map[string]interface{}{
-						"elapsed": elapsed.Round(time.Second).String(),
-					})
-				}
-				lastWarning = time.Now()
-			}
+	framework.RegisterRunnable(startupTask(func(ctx context.Context) error {
+		discovery := waitForDiscovery(ctx, agent.GetDiscovery)
+		if discovery == nil {
+			return ctx.Err()
 		}
-
-		// Discovery is available, initialize orchestrator with HITL
-		if err := agent.InitializeOrchestrator(agent.GetDiscovery(), hitl, hitlConfig); err != nil {
-			agent.Logger.Error("Failed to initialize orchestrator", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			agent.Logger.Info("Orchestrator initialized with HITL successfully", nil)
-		}
-	}()
+		return agent.InitializeOrchestrator(ctx, discovery, hitl, hitlConfig)
+	}))
 
 	// ┌────────────────────────────────────────────────────────────────┐
 	// │  HITL API HANDLERS: Always registered in this agent            │
@@ -220,6 +199,9 @@ func main() {
 
 	if err := framework.Run(ctx); err != nil && err != context.Canceled {
 		log.Fatalf("Framework error: %v", err)
+	}
+	if orchestrator := agent.GetOrchestrator(); orchestrator != nil {
+		orchestrator.Stop()
 	}
 
 	log.Println("Agent with human approval shutdown complete")

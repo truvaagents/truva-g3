@@ -52,7 +52,7 @@ type AsyncTravelAgent struct {
 	*core.BaseAgent
 	redisClient  redis.UniversalClient
 	httpClient   *http.Client
-	orchestrator orchestration.Orchestrator // AI orchestrator for dynamic tool selection
+	orchestrator *orchestration.AIOrchestrator // AI orchestrator for dynamic tool selection
 	mu           sync.RWMutex
 }
 
@@ -134,10 +134,26 @@ func NewAsyncTravelAgent(redisClient redis.UniversalClient) (*AsyncTravelAgent, 
 	return agent, nil
 }
 
+func (a *AsyncTravelAgent) stopOrchestrator() {
+	a.mu.Lock()
+	orchestrator := a.orchestrator
+	a.orchestrator = nil
+	a.mu.Unlock()
+	if orchestrator != nil {
+		orchestrator.Stop()
+	}
+}
+
+func (a *AsyncTravelAgent) orchestratorReady() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.orchestrator != nil
+}
+
 // InitializeOrchestrator sets up the AI orchestrator with tool discovery.
 // Call after BaseAgent discovery is available. BaseAgent owns that reference;
 // per-request orchestrators read it through GetDiscovery().
-func (a *AsyncTravelAgent) InitializeOrchestrator(discovery core.Discovery) error {
+func (a *AsyncTravelAgent) InitializeOrchestrator(ctx context.Context, discovery core.Discovery) error {
 	if a.AI == nil {
 		return nil // Orchestrator requires AI, will use fallback behavior
 	}
@@ -166,13 +182,13 @@ func (a *AsyncTravelAgent) InitializeOrchestrator(discovery core.Discovery) erro
 
 	// Start the orchestrator to initialize the catalog from discovery
 	// This populates the catalog with actual tool names from Redis discovery
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, a.Config.Discovery.RetryInterval, a.Logger); err != nil {
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
+	a.mu.Lock()
 	a.orchestrator = orch
+	a.mu.Unlock()
 
 	a.Logger.Info("AI orchestrator initialized", map[string]interface{}{
 		"routing_mode":  string(config.RoutingMode),

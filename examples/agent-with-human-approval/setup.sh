@@ -227,7 +227,7 @@ build_app() {
     # Create temporary go.work to use local framework modules
     log_info "Creating temporary go.work for local module resolution..."
     cat > go.work << 'GOWORK'
-go 1.27.3
+go 1.27.4
 
 use (
     .
@@ -515,16 +515,17 @@ spec:
             cpu: "500m"
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: 8352
           initialDelaySeconds: 10
           periodSeconds: 30
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: 8352
           initialDelaySeconds: 5
           periodSeconds: 10
+          timeoutSeconds: 3
 ---
 apiVersion: v1
 kind: Service

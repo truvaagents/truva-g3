@@ -48,7 +48,7 @@ func run() error {
 		core.WithName(serviceName), core.WithPort(config.Port), core.WithNamespace(os.Getenv("NAMESPACE")),
 		core.WithDiscovery(true, "redis"), core.WithCORSDefaults(), core.WithDevelopmentMode(os.Getenv("DEV_MODE") == "true"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig(serviceName, &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+			ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 		}), tool.metadataMiddleware))
 	if err != nil {
 		return fmt.Errorf("create framework: %w", err)

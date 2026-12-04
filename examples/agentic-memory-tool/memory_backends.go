@@ -25,7 +25,7 @@ func (t *MemoryTool) setupBackends() error {
 	if err != nil {
 		return fmt.Errorf("connect Redis memory backend: %w", err)
 	}
-	t.backendCloser = redisClient
+	t.redisClient = redisClient
 
 	episodic, err := memory.NewStreamEpisodicMemory(
 		memory.WithEpisodicRedisUniversalClient(redisClient),

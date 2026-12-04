@@ -66,6 +66,11 @@ func run() error {
 			return r.Method != http.MethodGet || r.URL.Path != "/hitl/checkpoints"
 		},
 	}
+	if err := agent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		return fmt.Errorf("register liveness probe: %w", err)
+	}
 	framework, err := core.NewFramework(agent,
 		core.WithName("devops-chat-agent"),
 		core.WithPort(getPort()),

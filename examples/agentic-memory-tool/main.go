@@ -22,6 +22,10 @@ func main() {
 }
 
 func run() error {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		return err
+	}
 	// 1. Validate configuration first
 	if err := validateConfig(); err != nil {
 		return fmt.Errorf("Configuration error: %w", err)
@@ -56,7 +60,11 @@ func run() error {
 	}
 
 	// 5. Create the framework with options
+	probes := toolProbes(probeSettings, func(ctx context.Context) error {
+		return tool.redisClient.Ping(ctx).Err()
+	})
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(probes),
 		core.WithName("agentic-memory-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),

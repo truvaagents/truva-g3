@@ -51,7 +51,7 @@ func (a *AsyncTravelAgent) HandleQuery(
 	})
 
 	// Check if orchestrator is available
-	if a.orchestrator == nil {
+	if a.AI == nil {
 		// Fallback: No orchestrator, return simple response
 		a.Logger.WarnWithContext(ctx, "Orchestrator not available, using fallback", nil)
 		task.Result = &QueryResult{
@@ -67,6 +67,10 @@ func (a *AsyncTravelAgent) HandleQuery(
 			},
 		}
 		return nil
+	}
+
+	if !a.orchestratorReady() {
+		return fmt.Errorf("orchestrator is not initialized")
 	}
 
 	// Track step results for the final response (includes planning + tools + synthesis)
@@ -153,6 +157,7 @@ func (a *AsyncTravelAgent) HandleQuery(
 		telemetry.Counter("async_orchestration.tasks", "status", "setup_failed")
 		return fmt.Errorf("failed to create request orchestrator: %w", err)
 	}
+	defer requestOrch.Stop()
 
 	// Start the orchestrator to initialize its catalog from discovery
 	// This is required because each orchestrator has its own catalog instance
