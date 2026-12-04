@@ -481,6 +481,15 @@ func schemaForType(t reflect.Type) map[string]any {
 // capability catalog. BaseTool owns registration and dispatch of capabilities.
 func (t *repositoryTool) metadataMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.URL.Path == "/ready" {
 			t.readiness.ServeHTTP(w, r)
 			return

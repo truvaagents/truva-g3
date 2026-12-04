@@ -951,3 +951,23 @@ export TRUVAG3_SHARED_MEMORY_RECENT_EVENTS_LIMIT=15
 | Aggregate discussion bytes | 262,144 | `REPOSITORY_TOOL_MAX_COMMENT_THREAD_BYTES` |
 
 See the owning examples for environment variables, readiness timeouts and publication behavior. [PR reviewer](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/README.md#evidence-and-budgets) · [Repository tool](https://github.com/truvaagents/truva-g3/blob/main/examples/github-repository-tool/README.md#review-publication-and-discussion-limits) · [DevOps Chat](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/README.md)
+
+### Application readiness budgets in reference examples
+
+`TRUVAG3_READINESS_TIMEOUT` is owned by examples, not Core. It defaults to `2s`
+and accepts a positive Go duration; explicit empty, invalid or nonpositive
+values fail startup. Kubernetes `readinessProbe.timeoutSeconds` must be greater
+than the application budget. For example, `TRUVAG3_READINESS_TIMEOUT=4s` needs
+at least a five-second Kubernetes timeout.
+
+This setting applies to Research Agent (basic, telemetry and resilience),
+Travel Research Orchestration, Travel Chat, QA, Human Approval, Async Travel,
+Event-Driven, Scheduled Executor, Scheduler Tool, Agentic Memory Tool, GitHub
+Tool, Playwright Tool and the orchestration backend portability roles.
+Playwright also uses it for each local browser prerequisite check and retries
+failed checks at `TRUVAG3_DISCOVERY_RETRY_INTERVAL` (default `30s`) until success
+or shutdown. Stateless wrapper tools need no dependency-check budget.
+Existing DevOps/PR-review readiness settings retain their example-specific
+names and validation. See the [agent guide](../building/AGENT_DEVELOPMENT_GUIDE.md#health-and-readiness-handlers-both-agent-types)
+and [tool guide](../building/TOOL_DEVELOPMENT_GUIDE.md#application-owned-probes)
+for wiring examples.

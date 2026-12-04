@@ -2,7 +2,7 @@
 # This Dockerfile builds the agent independently without workspace dependencies
 # Standalone build context: this example directory. Deploy through setup.sh.
 
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 # Install build dependencies (CGO disabled, so no C toolchain needed)
 RUN apk add --no-cache git ca-certificates

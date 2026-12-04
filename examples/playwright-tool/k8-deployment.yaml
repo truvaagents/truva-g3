@@ -146,21 +146,21 @@ spec:
             memory: "512Mi"
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: 8349
           initialDelaySeconds: 15
           periodSeconds: 30
           timeoutSeconds: 5
         readinessProbe:
           httpGet:
-            path: /api/capabilities
+            path: /ready
             port: 8349
           initialDelaySeconds: 10
           periodSeconds: 10
           timeoutSeconds: 5
         startupProbe:
           httpGet:
-            path: /health
+            path: /live
             port: 8349
           initialDelaySeconds: 0
           periodSeconds: 5

@@ -91,7 +91,7 @@ to satisfy this checklist.
   operational budgets while preserving documented fixed limits and zero/disable
   semantics. Align framework name, pod `app` and telemetry service identity.
   Keep liveness process-only; choose readiness based on the dependencies required
-  to accept work. A capability listing is not a dependency probe. Use the
+  to accept work. Expose an application-owned readiness endpoint. Use the
   example's `setup.sh` and shared helpers, check supported verbs with `help`, and
   keep the example portable. For browser clients, verify the required CORS
   methods/headers and distinguish local development from production policy.
@@ -1192,15 +1192,14 @@ operation, not evidence that export is working; record the chosen failure policy
 
 ### go.mod
 
-Use Go **1.27.4 or newer** to build this source workspace, as required by
-`go.work`. The module below declares Go 1.27.3 for standalone builds.
+Use Go **1.27.4 or newer** for workspace and standalone builds.
 
 Pin published versions of `core` and `telemetry` in the tool module so that the tool also builds outside the repository.
 
 ```gomod
 module github.com/truvaagents/truva-g3/examples/your-tool
 
-go 1.27.3
+go 1.27.4
 
 require (
     github.com/truvaagents/truva-g3/core v0.6.2
@@ -1221,7 +1220,7 @@ After adding the tool imports, run `GOWORK=off go mod tidy` once in the new modu
 For publishing to a container registry. Copies the tool directory only — no local module references.
 
 ```dockerfile
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 RUN apk add --no-cache git make gcc musl-dev ca-certificates
 
@@ -1273,7 +1272,7 @@ Let `setup.sh` select the runtime, build context and Kind image-loading steps.
 # Workspace Dockerfile for your-tool
 # Selected by setup.sh for a workspace build; build context is the repository root.
 
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 RUN apk add --no-cache git make gcc musl-dev ca-certificates
 
@@ -1432,30 +1431,86 @@ spec:
             memory: "128Mi"
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: 8080
           initialDelaySeconds: 10
           periodSeconds: 30
         readinessProbe:
           httpGet:
-            path: /api/capabilities
+            path: /ready
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 10
+          timeoutSeconds: 3
 ```
 
-> **Choose readiness for this tool.** `BaseTool`'s `/api/capabilities` endpoint
-> serializes its capability list. It does not check that the list is nonempty,
-> that initialization completed or that dependencies are available; see
-> [setupStandardEndpoints in core/tool.go](../../core/tool.go). The manifest
-> above uses it only as a basic HTTP availability check for a tool whose
-> capabilities/dependencies are prepared before serving. If accepting work
-> depends on additional initialization or required backends, implement `/ready`
-> and point `readinessProbe` there. Keep `/health` process-only. Bound readiness
-> checks below the Kubernetes probe timeout and verify the actual dependency
-> client honors that budget; a context deadline alone is not proof. Do not
-> probe optional upstreams indiscriminately or call a paid/mutating capability
-> from a health check.
+#### Application-owned probes
+
+The tool implements both endpoints. A tool that validates its configuration
+and prepares its clients and capability handlers before serving can answer both
+probes using local state. Attach the middleware through `core.WithMiddleware(toolProbes)`
+when constructing its HTTP server.
+
+```go
+func toolProbes(next http.Handler) http.Handler {
+    probes := http.NewServeMux()
+    respondOK := func(w http.ResponseWriter, _ *http.Request) {
+        w.WriteHeader(http.StatusOK)
+    }
+    probes.HandleFunc("GET /live", respondOK)
+    probes.HandleFunc("GET /ready", respondOK)
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.URL.Path == "/live" || r.URL.Path == "/ready" {
+            probes.ServeHTTP(w, r)
+            return
+        }
+        next.ServeHTTP(w, r)
+    })
+}
+```
+
+For a tool that requires a datastore, put a bounded check on `/ready` and keep
+`/live` local. Scheduler uses one PING on the same Redis client that backs its
+schedule store. GitHub Repository also checks journal policy when writes are
+enabled. Use a response deadline shorter than Kubernetes' timeout and permit
+one outstanding check per replica. A datastore client can take longer to finish
+its operation than the HTTP handler takes to return 503.
+
+The datastore-backed reference tools resolve `TRUVAG3_READINESS_TIMEOUT` once
+at startup (default `2s`; invalid, empty or nonpositive values fail startup).
+The setting belongs to each example. Keep the Kubernetes timeout above it.
+Stateless tools with immediate local responses do not need this knob.
+
+```go
+// Scheduler-style wiring, after creating the application's Redis client.
+probeSettings, err := loadProbeConfig()
+if err != nil { return err }
+probes := toolProbes(probeSettings, func(ctx context.Context) error {
+    return redisClient.Ping(ctx).Err()
+})
+framework, err := core.NewFramework(tool, core.WithMiddleware(probes))
+if err != nil { return err }
+```
+
+Copy the local [configuration loader](https://github.com/truvaagents/truva-g3/blob/main/examples/scheduler-tool/probe_config.go)
+and [bounded middleware](../../examples/scheduler-tool/probes.go) together for
+this variant; its `toolProbes` signature differs from the stateless helper above.
+Preserve your other framework options when adding the middleware.
+
+Playwright initializes its browser runtime through an application-owned
+`core.Runnable`. Each attempt uses the readiness budget; failures retry at the
+configured discovery retry interval (`TRUVAG3_DISCOVERY_RETRY_INTERVAL`, default
+`30s`). Readiness remains 503 until a check succeeds, then uses cached success.
+Shutdown cancels initialization. Failures log a bounded category without raw
+command output. This checks local prerequisites and never launches a browser
+or calls a public API.
+
+A Redis connection used solely for service registration, an optional store, and
+the upstream API of a stateless wrapper do not need an active probe. Observe
+upstream errors on real requests. Keep capability calls and any writes out of
+the probe path. [Currency Tool](../../examples/currency-tool/probes.go),
+[Scheduler Tool](../../examples/scheduler-tool/probes.go), and
+[GitHub Repository Tool](../../examples/github-repository-tool/readiness.go).
 
 #### Observability Identity: Pick One Name and Use It Everywhere
 

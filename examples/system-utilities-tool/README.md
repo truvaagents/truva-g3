@@ -35,7 +35,7 @@ installation instructions for each platform and the
 docker --version    # Docker 20.10+
 kind --version      # kind 0.17+
 kubectl version     # Client 1.25+
-go version          # go1.27+
+go version          # go1.27.4+
 ```
 
 ---

@@ -162,12 +162,10 @@ func travelAICircuitBreakerFactory(logger core.Logger) ai.CircuitBreakerFactory 
 
 // InitializeOrchestrator sets up the orchestrator after Discovery is available.
 func (t *TravelChatAgent) InitializeOrchestrator(
+	ctx context.Context,
 	discovery core.Discovery,
 	skillRegistry orchestration.SkillRegistry,
 ) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if discovery == nil {
 		return fmt.Errorf("discovery service not available")
 	}
@@ -259,7 +257,6 @@ Be conversational and helpful while providing accurate, real-time information.`,
 		memory.WithUserMemoryNamespace("travel"),
 		memory.WithUserMemoryEmbeddingClient(embedder), // nil-safe: factory falls back to in-memory
 	)
-	t.userMemBackend = userMemBackend
 
 	// Activate user_id canonicalization in the memory hooks as defense-in-depth.
 	// The app already normalizes at the edge (getUserID), so metadata["user_id"]
@@ -268,7 +265,15 @@ Be conversational and helpful while providing accurate, real-time information.`,
 	userHooks, userHooksCloser := orchestration.BuildUserMemoryHooks(userMemBackend.ToDeps(), t.AI, t.Logger,
 		orchestration.WithUserIDNormalizer(orchestration.NormalizeUserIDLowercaseTrim),
 	)
-	t.userMemCloser = userHooksCloser
+	published := false
+	defer func() {
+		if !published {
+			if userHooksCloser != nil {
+				_ = userHooksCloser.Close()
+			}
+			userMemBackend.Close()
+		}
+	}()
 	// ── End user memory setup ───────────────────────────────────────────
 
 	var conversationHistoryPreparer orchestration.ConversationHistoryPreparer
@@ -302,12 +307,20 @@ Be conversational and helpful while providing accurate, real-time information.`,
 	}
 
 	// Start the orchestrator
-	ctx := context.Background()
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, t.Config.Discovery.RetryInterval, t.Logger); err != nil {
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
+	t.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		t.mu.Unlock()
+		orch.Stop()
+		return err
+	}
 	t.orchestrator = orch
+	t.userMemBackend, t.userMemCloser = userMemBackend, userHooksCloser
+	published = true
+	t.mu.Unlock()
 
 	t.Logger.Info("Orchestrator initialized successfully", map[string]interface{}{
 		"routing_mode":       config.RoutingMode,

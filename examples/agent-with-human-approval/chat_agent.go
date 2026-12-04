@@ -126,13 +126,11 @@ func NewHITLChatAgent(connection core.RedisConnectionConfig, keyspace core.Redis
 
 // InitializeOrchestrator sets up the orchestrator with HITL controller.
 func (t *HITLChatAgent) InitializeOrchestrator(
+	ctx context.Context,
 	discovery core.Discovery,
 	hitl *HITLInfrastructure,
 	hitlConfig orchestration.HITLConfig,
 ) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if discovery == nil {
 		return fmt.Errorf("discovery service not available")
 	}
@@ -219,7 +217,6 @@ Note: All plans require human approval before execution.`,
 	// 4. Wire HITL controller AFTER creation
 	if hitl != nil {
 		orch.SetInterruptController(hitl.Controller)
-		t.hitl = hitl
 		t.Logger.Info("HITL controller configured", map[string]interface{}{
 			"enabled":                hitlConfig.Enabled,
 			"require_plan_approval":  hitlConfig.RequirePlanApproval,
@@ -228,12 +225,19 @@ Note: All plans require human approval before execution.`,
 	}
 
 	// 5. Start the orchestrator
-	ctx := context.Background()
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, t.Config.Discovery.RetryInterval, t.Logger); err != nil {
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
+	t.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		t.mu.Unlock()
+		orch.Stop()
+		return err
+	}
 	t.orchestrator = orch
+	t.hitl = hitl
+	t.mu.Unlock()
 
 	t.Logger.Info("Orchestrator initialized with HITL", map[string]interface{}{
 		"routing_mode":       config.RoutingMode,

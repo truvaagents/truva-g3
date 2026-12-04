@@ -61,6 +61,10 @@ const (
 )
 
 func main() {
+	probeSettings, err := loadProbeConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 	// 1. Validate configuration up-front (fail fast on missing env vars).
 	if err := validateConfig(); err != nil {
 		log.Fatalf("Configuration error: %v", err)
@@ -107,7 +111,11 @@ func main() {
 	//    that capture tool.Logger. This ordering is non-negotiable per the
 	//    logging guide — see step 4 comment for details.
 	port := resolvePort()
+	probes := toolProbes(probeSettings, func(ctx context.Context) error {
+		return redisClient.Ping(ctx).Err()
+	})
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(probes),
 		core.WithName(serviceName),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),
@@ -119,7 +127,7 @@ func main() {
 		// reduce span noise, same convention as other example tools.
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig(serviceName,
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

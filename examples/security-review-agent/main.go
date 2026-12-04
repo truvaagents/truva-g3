@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -69,10 +71,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := agent.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}); err != nil {
+		return fmt.Errorf("register liveness probe: %w", err)
+	}
 	framework, err := core.NewFramework(agent, core.WithName(serviceName), core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")), core.WithRedisConnection(connection), core.WithDiscovery(true, "redis"),
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig(serviceName, &telemetry.TracingMiddlewareConfig{
-			ExcludedPaths: []string{"/health", "/ready", "/metrics", "/api/capabilities", reviewPath + "/schema", fileReviewPath + "/schema", repositoryReviewPath + "/schema"},
+			ExcludedPaths: []string{"/health", "/live", "/ready", "/metrics", "/api/capabilities", reviewPath + "/schema", fileReviewPath + "/schema", repositoryReviewPath + "/schema"},
 		})))
 	if err != nil {
 		return err

@@ -105,7 +105,7 @@ func (target *deterministicTargetOrchestrator) GetMetrics() orchestration.Orches
 }
 
 func runTargetAgent(ctx context.Context, config Config, port int) error {
-	agent, framework, err := newAgentFramework(portableTargetService, config, port, true)
+	agent, framework, err := newAgentFramework(portableTargetService, config, port, true, nil)
 	if err != nil {
 		return err
 	}

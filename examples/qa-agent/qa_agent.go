@@ -101,14 +101,12 @@ func NewQAAgent() (*QAAgent, error) {
 // InitializeOrchestrator sets up the orchestrator after Discovery is available.
 // memoryHooks and activityCoordinator are optional — nil disables memory.
 func (q *QAAgent) InitializeOrchestrator(
+	ctx context.Context,
 	discovery core.Discovery,
 	memoryHooks []core.PipelineHook,
 	activityCoordinator core.ActivityCoordinator,
 	skillRegistry orchestration.SkillRegistry,
 ) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if discovery == nil {
 		return fmt.Errorf("discovery service not available")
 	}
@@ -231,12 +229,18 @@ Explore and reusable-test discovery complete in phase 1; browser tests complete 
 		return fmt.Errorf("failed to create orchestrator: %w", err)
 	}
 
-	ctx := context.Background()
-	if err := orch.Start(ctx); err != nil {
+	if err := startCatalog(ctx, orch, q.Config.Discovery.RetryInterval, q.Logger); err != nil {
 		return fmt.Errorf("failed to start orchestrator: %w", err)
 	}
 
+	q.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		q.mu.Unlock()
+		orch.Stop()
+		return err
+	}
 	q.orchestrator = orch
+	q.mu.Unlock()
 
 	q.Logger.Info("Orchestrator initialized successfully", map[string]interface{}{
 		"routing_mode":       config.RoutingMode,

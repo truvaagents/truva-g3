@@ -55,6 +55,7 @@ func run() error {
 
 	// Framework handles all the complexity
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		// Core configuration
 		core.WithName("currency-global-tool"),
 		core.WithPort(port),

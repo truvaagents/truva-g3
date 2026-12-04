@@ -40,6 +40,15 @@ func NewBrowserClient() *BrowserClient {
 	}
 }
 
+// checkRuntime checks the image's browser installation without starting a browser.
+func (c *BrowserClient) checkRuntime(ctx context.Context) error {
+	if _, err := os.Stat(filepath.Join(c.scriptDir, "explore.js")); err != nil {
+		return err
+	}
+	return exec.CommandContext(ctx, c.nodePath, "-e",
+		"require('fs').accessSync(require('playwright').chromium.executablePath(), require('fs').constants.X_OK)").Run()
+}
+
 // ExplorePage runs the explore.js Node.js script against a URL and returns structured page analysis
 func (c *BrowserClient) ExplorePage(ctx context.Context, req ExplorePageRequest) (*PageAnalysis, error) {
 	// Build arguments for explore.js

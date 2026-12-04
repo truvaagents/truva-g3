@@ -56,6 +56,7 @@ func run() error {
 	//   TRUVAG3_LOG_LEVEL=debug (error|warn|info|debug)
 	//   TRUVAG3_LOG_FORMAT=json (json|text)
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		// Core configuration from environment
 		core.WithName("weather-tool"),
 		core.WithPort(port),
@@ -73,7 +74,7 @@ func run() error {
 		// Distributed tracing middleware — excludes health endpoints to reduce noise
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("weather-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)

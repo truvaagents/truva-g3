@@ -59,6 +59,7 @@ func run() error {
 
 	// Framework handles all the complexity
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		// Core configuration from environment
 		core.WithName("grocery-tool"),
 		core.WithPort(port),

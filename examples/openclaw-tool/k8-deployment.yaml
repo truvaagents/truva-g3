@@ -179,13 +179,13 @@ spec:
               memory: "128Mi"
           livenessProbe:
             httpGet:
-              path: /health
+              path: /live
               port: 8393
             initialDelaySeconds: 10
             periodSeconds: 30
           readinessProbe:
             httpGet:
-              path: /api/capabilities
+              path: /ready
               port: 8393
             initialDelaySeconds: 5
             periodSeconds: 10

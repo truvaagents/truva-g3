@@ -159,7 +159,7 @@ spec:
         # Liveness probe
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: http
           initialDelaySeconds: 10
           periodSeconds: 30
@@ -181,7 +181,7 @@ spec:
         # Startup probe (for slow-starting applications)
         startupProbe:
           httpGet:
-            path: /health
+            path: /live
             port: http
           initialDelaySeconds: 0
           periodSeconds: 5

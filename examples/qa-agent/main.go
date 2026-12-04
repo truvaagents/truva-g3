@@ -52,6 +52,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
 	}
+	if err := registerHealthProbes(agent); err != nil {
+		log.Fatalf("Register health probes: %v", err)
+	}
 	skillRegistry, skillClients, err := newSkillRegistry(agent.Logger)
 	if err != nil {
 		log.Fatalf("Failed to create skill registry: %v", err)
@@ -122,39 +125,13 @@ func main() {
 		log.Fatalf("Configure memory hooks: %v", hookErr)
 	}
 
-	go func() {
-		startTime := time.Now()
-		lastWarning := time.Time{}
-
-		for agent.GetDiscovery() == nil {
-			time.Sleep(100 * time.Millisecond)
-
-			elapsed := time.Since(startTime)
-			if elapsed > 30*time.Second && time.Since(lastWarning) > 60*time.Second {
-				if lastWarning.IsZero() {
-					agent.Logger.Warn("Discovery not available after 30s", map[string]interface{}{
-						"hint": "check Redis topology configuration and connectivity",
-					})
-				} else {
-					agent.Logger.Warn("Still waiting for Discovery", map[string]interface{}{
-						"elapsed": elapsed.Round(time.Second).String(),
-					})
-				}
-				lastWarning = time.Now()
-			}
+	framework.RegisterRunnable(startupTask(func(ctx context.Context) error {
+		discovery := waitForDiscovery(ctx, agent.GetDiscovery)
+		if discovery == nil {
+			return ctx.Err()
 		}
-
-		// Initialize with memory hooks validated before this goroutine started.
-		if err := agent.InitializeOrchestrator(
-			agent.GetDiscovery(), memHooks, activityCoord, skillRegistry,
-		); err != nil {
-			agent.Logger.Warn("Failed to initialize orchestrator", map[string]interface{}{
-				"error": err.Error(),
-			})
-		} else {
-			agent.Logger.Info("Orchestrator initialized successfully", nil)
-		}
-	}()
+		return agent.InitializeOrchestrator(ctx, discovery, memHooks, activityCoord, skillRegistry)
+	}))
 
 	if err := orchestration.RegisterScheduledEndpoint(agent.BaseAgent, func() orchestration.Orchestrator {
 		if o := agent.GetOrchestrator(); o != nil {
@@ -194,6 +171,9 @@ func main() {
 	log.Printf("Starting qa-agent on port %d", getPort())
 	if err := framework.Run(ctx); err != nil && err != context.Canceled {
 		log.Fatalf("Framework error: %v", err)
+	}
+	if orchestrator := agent.GetOrchestrator(); orchestrator != nil {
+		orchestrator.Stop()
 	}
 
 	log.Println("QA agent shutdown complete")

@@ -1,7 +1,7 @@
 # Standalone Viewer build using the released framework versions in go.mod.
 # Run ./setup.sh docker-standalone; ./setup.sh docker uses local framework code.
 
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git ca-certificates

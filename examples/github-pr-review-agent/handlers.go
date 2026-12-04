@@ -518,11 +518,25 @@ func (a *PRReviewAgent) handleReady(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"status": "not_ready"})
 		return
 	}
-	// go-redis can ignore command-context deadlines. Reuse Core's bounded
-	// connectivity check so a stalled socket cannot hold the probe response.
-	if err := core.CheckRedisStartup(a.RedisClient, a.Config.ReadinessTimeout); err != nil {
-		writeJSON(w, 503, map[string]string{"status": "not_ready"})
+	if a.RedisClient == nil || !a.readinessInFlight.TryLock() {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]string{"status": "ready"})
+	ctx, cancel := context.WithTimeout(r.Context(), a.Config.ReadinessTimeout)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		err := a.RedisClient.Ping(ctx).Err()
+		a.readinessInFlight.Unlock()
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil && ctx.Err() == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+			return
+		}
+	case <-ctx.Done():
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
 }

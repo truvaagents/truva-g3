@@ -16,6 +16,7 @@ import (
 )
 
 type PRReviewAgent struct {
+	readinessInFlight sync.Mutex
 	*core.BaseAgent
 
 	orchMu            sync.RWMutex

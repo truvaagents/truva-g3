@@ -57,6 +57,7 @@ type APIBackends struct {
 	Queue      string
 	WorkflowID string
 	Descriptor BackendDescriptor
+	Ready      func(context.Context) error
 }
 
 type WorkerBackends struct {
@@ -65,6 +66,7 @@ type WorkerBackends struct {
 	Queue      string
 	WorkflowID string
 	Descriptor BackendDescriptor
+	Ready      func(context.Context) error
 }
 
 type SchedulerBackends struct {
@@ -74,6 +76,7 @@ type SchedulerBackends struct {
 	Lock       core.DistributedLock
 	Registry   core.Registry
 	Descriptor BackendDescriptor
+	Ready      func(context.Context) error
 }
 
 type ExecutorBackends struct {
@@ -81,17 +84,31 @@ type ExecutorBackends struct {
 	Consumer   core.TaskConsumer
 	Discovery  serviceResolver
 	Descriptor BackendDescriptor
+	Ready      func(context.Context) error
 }
 
 // backendOwner closes only the connections opened by one role builder.
 type backendOwner struct {
 	once    sync.Once
 	closers []func() error
+	checks  []func(context.Context) error
 	err     error
 }
 
 func (owner *backendOwner) add(closer func() error) {
 	owner.closers = append(owner.closers, closer)
+}
+
+func (owner *backendOwner) ready(ctx context.Context) error {
+	for _, check := range owner.checks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (owner *backendOwner) Close() error {
@@ -153,7 +170,7 @@ func buildAPIBackends(ctx context.Context, config Config) (APIBackends, *backend
 	built = true
 	return APIBackends{
 		Workflow: workflow, Dispatcher: transport, Queue: config.Queue,
-		WorkflowID: config.WorkflowID, Descriptor: descriptor,
+		WorkflowID: config.WorkflowID, Descriptor: descriptor, Ready: owner.ready,
 	}, owner, nil
 }
 
@@ -200,7 +217,7 @@ func buildWorkerBackends(ctx context.Context, config Config) (WorkerBackends, *b
 	built = true
 	return WorkerBackends{
 		Workflow: workflow, Consumer: transport,
-		Queue: config.Queue, WorkflowID: config.WorkflowID, Descriptor: descriptor,
+		Queue: config.Queue, WorkflowID: config.WorkflowID, Descriptor: descriptor, Ready: owner.ready,
 	}, owner, nil
 }
 
@@ -271,7 +288,7 @@ func buildSchedulerBackends(
 	built = true
 	return SchedulerBackends{
 		Schedules: schedules, Tasks: tasks, Dispatcher: transport, Lock: lock,
-		Registry: registry, Descriptor: descriptor,
+		Registry: registry, Descriptor: descriptor, Ready: owner.ready,
 	}, owner, nil
 }
 
@@ -330,7 +347,7 @@ func buildExecutorBackends(ctx context.Context, config Config) (ExecutorBackends
 	}
 	built = true
 	return ExecutorBackends{
-		Tasks: tasks, Consumer: transport, Discovery: discovery, Descriptor: descriptor,
+		Tasks: tasks, Consumer: transport, Discovery: discovery, Descriptor: descriptor, Ready: owner.ready,
 	}, owner, nil
 }
 
@@ -424,6 +441,7 @@ func openPostgres(ctx context.Context, config Config, owner *backendOwner) (*pgx
 	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
 	}
+	owner.checks = append(owner.checks, pool.Ping)
 	return pool, nil
 }
 
@@ -468,6 +486,12 @@ func openTaskTransport(
 		return nil, err
 	}
 	owner.add(transport.Close)
+	owner.checks = append(owner.checks, func(context.Context) error {
+		if !connection.IsConnected() {
+			return fmt.Errorf("NATS disconnected")
+		}
+		return nil
+	})
 	return transport, nil
 }
 
@@ -477,6 +501,7 @@ func openRedis(ctx context.Context, config Config, owner *backendOwner) (redis.U
 		return nil, fmt.Errorf("open Redis: %w", err)
 	}
 	owner.add(client.Close)
+	owner.checks = append(owner.checks, func(ctx context.Context) error { return client.Ping(ctx).Err() })
 	// The shared factory already performs a bounded startup check. Keep ctx in
 	// the signature because all provider open functions share the same shape.
 	if err := ctx.Err(); err != nil {

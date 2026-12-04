@@ -47,6 +47,7 @@ func run() error {
 	}
 
 	framework, err := core.NewFramework(tool,
+		core.WithMiddleware(toolProbes),
 		core.WithName("openclaw-tool"),
 		core.WithPort(port),
 		core.WithNamespace(os.Getenv("NAMESPACE")),
@@ -58,7 +59,7 @@ func run() error {
 		// (DISTRIBUTED_TRACING_GUIDE §6).
 		core.WithMiddleware(telemetry.TracingMiddlewareWithConfig("openclaw-tool",
 			&telemetry.TracingMiddlewareConfig{
-				ExcludedPaths: []string{"/health", "/metrics", "/ready", "/api/capabilities"},
+				ExcludedPaths: []string{"/health", "/live", "/metrics", "/ready", "/api/capabilities"},
 			},
 		)),
 	)
