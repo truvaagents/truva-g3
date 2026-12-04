@@ -26,6 +26,9 @@ type redisOptionsTestLimiter struct{}
 func (*redisOptionsTestLimiter) Allow() error       { return nil }
 func (*redisOptionsTestLimiter) ReportResult(error) {}
 
+// This recorder is only used to check that the options preserve its identity.
+type redisOptionsTestRecorder struct{ redis.OTelRecorder }
+
 func TestApplyRedisClientDefaults(t *testing.T) {
 	options := ApplyRedisClientDefaults(nil)
 
@@ -147,6 +150,9 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 	processor := push.NewProcessor()
 	cacheConfig := &redis.ClientSideCacheConfig{MaxEntries: 23}
 	cache := redis.NewLocalCache(redis.CacheConfig{MaxEntries: 29})
+	cacheable := func(command string, _ []string) bool { return command == "get" }
+	commandMetadata := &redis.CommandMetadataConfig{RefreshInterval: time.Minute}
+	recorder := &redisOptionsTestRecorder{}
 	limiter := &redisOptionsTestLimiter{}
 	input := &redis.Options{
 		Network:                      "tcp4",
@@ -158,6 +164,7 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 		Protocol:                     3,
 		Username:                     "operator",
 		Password:                     "secret",
+		AuthEmptyPassword:            true,
 		CredentialsProvider:          credentialsProvider,
 		CredentialsProviderContext:   credentialsProviderContext,
 		StreamingCredentialsProvider: streamingCredentials,
@@ -177,6 +184,7 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 		PipelineReadBufferSize:       16384,
 		PipelineWriteBufferSize:      32768,
 		PipelinePoolSize:             3,
+		PipelineMinIdleConns:         2,
 		AutoPipelineOptions:          autoPipeline,
 		PoolFIFO:                     true,
 		PoolSize:                     21,
@@ -188,6 +196,7 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 		ConnMaxIdleTime:              time.Minute,
 		ConnMaxLifetime:              2 * time.Minute,
 		ConnMaxLifetimeJitter:        3 * time.Second,
+		ConnMaxLifetimeReapInterval:  17 * time.Second,
 		TLSConfig:                    &tls.Config{MinVersion: tls.VersionTLS13, ServerName: "redis.example"},
 		Limiter:                      limiter,
 		DisableIndentity:             true, //nolint:staticcheck // compatibility parity is intentional
@@ -197,9 +206,13 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 		PushNotificationProcessor:    processor,
 		FailingTimeoutSeconds:        37,
 		MaintNotificationsConfig:     maintenance,
+		OTelRecorder:                 recorder,
 		ClientSideCacheConfig:        cacheConfig,
+		ClientSideCacheTrackingMode:  redis.TrackingModeOptIn,
+		ClientSideCacheable:          cacheable,
 		ClientSideCache:              cache,
 		ClientSideCacheStrategy:      redis.CSCStrategy(41),
+		CommandMetadata:              commandMetadata,
 
 		ClientSideCacheRefreshOnInvalidate:     true,
 		ClientSideCacheCoalesceMisses:          true,
@@ -211,19 +224,19 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 
 	fields := []string{
 		"Network", "Addr", "NodeAddress", "ClientName", "Dialer", "OnConnect",
-		"Protocol", "Username", "Password", "CredentialsProvider",
+		"Protocol", "Username", "Password", "AuthEmptyPassword", "CredentialsProvider",
 		"CredentialsProviderContext", "StreamingCredentialsProvider", "DB",
 		"MaxRetries", "MinRetryBackoff", "MaxRetryBackoff", "DialTimeout",
 		"DialerRetries", "DialerRetryTimeout", "DialerRetryBackoff", "ReadTimeout",
 		"WriteTimeout", "ContextTimeoutEnabled", "ReadBufferSize", "WriteBufferSize",
-		"PipelineReadBufferSize", "PipelineWriteBufferSize", "PipelinePoolSize",
+		"PipelineReadBufferSize", "PipelineWriteBufferSize", "PipelinePoolSize", "PipelineMinIdleConns",
 		"AutoPipelineOptions", "PoolFIFO", "PoolSize", "MaxConcurrentDials",
 		"PoolTimeout", "MinIdleConns", "MaxIdleConns", "MaxActiveConns",
-		"ConnMaxIdleTime", "ConnMaxLifetime", "ConnMaxLifetimeJitter", "TLSConfig",
+		"ConnMaxIdleTime", "ConnMaxLifetime", "ConnMaxLifetimeJitter", "ConnMaxLifetimeReapInterval", "TLSConfig",
 		"Limiter", "DisableIndentity", "DisableIdentity", "IdentitySuffix",
 		"UnstableResp3", "PushNotificationProcessor", "FailingTimeoutSeconds",
-		"MaintNotificationsConfig", "ClientSideCacheConfig", "ClientSideCache",
-		"ClientSideCacheStrategy",
+		"MaintNotificationsConfig", "OTelRecorder", "ClientSideCacheConfig", "ClientSideCacheTrackingMode",
+		"ClientSideCacheable", "ClientSideCache", "ClientSideCacheStrategy", "CommandMetadata",
 		"ClientSideCacheRefreshOnInvalidate", "ClientSideCacheCoalesceMisses",
 		"ClientSideCacheInvalidationBatchWindow",
 	}
@@ -243,15 +256,17 @@ func TestApplyRedisClientDefaultsMatchesUniversalCommonFields(t *testing.T) {
 	}
 
 	commonFields := []string{
-		"Addr", "ClientName", "DB", "Protocol", "Username", "Password",
+		"Addr", "ClientName", "DB", "Protocol", "Username", "Password", "AuthEmptyPassword",
 		"MaxRetries", "MinRetryBackoff", "MaxRetryBackoff", "DialTimeout",
 		"DialerRetries", "DialerRetryTimeout", "ReadTimeout", "WriteTimeout",
 		"ContextTimeoutEnabled", "ReadBufferSize", "WriteBufferSize", "PoolFIFO",
+		"PipelineReadBufferSize", "PipelineWriteBufferSize", "PipelinePoolSize", "PipelineMinIdleConns",
 		"PoolSize", "MaxConcurrentDials", "PoolTimeout", "MinIdleConns",
 		"MaxIdleConns", "MaxActiveConns", "ConnMaxIdleTime", "ConnMaxLifetime",
-		"ConnMaxLifetimeJitter", "TLSConfig", "DisableIdentity", "IdentitySuffix",
+		"ConnMaxLifetimeJitter", "ConnMaxLifetimeReapInterval", "TLSConfig", "DisableIdentity", "IdentitySuffix",
 		"AutoPipelineOptions", "PushNotificationProcessor", "MaintNotificationsConfig",
-		"ClientSideCacheConfig", "ClientSideCache", "ClientSideCacheStrategy",
+		"OTelRecorder", "ClientSideCacheConfig", "ClientSideCacheTrackingMode", "ClientSideCacheable",
+		"ClientSideCache", "ClientSideCacheStrategy", "CommandMetadata",
 		"ClientSideCacheRefreshOnInvalidate", "ClientSideCacheCoalesceMisses",
 		"ClientSideCacheInvalidationBatchWindow",
 	}

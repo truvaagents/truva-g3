@@ -68,14 +68,10 @@ func ApplyRedisClientDefaults(options *redis.Options) *redis.Options {
 	}
 	resolved := ApplyRedisUniversalDefaults(universalOptionsFromSimple(options)).Simple()
 
-	// These fields do not have a UniversalOptions equivalent, or are not copied
-	// back by UniversalOptions.Simple in the pinned go-redis version.
+	// These fields are not available through UniversalOptions.Simple.
 	resolved.Network = options.Network
 	resolved.NodeAddress = options.NodeAddress
 	resolved.DialerRetryBackoff = options.DialerRetryBackoff
-	resolved.PipelineReadBufferSize = options.PipelineReadBufferSize
-	resolved.PipelineWriteBufferSize = options.PipelineWriteBufferSize
-	resolved.PipelinePoolSize = options.PipelinePoolSize
 	resolved.Limiter = options.Limiter
 	resolved.FailingTimeoutSeconds = options.FailingTimeoutSeconds
 	return resolved
@@ -91,6 +87,7 @@ func universalOptionsFromSimple(options *redis.Options) *redis.UniversalOptions 
 		Protocol:                     options.Protocol,
 		Username:                     options.Username,
 		Password:                     options.Password,
+		AuthEmptyPassword:            options.AuthEmptyPassword,
 		CredentialsProvider:          options.CredentialsProvider,
 		CredentialsProviderContext:   options.CredentialsProviderContext,
 		StreamingCredentialsProvider: options.StreamingCredentialsProvider,
@@ -105,6 +102,10 @@ func universalOptionsFromSimple(options *redis.Options) *redis.UniversalOptions 
 		ContextTimeoutEnabled:        options.ContextTimeoutEnabled,
 		ReadBufferSize:               options.ReadBufferSize,
 		WriteBufferSize:              options.WriteBufferSize,
+		PipelineReadBufferSize:       options.PipelineReadBufferSize,
+		PipelineWriteBufferSize:      options.PipelineWriteBufferSize,
+		PipelinePoolSize:             options.PipelinePoolSize,
+		PipelineMinIdleConns:         options.PipelineMinIdleConns,
 		PoolFIFO:                     options.PoolFIFO,
 		PoolSize:                     options.PoolSize,
 		MaxConcurrentDials:           options.MaxConcurrentDials,
@@ -115,19 +116,24 @@ func universalOptionsFromSimple(options *redis.Options) *redis.UniversalOptions 
 		ConnMaxIdleTime:              options.ConnMaxIdleTime,
 		ConnMaxLifetime:              options.ConnMaxLifetime,
 		ConnMaxLifetimeJitter:        options.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval:  options.ConnMaxLifetimeReapInterval,
 		TLSConfig:                    options.TLSConfig,
 		DisableIdentity:              options.DisableIdentity,
 		// Deprecated fields are copied deliberately so this compatibility helper
 		// remains lossless for callers using the pinned go-redis API.
-		DisableIndentity:          options.DisableIndentity, //nolint:staticcheck
-		IdentitySuffix:            options.IdentitySuffix,
-		UnstableResp3:             options.UnstableResp3, //nolint:staticcheck
-		PushNotificationProcessor: options.PushNotificationProcessor,
-		AutoPipelineOptions:       options.AutoPipelineOptions,
-		MaintNotificationsConfig:  options.MaintNotificationsConfig,
-		ClientSideCacheConfig:     options.ClientSideCacheConfig,
-		ClientSideCache:           options.ClientSideCache,
-		ClientSideCacheStrategy:   options.ClientSideCacheStrategy,
+		DisableIndentity:            options.DisableIndentity, //nolint:staticcheck
+		IdentitySuffix:              options.IdentitySuffix,
+		UnstableResp3:               options.UnstableResp3, //nolint:staticcheck
+		PushNotificationProcessor:   options.PushNotificationProcessor,
+		AutoPipelineOptions:         options.AutoPipelineOptions,
+		MaintNotificationsConfig:    options.MaintNotificationsConfig,
+		OTelRecorder:                options.OTelRecorder,
+		ClientSideCacheConfig:       options.ClientSideCacheConfig,
+		ClientSideCacheTrackingMode: options.ClientSideCacheTrackingMode,
+		ClientSideCacheable:         options.ClientSideCacheable,
+		ClientSideCache:             options.ClientSideCache,
+		ClientSideCacheStrategy:     options.ClientSideCacheStrategy,
+		CommandMetadata:             options.CommandMetadata,
 
 		ClientSideCacheRefreshOnInvalidate:     options.ClientSideCacheRefreshOnInvalidate,
 		ClientSideCacheCoalesceMisses:          options.ClientSideCacheCoalesceMisses,
