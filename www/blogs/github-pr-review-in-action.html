@@ -1,0 +1,1049 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Walk Through a GitHub PR Review with TruvaG3</title>
+<meta name="description" content="A step-by-step walkthrough of a real PR review: follow the agents, understand their findings, and verify the saved model calls, traces and GitHub receipt.">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="TruvaG3">
+<meta property="og:title" content="Walk Through a GitHub PR Review with TruvaG3">
+<meta property="og:description" content="Learn how TruvaG3 investigated a pull request and posted its findings, with numbered figures and archived execution evidence.">
+<meta property="og:url" content="https://truvag3.dev/blogs/github-pr-review-in-action">
+<meta property="og:image" content="https://truvag3.dev/og-image.png">
+<link rel="canonical" href="https://truvag3.dev/blogs/github-pr-review-in-action">
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/assets/css/site-nav.css">
+<link rel="stylesheet" href="/assets/css/toc-rail.css">
+<style>
+/* Typography, palette and article layout follow software-maintenance-in-action. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --panel: #121826;
+  --panel2: #1a2236;
+  --fg: #9aa6bd;
+  --muted: #9aa6bd;
+  --rule: #2a3550;
+  --blue: #7cc4ff;
+  --green: #83e3bc;
+  --amber: #ffd28c;
+  --purple: #c4b5fd;
+  --accent: var(--blue);
+}
+* { box-sizing: border-box; }
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 85px;
+  background: radial-gradient(1200px 800px at 50% -10%, #1c2541 0%, #0b0f17 60%);
+  background-attachment: fixed;
+  min-height: 100vh;
+}
+body {
+  margin: 0;
+  color: var(--fg);
+  font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+article {
+  max-width: 1040px;
+  margin: 2rem auto;
+  padding: 0 28px 80px;
+}
+a { color: var(--blue); text-underline-offset: 4px; }
+a:hover { color: white; }
+a:focus-visible, summary:focus-visible {
+  outline: 3px solid var(--amber);
+  outline-offset: 4px;
+}
+h1, h2, h3 {
+  color: #f6f9ff;
+  line-height: 1.15;
+  letter-spacing: -.03em;
+}
+.article-header {
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: 1.25rem;
+  margin-bottom: 2rem;
+  max-width: 760px;
+}
+.article-header h1 {
+  font-size: 1.85rem;
+  line-height: 1.25;
+  margin: 0 0 .6rem;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+.article-header h1, h2 {
+  width: fit-content;
+  background: linear-gradient(90deg, #fff 0%, #7dd3fc 45%, #c4b5fd 90%);
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+}
+.article-header .lede {
+  font-size: 1.1rem;
+  line-height: 1.45;
+  margin: 0 0 .8rem;
+  color: var(--muted);
+}
+.article-header .meta { font-size: .9rem; }
+h2 { font-size: 1.5rem; line-height: 1.3; letter-spacing: -.02em; margin: 10px 0 20px; }
+h3 { font-size: 1.25rem; line-height: 1.3; color: #e6edf7; letter-spacing: -.01em; margin: 8px 0 12px; }
+p { margin: 12px 0; }
+article > section > p, .hero > p { max-width: 760px; }
+strong { color: var(--accent); }
+code { font: .88em ui-monospace, SFMono-Regular, Consolas, monospace; color: #c5e2ff; overflow-wrap: anywhere; }
+.eyebrow { font: 700 12px/1.5 ui-monospace, monospace; text-transform: uppercase; letter-spacing: .12em; color: var(--green); }
+.meta, figcaption { font-size: 13px; color: var(--muted); }
+.hero { padding-bottom: 30px; }
+section { padding: 44px 0 0; margin-top: 36px; border-top: 1px solid var(--rule); }
+figure { margin: 26px 0; }
+figcaption { margin-top: 9px; }
+.figure-label { font-weight:650; white-space:nowrap; }
+figure[id] { scroll-margin-top:85px; }
+.diagram { overflow-x: auto; border: 1px solid var(--rule); border-radius: 16px; background: #0c1624; padding: 18px; }
+.diagram svg { width: 100%; height: auto; display: block; min-width: 500px; max-width: 700px; margin: auto; }
+svg text { font-family: system-ui, sans-serif; fill: #edf4ff; }
+svg .sub { font-size: 16px; fill: #adbed3; }
+blockquote { border-left: 3px solid var(--purple); padding: 12px 20px; margin: 20px 0; color: #ddd2ff; font-size: 17px; overflow-wrap: anywhere; max-width: 760px; }
+details { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; margin: 20px 0; padding: 15px 18px; }
+summary { cursor: pointer; font-weight: 600; color: #e8f3ff; }
+details[open] > summary { margin-bottom: 14px; }
+.viewer-capture img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); border-radius: 10px; background: #0b101a; }
+.viewer-capture a:focus-visible { display: block; }
+.viewer-capture figcaption { line-height: 1.7; }
+.viewer-captures { margin: 32px 0; }
+.viewer-captures summary { line-height: 1.6; }
+.viewer-captures figure { margin: 16px 0 8px; }
+.evidence-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 18px 0; }
+.evidence-list a { font-size: 13px; overflow-wrap: anywhere; }
+.source { font: 12px/1.5 ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
+@media (max-width: 750px) {
+  article { padding: 0 18px 60px; }
+  section { padding-top: 40px; }
+  .evidence-list { grid-template-columns: 1fr; }
+  .diagram::before { content: "Scroll horizontally to explore the diagram →"; display: block; color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+}
+@media (max-width: 470px) {
+  .site-nav .nav-links { gap: 10px; }
+  .diagram { padding: 12px; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+/* Diagram grammar: silhouettes carry meaning even without the colors. */
+.viz-symbols{position:absolute;overflow:hidden;pointer-events:none}.viz-blue{color:#84caff}.viz-purple{color:#c9b4ff}.viz-green{color:#83e3bc}.viz-amber{color:#ffd28c}
+.viz-fill{fill:#132538;stroke:currentColor;stroke-width:2.4;stroke-linejoin:round}.viz-stroke{fill:none;stroke:currentColor;stroke-width:2.8;stroke-linecap:round;stroke-linejoin:round}.viz-dot{fill:currentColor}.viz-flow{fill:none;stroke:#84caff;stroke-width:2;stroke-linejoin:round}.viz-context{fill:none;stroke:#c9b4ff;stroke-width:1.8;stroke-dasharray:6 5}.viz-bus{fill:none;stroke:#64829e;stroke-width:1.5}.viz-separator{fill:none;stroke:#33475e;stroke-dasharray:3 5}
+svg .viz-label{font-size:16px;font-weight:650;fill:#edf4ff}svg .viz-note{font-size:13px;fill:#adbed3}svg .viz-tiny{font-size:11px;fill:#e1eaf5}svg .viz-edge{font-size:12px;fill:#a8c4dd;paint-order:stroke;stroke:#0c1624;stroke-width:7px;stroke-linejoin:round}svg .viz-lane{font-size:11px;fill:#a7bad2;letter-spacing:2px}svg .viz-big{font-size:38px;font-weight:700;fill:#ffd28c}.viz-delta{fill:#2b2422;stroke:#ffd28c;stroke-width:2}.viz-number{fill:#233b53;stroke:#84caff}svg .viz-number-text{font-size:11px;fill:#e7f2ff;font-weight:700}
+.shape-legend{display:flex;flex-wrap:wrap;gap:14px 24px;align-items:center;padding:15px 0;margin-bottom:10px;border-bottom:1px solid var(--rule)}.shape-legend span{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.shape-legend img{width:30px;height:30px;flex:none}.shape-legend p{font-size:12px;margin:0;color:var(--muted)}
+
+.diagram svg { min-width: 920px; max-width: none; }
+.article-diagram { display:block; width:100%; height:auto; min-width:920px; border:0; }
+svg a:hover .viz-label { fill: white; text-decoration: underline; }
+svg a:focus-visible { outline: 2px solid var(--amber); }
+
+.controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:18px 0; }
+.controls label { font-size:13px; font-weight:600; color:#aebbd0; }
+.trace-filters { align-items:start; gap:18px; }
+.filter-field { flex:1 1 300px; min-width:0; display:grid; gap:8px; }
+.filter-field > label { font-size:13px; font-weight:600; color:#aebbd0; }
+.filter-field select { width:100%; min-width:0; }
+.controls > .filter-field { max-width:380px; }
+.trace-filters > .filter-field { max-width:none; }
+.error-filter { flex-basis:100%; }
+
+button, select, input { font:inherit; }
+button, input[type=search] { background:#1b314b; color:white; border:1px solid #527395; border-radius:8px; padding:9px 13px; max-width:100%; }
+button { cursor:pointer; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline:3px solid var(--amber); outline-offset:4px; }
+/* Native select semantics, with a consistent closed control in every browser. */
+select {
+  appearance:none;
+  -webkit-appearance:none;
+  min-height:44px;
+  max-width:100%;
+  padding:10px 40px 10px 14px;
+  border:1px solid #35435a;
+  border-radius:6px;
+  background-color:#0e1623;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%239aaec7' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;
+  background-position:right 13px center;
+  color:#e2eaf5;
+  font-size:14px;
+  font-weight:400;
+  line-height:1.5;
+  box-shadow:inset 0 1px 0 #ffffff04;
+  cursor:pointer;
+}
+select:hover { border-color:#60738e; background-color:#121d2c; }
+select:focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
+select:disabled { opacity:.55; cursor:default; }
+select option { color:#e2eaf5; background:#141e2d; }
+/* Enhance the native popup where supported; other browsers retain their picker. */
+@supports (appearance:base-select) {
+  select, select::picker(select) { appearance:base-select; }
+  select { gap:16px; padding-right:16px; background-image:none; }
+  select:open { border-color:#7096be; background-color:#121d2c; }
+  select::picker-icon {
+    content:"";
+    width:7px;
+    height:7px;
+    flex:none;
+    margin:0 2px 3px auto;
+    border-right:1.5px solid #9aaec7;
+    border-bottom:1.5px solid #9aaec7;
+    transform:rotate(45deg);
+  }
+  select:open::picker-icon { transform:rotate(225deg); margin-top:5px; }
+  select::picker(select) {
+    margin-block:6px;
+    padding:5px;
+    min-width:anchor-size(width);
+    max-width:calc(100vw - 32px);
+    max-height:min(320px,50dvh);
+    overflow:auto;
+    border:1px solid #3a4a63;
+    border-radius:8px;
+    background:#141e2d;
+    box-shadow:0 12px 32px #0006;
+    scrollbar-width:thin;
+    scrollbar-color:#526680 #141e2d;
+  }
+  select option {
+    display:flex;
+    align-items:center;
+    gap:14px;
+    min-height:40px;
+    padding:9px 11px;
+    border:0;
+    border-radius:4px;
+    font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    cursor:pointer;
+  }
+  select option:checked { color:#d9ebff; background:#223249; }
+  select option:hover, select option:focus { color:#fff; background:#2a3d55; outline:none; }
+  select option::checkmark { order:1; margin-left:auto; color:var(--blue); }
+}
+pre { padding:18px; background:var(--panel2); border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.6 ui-monospace,monospace; max-height:50vh; max-height:50dvh; overflow:auto; }
+.small { font-size:13px; color:var(--muted); }
+.scroll, .trace-list, #plan-explorer {
+  max-height: 50vh;
+  max-height: 50dvh;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  scrollbar-color: #527395 var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.scroll:focus-visible, .trace-list:focus-visible, #plan-explorer:focus-visible, pre:focus-visible {
+  outline: 3px solid var(--amber);
+  outline-offset: 3px;
+}
+#plan-explorer { padding: 0; }
+#plan-explorer > .source, #plan-explorer > a { display:block; margin:16px; }
+#plan-explorer > details { margin:0; border:0; border-top:1px solid var(--rule); border-radius:0; }
+#plan-explorer pre, .trace-list pre { max-height: none; overflow: visible; }
+.table { width:100%; min-width:900px; table-layout:fixed; border-collapse:separate; border-spacing:0; font-size:13px; }
+.table th,.table td { text-align:left; vertical-align:top; padding:11px 12px; border-bottom:1px solid var(--rule); overflow-wrap:anywhere; }
+.table th { position:sticky; top:0; z-index:1; color:var(--blue); background:var(--panel2); box-shadow:0 1px 0 var(--rule); }
+.table th:nth-child(1) { width:24%; }
+.table th:nth-child(2) { width:12%; }
+.table th:nth-child(3) { width:14%; }
+.table th:nth-child(4) { width:8%; white-space:nowrap; }
+.table th:nth-child(5) { width:18%; }
+.table th:nth-child(6) { width:24%; }
+.table tbody tr:hover, .table tbody tr:focus-within { background:#172438; }
+#citation-review > .scroll .table th:nth-child(1) { width:25%; }
+#citation-review > .scroll .table th:nth-child(2),
+#citation-review > .scroll .table th:nth-child(3) { width:20%; }
+#citation-review > .scroll .table th:nth-child(4) { width:35%; white-space:normal; }
+#pr46-model-evidence .table th:nth-child(1) { width:24%; }
+#pr46-model-evidence .table th:nth-child(2) { width:14%; }
+#pr46-model-evidence .table th:nth-child(3) { width:18%; }
+#pr46-model-evidence .table th:nth-child(4) { width:10%; }
+#pr46-model-evidence .table th:nth-child(5) { width:34%; }
+.trace-list details { margin:0; border:0; border-bottom:1px solid var(--rule); border-radius:0; padding:14px 16px; }
+.trace-track { height:8px; margin:8px 0; background:#1d2e43; border-radius:3px; }
+.trace-bar { height:8px; min-width:2px; background:var(--blue); border-radius:3px; }
+.trace-list summary { overflow-wrap:anywhere; font-size:13px; }
+#model-calls td:nth-child(5) { max-width:165px; font:11px/1.5 ui-monospace,monospace; }
+
+/* Keep prose in one reading column and evidence within a single workspace. */
+[hidden] { display:none !important; }
+.article-header, .hero > p, article > section > h2, article > section > h3,
+article > section > p, article > section > blockquote, article > section > details {
+  max-width:760px;
+  margin-left:auto;
+  margin-right:auto;
+}
+article > section > h2 { width:auto; }
+article > section > h3 { margin-top:32px; margin-bottom:12px; }
+article > section > p { margin-top:14px; margin-bottom:18px; }
+.article-header { margin-bottom:32px; }
+figure { margin:32px 0; }
+figcaption { max-width:760px; margin:12px auto 0; line-height:1.65; }
+.source-link { font-size:14px; }
+.tutorial-list, .tutorial-code { max-width:760px; margin:20px auto; }
+.tutorial-list { padding-left:24px; }
+.tutorial-list li { margin:12px 0; }
+.shape-legend { gap:12px 24px; margin:24px 0 0; border:0; }
+.evidence-workspace { margin:28px 0 0; border:1px solid var(--rule); border-radius:12px; background:var(--panel); overflow:hidden; }
+.run-toolbar { display:flex; justify-content:space-between; align-items:end; gap:24px; padding:24px 24px 12px; }
+.run-toolbar .filter-field { flex:0 1 340px; }
+.run-summary { color:var(--muted); font-size:13px; margin:0 0 10px; text-align:right; }
+#evidence-status { font-size:13px; margin:0; padding:0 24px; }
+#evidence-status:empty { display:none; }
+.run-identifiers { border:0; background:transparent; border-radius:0; padding:8px 24px 18px; margin:0; font-size:12px; }
+.run-identifiers summary { font-size:12px; font-weight:400; color:var(--muted); }
+.evidence-tabs { display:flex; border-top:1px solid var(--rule); border-bottom:1px solid var(--rule); background:#101724; padding:0 12px; }
+.evidence-tab { flex:1; background:transparent; color:var(--muted); border:0; border-bottom:2px solid transparent; border-radius:0; padding:16px 10px; font-size:13px; white-space:nowrap; }
+.evidence-tab:hover { background:#1a2638; color:#e8f3ff; }
+.evidence-tab[aria-selected=true] { color:var(--blue); border-bottom-color:var(--blue); background:#172335; }
+.evidence-panel { padding:26px 24px; }
+.evidence-panel > h3 { margin:0 0 14px; }
+.evidence-panel > p { max-width:760px; margin:12px 0 18px; font-size:15px; }
+.evidence-panel > .small { font-size:13px; }
+.evidence-panel .diagram { margin:22px 0; border-radius:8px; }
+.evidence-panel .diagram svg { min-width:800px; }
+.evidence-panel details { background:transparent; }
+.evidence-panel .controls { margin:20px 0; }
+.evidence-panel h4 { margin:20px 0 10px; font-size:14px; font-weight:600; color:#e8f3ff; }
+.viewer-help { border:0; border-top:1px solid var(--rule); border-radius:0; padding:15px 0; margin:20px 0 0; }
+.viewer-help summary { font-size:13px; }
+.trace-filters { gap:16px; padding:18px; background:#0f1827; border:1px solid var(--rule); border-radius:8px; }
+#span-count { margin-bottom:10px; }
+#model-calls .source { font-size:10px; margin:8px 0; }
+#model-calls button { padding:7px 10px; font-size:12px; }
+#raw-call-panel { margin-top:22px; }
+#raw-call-location { overflow-wrap:anywhere; }
+.screenshot-preview { margin:22px 0 14px; }
+.screenshot-preview img { display:block; width:100%; height:50vh; height:50dvh; object-fit:contain; background:#080d15; border:1px solid var(--rule); border-radius:8px; }
+.screenshot-preview figcaption { margin:10px 0 0; }
+.evidence-list { gap:0; margin:16px 0; }
+.evidence-list a { display:block; padding:12px 16px 12px 0; border-bottom:1px solid var(--rule); font-size:13px; }
+.evidence-panel:focus-visible { outline:2px solid var(--amber); outline-offset:-3px; }
+@media(max-width:750px) {
+  .run-toolbar { align-items:stretch; flex-direction:column; gap:10px; padding:18px 16px 8px; }
+  .run-toolbar .filter-field { flex:auto; }
+  .run-summary { text-align:left; margin:0; }
+  .run-identifiers { padding:10px 16px 16px; }
+  #evidence-status { padding:0 16px; }
+  .evidence-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:0; }
+  .evidence-tab { padding:12px 5px; font-size:12px; }
+  .evidence-panel { padding:22px 16px; }
+  .trace-filters { padding:12px; }
+  .filter-field { flex-basis:100%; }
+  .controls > .filter-field { max-width:none; }
+  select { font-size:16px; }
+}
+</style>
+</head>
+<body>
+<nav class="site-nav" aria-label="Main navigation"><div class="container"><a class="nav-brand" href="/"><span class="brand-truva">Truva</span><span class="brand-g3">G3</span></a><div class="nav-links"><a href="/blogs/">Blog</a><a href="/whitepapers/">Whitepapers</a><a href="https://docs.truvag3.dev/docs/intro/">Docs</a><a href="https://github.com/truvaagents/truva-g3">GitHub</a></div></div></nav>
+<aside id="toc-rail" data-rail="blog" aria-label="Section navigation">
+<a class="toc-dot" href="#catalog" data-target="catalog"><span class="d" style="background:#9ec5ff"></span><span class="lbl">The example</span></a>
+<a class="toc-dot" href="#investigation" data-target="investigation"><span class="d" style="background:#acbfff"></span><span class="lbl">1. The roles</span></a>
+<a class="toc-dot" href="#decisions" data-target="decisions"><span class="d" style="background:#84caff"></span><span class="lbl">2. The investigation</span></a>
+<a class="toc-dot" href="#findings" data-target="findings"><span class="d" style="background:#ffd28c"></span><span class="lbl">3. The findings</span></a>
+<a class="toc-dot" href="#publication" data-target="publication"><span class="d" style="background:#83e3bc"></span><span class="lbl">4. The publication</span></a>
+<a class="toc-dot" href="#telemetry" data-target="telemetry"><span class="d" style="background:#84caff"></span><span class="lbl">5. Check the evidence</span></a>
+<a class="toc-dot" href="#citation-review" data-target="citation-review"><span class="d" style="background:#83e3bc"></span><span class="lbl">6. Citations &amp; dependencies</span></a>
+</aside>
+<article>
+<header class="hero" id="catalog">
+<div class="article-header">
+<p class="eyebrow">A guided walkthrough · Real execution evidence</p>
+<h1>Walk Through a GitHub PR Review with TruvaG3</h1>
+<p class="lede">Give an AI agent a GitHub pull request and ask it to review the code. Follow a real example to see how it investigates a problem and explains its findings.</p>
+<p class="meta">TruvaG3 engineering tutorial · Executions recorded November 24 and 30, 2026 · Updated December 3, 2026</p>
+</div>
+<p>A GitHub pull request, or PR, is a proposed change to a project’s code. Before accepting it, a reviewer checks what the change does and whether it could cause problems. This tutorial follows a TruvaG3 agent doing that work. A user gives it a PR link in chat and asks it to post its findings on GitHub.</p>
+<p>The first example comes from a small application with five products. A program can ask the application for its product list by sending <code>GET /catalog</code>. Before the proposed change, that request returns all five products. The new code returns only three unless the program asks for more. <strong>The request stays the same, but the result changes.</strong></p>
+<p>The project already has an automated test that sends this request and checks that it receives five products. The developer changed the code but left that test expecting five. By reading both files, the agent saw that the new three-product response would fail the test’s check. It reported the mismatch so the developer could decide whether to keep returning all five or update the test to request the remaining products. <a href="#figure-1">Figure 1</a> shows the two pieces of code the agent connected.</p>
+<p>Start with PR #45. Follow the review that posted a comment on GitHub, then compare it with a second run that kept the findings in chat. In <a href="#citation-review">the PR #46 walkthrough</a>, you’ll check a suggested line number against the code and see how the reviewer handles a dependency update.</p>
+<p class="small">The agents ran on a local Kind cluster, which runs Kubernetes on a developer’s machine. You can follow along using the archived screenshots, model calls, and traces. These include the PR #45 records that have since expired on the cluster.</p>
+<div class="shape-legend" aria-label="Diagram symbol key"><span><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/icons/viz-agent.svg" width="30" height="30" alt="">Agent</span><span><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/icons/viz-tool.svg" width="30" height="30" alt="">Tool</span><span><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/icons/viz-document.svg" width="30" height="30" alt="">Source or evidence</span><span><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/icons/viz-shield.svg" width="30" height="30" alt="">Verified check</span><span><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/icons/viz-pr.svg" width="30" height="30" alt="">GitHub PR</span></div>
+<figure id="figure-1" aria-labelledby="figure-1-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/catalog-4150a93173bc.svg" width="920" height="320" aria-label="A changed default breaks an existing expectation" style="aspect-ratio:920/320"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/catalog-4150a93173bc.svg">Open diagram: A changed default breaks an existing expectation</a></object></div><figcaption id="figure-1-caption"><a class="figure-label" href="#figure-1">Figure 1.</a> The new code returns three products, while the existing test expects five. The reviewer found this mismatch by reading the code. Open the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/investigation.json">recorded reads</a> and the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/github.json">published finding</a>.</figcaption></figure>
+</header>
+<section id="investigation">
+<h2>1. Start with the request and understand the roles</h2>
+<p>The user gave DevOps Chat the PR URL and asked it to publish a review:</p>
+<blockquote>Please review https://github.com/truvaagents/retail-order-service/pull/45 and post your findings on the PR. Put findings on the relevant changed lines where possible.</blockquote>
+<p>DevOps Chat is the entry point. It finds the PR reviewer’s <code>review_and_comment_pull_request</code> capability and calls it. A <strong>capability</strong> is a named operation a service offers. Here, its name tells us that this request includes both reviewing and posting.</p>
+<p>Before following the calls, it helps to know the roles in <a href="#figure-2">Figure 2</a>:</p>
+<ul class="tutorial-list">
+<li><strong>DevOps Chat</strong> accepts the user’s request and returns the result.</li>
+<li><strong>The PR review agent</strong> investigates the change and prepares findings. It uses a model to decide what to read next.</li>
+<li><strong>The security review agent</strong> performs a focused security investigation when the reviewer asks for one.</li>
+<li><strong>The GitHub repository tool</strong> reads source files and posts the permitted review. It holds the GitHub credentials used for those operations.</li>
+</ul>
+<p>An agent chooses work; a tool performs a specific operation. The reviewer also receives a <strong>skill</strong>: written instructions for carrying out the review. The framework’s <strong>orchestrator</strong> runs the planned calls and returns their results so the model can decide what to do next.</p>
+<figure id="figure-2" aria-labelledby="figure-2-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/agents-ee9a856ef719.svg" width="920" height="480" aria-label="Agents investigate, source is read at fixed revisions, and the repository tool posts the review" style="aspect-ratio:920/480"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/agents-ee9a856ef719.svg">Open diagram: Agents investigate, source is read at fixed revisions, and the repository tool posts the review</a></object></div><figcaption id="figure-2-caption"><a class="figure-label" href="#figure-2">Figure 2.</a> Agents and tools in the review. Solid arrows show work requests. The dashed arrow supplies skill guidance. This view describes the roles used by the recorded PR #45 runs.</figcaption></figure>
+<p>In the saved Registry Viewer screenshot, <a href="#figure-7">Figure 7</a>, the initial DevOps Chat request is marked <strong>Root</strong>. The PR investigation is a child execution, marked L1. The security investigation sits one level deeper, at L2. An execution is one recorded agent request, with its own plan, calls, and result.</p>
+<p>To inspect the handoff, open <a href="#figure-8">Figure 8</a>. Its Step Details card names the PR reviewer, the operation DevOps Chat called, and the instruction sent to the reviewer. This connects the user’s request to the work that follows.</p>
+</section>
+<section id="decisions">
+<h2>2. Follow the reviewer as it gathers evidence</h2>
+<p>How can the reviewer tell whether the PR introduced a problem? It pins its reads to two commits. The <strong>head</strong> contains the proposed code. The <strong>merge base</strong> is the shared starting point for the comparison. Reading the same file at both commits lets the reviewer see which behavior changed.</p>
+<details><summary>The exact commits used in both recorded reviews</summary><p>Head: <a href="https://github.com/truvaagents/retail-order-service/commit/7af4928ede01b93531d0f84c3ea300d997e340fa"><code>7af4928ede01b93531d0f84c3ea300d997e340fa</code></a><br>Merge base: <a href="https://github.com/truvaagents/retail-order-service/commit/fc24666f9876dcf7e45069c139d7fbacf2724347"><code>fc24666f9876dcf7e45069c139d7fbacf2724347</code></a></p><p>Both runs reviewed PR #45 in <code>truvaagents/retail-order-service</code>.</p></details>
+<p>Now follow the posting run through its three plans. Each plan groups the next set of calls. The model reads their results before planning more work.</p>
+<h3>First, find the code that might be affected</h3>
+<p>The first plan asks the security specialist to review the change, searches for code that calls the catalog API, and lists repository files. These three steps have no dependencies on one another. The reviewer is gathering leads: which code uses this API, and where are its expected behaviors documented?</p>
+<p>This is a useful habit in any code review. A changed function may look reasonable by itself. Its callers can reveal an assumption that the new behavior breaks.</p>
+<h3>Next, read the caller and its expectations</h3>
+<p>The PR diff shows the lines of code being changed. In <code>catalog_search.go</code>, it sets the default page size to three. The second plan checks what that means for a caller. It reads <code>catalog.go</code>, which defines five products, and <code>smoke.mjs</code>, where the existing test expects all five in one response. It also reads <code>SERVICE_CONTRACT.md</code> to check the documented API behavior.</p>
+<p>The security specialist has returned no security findings. The general reviewer still has a compatibility question to resolve: will callers that expect the old response continue to work?</p>
+<h3>Then, check whether the problem existed before the PR</h3>
+<p>The third plan reads the earlier versions of <code>catalog.go</code> and the relevant part of <code>smoke.mjs</code> at the merge base. It confirms that the five-product expectation already existed. It also confirms that another issue, involving the maximum order quantity, was present before this change.</p>
+<p>This comparison gives the reviewer a basis for separating a problem introduced by the PR from an older defect. We will look at both findings next.</p>
+<p class="source-link"><a href="#figure-9">See the investigation’s Step Details cards in Figure 9</a> · <a href="#panel-plans">Read the saved plans and tool results</a></p>
+<details><summary>A closer look at the security specialist’s work</summary><p>The specialist read the catalog implementation, tests, and routing code at the two commits, then followed up with supporting files such as product definitions, HTTP handling, startup code, and the service contract. It recorded 13 steps across four plans.</p><p>Its result reported zero findings and zero coverage gaps within its assigned scope. That report is evidence of what this investigation concluded; it does not establish that the entire application has no security defects. <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/security.json">Read the saved security assessment</a> or inspect <a href="#figure-12">Figure 12</a>.</p><p>A dependency specialist is also available. This PR changed no dependency manifests, such as package or version-list files, so these runs did not call it.</p></details>
+</section>
+<section id="findings">
+<h2>3. Turn the source reads into clear findings</h2>
+<p>A useful finding explains the behavior, points to the source, and tells the author why it matters. Here is how the two findings meet those requirements.</p>
+<h3>Finding one: the new default changes an existing response</h3>
+<p>The old code returned the whole catalog. The new code introduces pagination, which splits the results into smaller pages. It uses <code>defaultCatalogPage = 3</code> when the request does not specify a page size. The smoke test checks that the application’s basic features still work. At <code>smoke.mjs:32</code>, it checks the product count with this assertion:</p>
+<pre class="tutorial-code">assert.equal(catalogue.data.length, 5);</pre>
+<p>Read that line as “the returned catalog must contain five items.” The new default returns three, so this assertion would fail for the five-product catalog. The relevant change is at <code>catalog_search.go:14</code>. That is where the review places its inline comment.</p>
+<p>The author now has a concrete decision to make. Preserving the full-list default would keep existing callers working. Adopting pagination as the default would require callers such as this test to follow subsequent pages.</p>
+<p><strong>The captured evidence is source inspection.</strong> These runs do not contain a test execution proving that the smoke test failed. The reviewer inferred the mismatch from the code it read. You can check the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/investigation.json">saved source excerpts</a>, including the assertion at both commits.</p>
+<h3>Finding two: the order limit rejects a valid boundary value</h3>
+<p>The contract allows an order of exactly 100 units. But the implementation at <code>catalog.go:29</code> rejects quantities that are greater than or equal to the maximum. At a maximum of 100, an order of 100 enters the rejection branch.</p>
+<p>The reviewer found the same comparison in the earlier commit. It therefore identifies this as a pre-existing defect. The distinction matters to the PR author: the earlier commit shows that this PR did not introduce the problem.</p>
+<figure id="figure-3" aria-labelledby="figure-3-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/finding-proof-69da3666db38.svg" width="920" height="350" aria-label="Two findings with different origins and destinations" style="aspect-ratio:920/350"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/finding-proof-69da3666db38.svg">Open diagram: Two findings with different origins and destinations</a></object></div><figcaption id="figure-3-caption"><a class="figure-label" href="#figure-3">Figure 3.</a> Two findings and their evidence. Select either green output to open its GitHub location. The saved <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/devops.json">review receipt</a> records each finding’s origin, quote and destination.</figcaption></figure>
+<p>Use <a href="#figure-3">Figure 3</a> to keep the two evidence paths separate. The pagination finding connects a changed default to an unchanged caller. The quantity finding connects a documented boundary to code that already existed.</p>
+</section>
+<section id="publication">
+<h2>4. Check what actually reached GitHub</h2>
+<p>Once the investigation finishes, the reviewer checks each finding against the source code it read. A separate summary execution turns the verified findings and specialist results into a readable review. In this run, the summary execution made two model calls and no tool calls.</p>
+<p>The repository tool then checks publication policy and the current PR head before posting. The saved GitHub response records what GitHub accepted. This tutorial calls it the <strong>publication receipt</strong>.</p>
+<p>The repository tool sent the <code>COMMENT</code> event. GitHub recorded the review state as <code>COMMENTED</code> and the author as <code>truvaagents-pr-reviewer[bot]</code>. The review body lists both findings. The pagination finding also appears inline at <code>catalog_search.go:14</code>, a line changed by this PR. The quantity-limit finding appears only in the body because this PR didn’t change <code>catalog.go</code>.</p>
+<p><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/post/github.json">Read the saved GitHub receipt</a>. It remains available even if you cannot access the repository. The live links are the <a href="https://github.com/truvaagents/retail-order-service/pull/45#discussion_r4686117387">inline comment</a> and the <a href="https://github.com/truvaagents/retail-order-service/pull/45#pullrequestreview-6046872158">complete review</a>.</p>
+<details><summary>Identifiers for checking the publication record</summary><p>Review ID: <code>6046872158</code><br>Inline comment ID: <code>4686117387</code><br>Reviewed commit: <a href="https://github.com/truvaagents/retail-order-service/commit/7af4928ede01b93531d0f84c3ea300d997e340fa"><code>7af4928ede01b93531d0f84c3ea300d997e340fa</code></a></p></details>
+<h3>Compare this with asking for a draft in chat</h3>
+<p>The other recorded request ended with “Keep the review here in chat.” DevOps Chat called <code>review_pull_request</code>, which returns a draft without writing to GitHub. That run found the same two issues, and its result records <code>post_status: skipped</code>. The posting run records <code>post_status: created</code>.</p>
+<p>These were two fresh investigations of the same commit. <a href="#figure-4">Figure 4</a> shows how the caller’s instruction led to different destinations for the review.</p>
+<figure id="figure-4" aria-labelledby="figure-4-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/publication-flow-e09ea63bd406.svg" width="920" height="430" aria-label="The caller’s instruction controls the review destination" style="aspect-ratio:920/430"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/diagrams/publication-flow-e09ea63bd406.svg">Open diagram: The caller’s instruction controls the review destination</a></object></div><figcaption id="figure-4-caption"><a class="figure-label" href="#figure-4">Figure 4.</a> Chat draft or published GitHub review. The recorded capability and posting receipt explain the different outcomes. Select either output to inspect its saved evidence.</figcaption></figure>
+<p>The engineering lesson is to check both the findings and the publication receipt. The findings explain the source problem. The receipt establishes whether a review was posted, where it appeared, and which commit it reviewed.</p>
+</section>
+<section id="telemetry">
+<h2>5. Verify the review yourself</h2>
+<p>The explorer below lets you follow the saved evidence without recreating the cluster. Start with <strong>Post findings on GitHub</strong>. Follow these checks in order, then switch to <strong>Keep the review in chat</strong> if you want to compare the two runs.</p>
+<ol class="tutorial-list">
+<li><strong>Find the recorded requests.</strong> Open <a href="#figure-7">Figure 7</a> to see both roots and their child executions. This shows which agents took part.</li>
+<li><strong>Inspect the planned work.</strong> Open <a href="#panel-plans">Plans &amp; steps</a> and choose PR investigation. Read a planned instruction, then the saved result beneath it. Check which file was actually read.</li>
+<li><strong>Inspect a model exchange.</strong> In <a href="#panel-models">Model calls</a>, find a PR investigation row and choose “Read full call.” Compare the instructions and evidence sent to the model with its recorded response.</li>
+<li><strong>Follow the timing.</strong> Open <a href="#figure-5">Figure 5</a>. Select a bar to inspect its trace entry and follow the calling operation.</li>
+<li><strong>Check the original exports.</strong> Use <a href="#panel-downloads">Source files</a> for the complete sanitized records, the GitHub receipt, and the manifests that document hashes and redactions.</li>
+</ol>
+<p>Use this explorer to check the PR #45 source reads, the security specialist’s work, and the posted GitHub review. <a href="#citation-review">Section 6</a> adds dependency delegation and citation-correction evidence from PR #46. These captures do not demonstrate webhook admission, test execution, or how consistently the model would reproduce the findings on another run.</p>
+<div class="evidence-workspace">
+<div class="run-toolbar"><div class="filter-field"><label for="run-choice">Recorded run</label><select id="run-choice"><option value="post">Post findings on GitHub</option><option value="draft">Keep the review in chat</option></select></div><p id="run-summary" class="run-summary"></p></div>
+<p id="evidence-status" role="status">Loading saved execution and trace records…</p>
+<details class="run-identifiers"><summary>Request and trace identifiers</summary><p id="trace-identity" class="source"></p><p id="service-counts" class="small"></p></details>
+<div class="evidence-tabs" role="tablist" aria-label="Execution evidence">
+<button class="evidence-tab" id="tab-timeline" role="tab" type="button" aria-controls="panel-timeline" aria-selected="true" tabindex="0">Timing</button>
+<button class="evidence-tab" id="tab-trace" role="tab" type="button" aria-controls="panel-trace" aria-selected="false" tabindex="-1">Trace details</button>
+<button class="evidence-tab" id="tab-models" role="tab" type="button" aria-controls="panel-models" aria-selected="false" tabindex="-1">Model calls</button>
+<button class="evidence-tab" id="tab-plans" role="tab" type="button" aria-controls="panel-plans" aria-selected="false" tabindex="-1">Plans &amp; steps</button>
+<button class="evidence-tab" id="tab-screenshots" role="tab" type="button" aria-controls="panel-screenshots" aria-selected="false" tabindex="-1">Screenshots</button>
+<button class="evidence-tab" id="tab-downloads" role="tab" type="button" aria-controls="panel-downloads" aria-selected="false" tabindex="-1">Source files</button>
+</div>
+<div id="panel-timeline" class="evidence-panel" role="tabpanel" aria-labelledby="tab-timeline" tabindex="0"><h3>Read the timing diagram</h3>
+<p>A <strong>trace</strong> follows a request across services. Jaeger is the tracing system used here. Each timed operation is called a <strong>span</strong>: it records when the operation started, how long it took, and which operation called it.</p><p>Read the bars from left to right. The security investigation happens inside the longer PR investigation, so those bars overlap. Adding their durations would count some time twice. The final summary follows the investigation, and the GitHub posting operation takes about 2.47 seconds in the posting run.</p>
+<p>Select a bar to open its saved trace entry. The posting run has 322 spans and the chat draft has 302. A call can create spans at both the caller and the receiving service, so these counts are not counts of model calls. Neither trace has spans marked as errors; the review can still find defects in the source code.</p>
+<figure class="timing-figure" aria-labelledby="trace-caption"><div id="trace-overview" class="diagram"></div><figcaption id="trace-caption"></figcaption></figure>
+<p class="small">Compare the main DevOps span with the execution list in <a href="#figure-7">Figure 7</a>. Both show 165.34 seconds for the posting run and 136.47 seconds for the draft. The detail view also counts a model call that extracts lessons after the chat response. For the posting run, that call took 4.22 seconds and the detail view shows 169.56 seconds. For the draft, it took 4.42 seconds and the detail view shows 140.89 seconds. Each follow-up call has its own trace ID.</p>
+</div>
+<div id="panel-trace" class="evidence-panel" role="tabpanel" aria-labelledby="tab-trace" tabindex="0" hidden><h3>Follow an operation to its caller</h3>
+<p>Choose <strong>who did the work</strong> and <strong>what they were doing</strong> to explore the recorded review. For example, select “GitHub repository tool” and “Reading or searching source” to see its source-reading requests. Choose “Posting the GitHub review” to find the posting request.</p>
+<div class="controls trace-filters">
+<div class="filter-field"><label for="trace-service">Who did the work?</label><select id="trace-service" aria-describedby="trace-component-help"><option value="">All components</option></select><span id="trace-component-help" class="small">The agents and tool shown in the architecture diagram.</span></div>
+<div class="filter-field"><label for="trace-activity">What were they doing?</label><select id="trace-activity" aria-describedby="trace-activity-help"><option value="">All recorded activities</option></select><span id="trace-activity-help" class="small">Choose an activity from this run. Counts show matching trace entries.</span></div>
+<label class="error-filter"><input id="trace-errors" type="checkbox"> Only entries marked as errors</label>
+</div>
+<details class="viewer-help"><summary>How to read a trace entry</summary><p class="small">Activity names describe groups of recorded operations. Open an entry for its original Jaeger operation name, identifiers, tags and events. “Show the calling operation” follows its parent and clears the filters.</p></details>
+<p id="span-count" class="small" aria-live="polite"></p>
+<div id="span-list" class="trace-list" role="region" aria-label="Jaeger span records" tabindex="0"></div>
+<p><a id="trace-download">Download the trace export</a> · <a id="trace-manifest">Inspect its manifest</a></p>
+</div>
+<div id="panel-models" class="evidence-panel" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden><h3>Read what was sent to the model</h3>
+<p>A <strong>model call</strong> is one request to a language model and its response. An agent can make several calls while deciding what to do, reading results, and writing its answer. The table below shows the calls recorded across the selected run’s four agent executions.</p><p>For a useful first check, find a PR investigation row and choose “Read full call.” The <code>system_prompt</code> contains instructions for the model. The <code>prompt</code> contains the input for that call, and <code>response</code> contains the recorded answer. The fields shown depend on what was recorded for that call.</p><details class="viewer-help"><summary>Models and call counts in these runs</summary><p>Each run has 21 debug entries. One records conversation-history preparation with zero tokens. The remaining 20 entries record model calls, including planning, skill selection, summaries, and knowledge extraction. The PR reviewer and security specialist used <code>gpt-6.1-sol</code>. DevOps Chat also used <code>gpt-6-luna</code> for supporting work.</p></details>
+<p id="model-totals"></p>
+<div id="model-call-details"><h4 id="model-call-heading">Recorded model calls</h4><p class="small" id="model-scroll-help">Scroll within the table for more calls. On narrow screens, scroll sideways to reach the source evidence.</p><div class="scroll" role="region" aria-labelledby="model-call-heading" aria-describedby="model-scroll-help" tabindex="0"><table class="table"><thead><tr><th scope="col">Execution / purpose</th><th scope="col">Model</th><th scope="col">Input / output tokens</th><th scope="col">Seconds</th><th scope="col">Trace</th><th scope="col">Source evidence</th></tr></thead><tbody id="model-calls"></tbody></table></div></div>
+<p>To check the source of a row, open its “Execution JSON” link. A path such as <code>/llm_interactions/1</code> points to the second entry in that file’s interaction list; the index starts at zero. This lets you connect the table to the saved record. Sensitive string replacements are marked and documented in the bundle manifest.</p>
+<details id="raw-call-panel" hidden><summary>Full recorded model exchange</summary><p id="raw-call-location" class="source">Select a call from the table above.</p><pre id="raw-call-content" tabindex="0">The selected call will appear here.</pre><a id="raw-call-download">Download its complete execution JSON</a></details>
+<p><strong>Tokens</strong> are the chunks of text the model processes. Input counts include context sent again in later calls, so the total does not measure unique source code read. The plan and trace viewers use smaller exports for loading speed; “Source files” provides the complete records with the documented sensitive strings removed.</p>
+</div>
+<div id="panel-plans" class="evidence-panel" role="tabpanel" aria-labelledby="tab-plans" tabindex="0" hidden><h3>Follow the recorded plans</h3><div class="controls"><div class="filter-field"><label for="execution-choice">Execution</label><select id="execution-choice"><option value="investigation">PR investigation</option><option value="security">Security specialist</option><option value="summary">Final summary</option><option value="devops">DevOps Chat</option></select></div></div>
+<p class="small">Start with PR investigation. Open a plan to see why the model chose its next steps. Under each step, read the instruction and then the saved result. A successful file read establishes what evidence was returned; you still need to assess the conclusion drawn from it.</p>
+<div id="plan-explorer" role="region" aria-label="Recorded plans and step evidence" tabindex="0" aria-live="polite"></div>
+</div>
+<div id="panel-screenshots" class="evidence-panel" role="tabpanel" aria-labelledby="tab-screenshots" tabindex="0" hidden><h3>Registry Viewer captures</h3>
+<p>Start with the execution list to see how the requests relate to each other. Then choose a Step Details view to inspect a call, or a Full Flow view to see the execution graph. These are saved screenshots from the local Registry Viewer. Open an original image to read it at full resolution.</p>
+<div class="controls"><div class="filter-field"><label for="screenshot-choice">Captured view</label><select id="screenshot-choice">
+<option value="execution-list">Execution list · Both review runs</option>
+<option value="investigation-steps">PR investigation · Step Details</option>
+<option value="devops-steps" hidden disabled>DevOps Chat · Step Details</option>
+<option value="devops-full-flow">DevOps Chat · Full Flow</option>
+<option value="investigation-full-flow">PR investigation · Full Flow</option>
+<option value="security-full-flow">Security specialist · Full Flow</option>
+</select></div></div>
+<figure class="screenshot-preview" aria-labelledby="screenshot-caption"><a id="screenshot-link" target="_blank" rel="noopener"><img id="screenshot-image" alt="Registry Viewer capture"></a><figcaption id="screenshot-caption"></figcaption></figure>
+<p><a id="screenshot-original" target="_blank" rel="noopener">Open original screenshot ↗</a> · <a id="screenshot-provenance">Capture provenance and checksums</a></p></div>
+<div id="panel-downloads" class="evidence-panel" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden><h3>Audit the source records</h3>
+<p><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/manifest.json">Complete bundle manifest, source hashes and redaction locations</a> · <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/sensitivity-review.json">Sensitivity review and scanner findings</a></p>
+<div id="raw-downloads" class="evidence-list"></div>
+<p class="small">Use the complete execution files to inspect model prompts, responses, and tool results. Use the Jaeger export to inspect timing and parent-child relationships. The GitHub receipt records publication. The manifest lists file hashes and the locations of redacted strings, including internal hostnames and private IP addresses. The sensitivity-review file explains the scan findings and their disposition.</p>
+<details><summary>How to check the archived evidence</summary><p>The original live records have expired. Use these downloads to inspect the historical run. Each request ID identifies an agent execution; its trace ID connects it to the saved timing records.</p><p>A manifest is a file inventory. Its SHA-256 hashes act as fingerprints: comparing a downloaded file with its listed hash checks whether its bytes match the preserved copy. The redaction list identifies where sensitive strings were replaced. These checks establish file integrity, not an independent attestation of the original service or a guarantee of repeatable model behavior.</p></details>
+
+<details class="viewer-help"><summary>Compact datasets used by this page</summary><div id="compact-downloads" class="evidence-list"></div></details>
+<p class="small">The saved parent-child lookup returned four agent execution records for each root request. Its search of recent history was marked partial, so it does not establish a complete inventory of everything that ran in the cluster.</p></div>
+<noscript><p>Enable JavaScript to explore the records, or <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/manifest.json">open the complete evidence manifest</a>.</p></noscript>
+</div>
+</section>
+
+<section id="citation-review">
+<h2>6. Check a source citation and review a dependency change</h2>
+<p>Now let’s apply the same approach to <a href="https://github.com/truvaagents/retail-order-service/pull/46">PR #46</a>. This November 30 run shows how the reviewer checks the model’s proposed line numbers and how the dependency specialist compares package versions across commits.</p>
+<p>The change makes a promotion code part of a checkout request’s identity. That matters when a client retries an order: changing the promotion should not silently reuse an earlier result. The PR also updates two dependency versions. The caller asked for correctness, source security, and dependency review, with the result <strong>kept in chat</strong>. The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/final-chat.txt">saved final answer</a> confirms that publication was skipped.</p>
+<p class="small">The screenshots and downloads in this section come from the November 30 review of PR #46. They were archived on December 1, 2026.</p>
+
+<h3>First, check the citation before trusting the location</h3>
+<p>Suppose a customer orders exactly 10 items. The contract says the first volume discount starts at 10, but the code checks whether the quantity is <em>greater than</em> 10. The model spotted the problem and cited <code>pricing.go:41</code>. The PR reviewer’s validation code found the quoted condition one line earlier in the reviewed commit and corrected the citation to <code>pricing.go:40</code>. The same condition was present at the merge base, so the final draft marked the finding as pre-existing.</p>
+<figure id="figure-17" class="" aria-labelledby="figure-17-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/citation-verification.svg" width="920" height="320" aria-label="A proposed citation at pricing.go line 41 is corrected to line 40" style="aspect-ratio:920/320"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/citation-verification.svg">Open diagram</a></object></div><figcaption id="figure-17-caption"><a class="figure-label" href="#figure-17">Figure 17.</a> The model and the final draft quote the same condition. Follow the arrows to see where the line number changed. <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/citation-comparison.json">Compare the proposed and accepted records</a>.</figcaption></figure>
+<details><summary>Trace the correction from the model’s proposal to the final draft</summary>
+<ol class="tutorial-list">
+<li>Open the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">investigation JSON</a>. At <code>/llm_interactions/3/response</code>, parse the response string as JSON to see the model’s proposed findings.</li>
+<li>In the same file, compare the <code>pricing.go</code> reads at <code>/result/steps/5</code> (head) and <code>/result/steps/8</code> (merge base). Look for the comparison with <code>tier.MinimumQuantity</code>.</li>
+<li>Open the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">DevOps JSON</a>. Parse the response string at <code>/result/steps/0/response</code> and look under <code>/data/result/findings</code> for the line number returned to the caller.</li>
+</ol></details>
+<p>Read the next table across to compare each proposed line with the one in the final draft. The reviewer corrected four line numbers and confirmed the fifth. It verified the locations by reading source code. The application’s tests were not run during this review.</p>
+<div class="scroll" role="region" aria-label="Proposed and verified source locations" tabindex="0"><table class="table"><thead><tr><th scope="col">File</th><th scope="col">Model’s line</th><th scope="col">Line in final draft</th><th scope="col">Recorded outcome</th></tr></thead><tbody><tr><td><code>pricing.go</code></td><td>41</td><td>40</td><td>Corrected; verified, pre-existing</td></tr><tr><td><code>pricing.go</code></td><td>34</td><td>33</td><td>Corrected; verified, pre-existing</td></tr><tr><td><code>pricing.go</code></td><td>53</td><td>52</td><td>Corrected; verified, pre-existing</td></tr><tr><td><code>pricing.go</code></td><td>57</td><td>56</td><td>Corrected; verified, pre-existing</td></tr><tr><td><code>catalog.go</code></td><td>29</td><td>29</td><td>Unchanged; verified, pre-existing</td></tr></tbody></table></div>
+
+<h3>Next, separate dependency changes from existing advisories</h3>
+<p>Start with <code>go.mod</code>, the file that lists required Go modules and their versions. Comparing the two commits shows two upgrades. Go-redis moved from <code>v9.22.0</code> to <code>v9.23.0</code>, and atomic moved from <code>v1.11.0</code> to <code>v1.12.0</code>. The specialist also checked for published security advisories. All <strong>18 advisory matches</strong> were already present at the merge base.</p>
+<p>Open the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency.json">dependency execution</a> for its plans, manifest reads, advisory-tool responses, and three model calls. The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/review-receipt.json">extracted review receipt</a> contains the combined dependency report under <code>/result/dependency_reports/0</code>, including advisory identifiers, checked components, timestamps, and both comparison sides. The extraction points back to the original DevOps response.</p>
+<p>Read those results within the scope of the check. The specialist used the versions listed in <code>go.mod</code> and the minimum Go version declared there. It did not build the application, check whether it calls the affected code, or verify that the module files were tidy. For the source review, the final draft reported five verified pre-existing findings. It reported no defects introduced by this PR.</p>
+
+<h3>Follow the handoffs and timing</h3>
+<p>There are five retained executions: DevOps Chat, the PR investigation, security review, dependency review, and the final summary. All five report success, with no failed recorded steps. The six services in Jaeger include the two tools used by those agents. Tools contribute spans without becoming separate agent executions.</p>
+<figure id="figure-18" class="" aria-labelledby="figure-18-caption"><div class="diagram"><object class="article-diagram" type="image/svg+xml" data="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/execution-timeline.svg" width="920" height="410" aria-label="Five PR 46 orchestration spans placed on their recorded time axis" style="aspect-ratio:920/410"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/execution-timeline.svg">Open diagram</a></object></div><figcaption id="figure-18-caption"><a class="figure-label" href="#figure-18">Figure 18.</a> Five selected orchestration spans from the full trace. <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/timeline-index.json">Exact span IDs, JSON pointers and timings</a> make the illustration reproducible.</figcaption></figure>
+<p>The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/trace.json">complete Jaeger export</a> has <strong>435 spans across six services</strong>, covering <strong>217.62 seconds</strong>, with no spans tagged <code>error=true</code>. Several spans can describe different parts of a single call. As in PR #45, the Registry Viewer detail covers a longer interval. Its <strong>224.414 seconds</strong> include a knowledge-extraction call that ran for about 6.8 seconds after the chat response. See the <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/run-summary.json">derived run summary</a> for both values and service counts.</p>
+<figure id="figure-19" class="screenshot-preview" aria-labelledby="figure-19-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/registry-execution-list.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/registry-execution-list.png" alt="Registry Viewer left panel showing the selected PR 46 root and its four related executions" loading="lazy"></a><figcaption id="figure-19-caption"><a class="figure-label" href="#figure-19">Figure 19.</a> The actual execution list in Flat mode. Root marks the chat request; L1 and L2 show nesting. The capture is cropped after this run’s five records. Open the image to read the identifiers.</figcaption></figure>
+<figure id="figure-20" class="screenshot-preview" aria-labelledby="figure-20-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation-step-details.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation-step-details.png" alt="Two complete Step Details cards delegating security review and dependency review" loading="lazy"></a><figcaption id="figure-20-caption"><a class="figure-label" href="#figure-20">Figure 20.</a> The PR investigation delegates to both specialists. These are direct Registry Viewer cards, not a reconstruction of the handoffs.</figcaption></figure>
+<details class="pr46-captures"><summary>More captured views: request, dependency reads, DAG and Jaeger</summary>
+<figure id="figure-21" class="screenshot-preview" aria-labelledby="figure-21-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops-step-details.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops-step-details.png" alt="DevOps Step Details card with the full draft-only review instruction" loading="lazy"></a><figcaption id="figure-21-caption"><a class="figure-label" href="#figure-21">Figure 21.</a> The caller’s review scope and draft-only instruction, expanded in the live viewer.</figcaption></figure>
+<figure id="figure-22" class="screenshot-preview" aria-labelledby="figure-22-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency-step-details.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency-step-details.png" alt="Dependency review Step Details showing repository inventory and a manifest read" loading="lazy"></a><figcaption id="figure-22-caption"><a class="figure-label" href="#figure-22">Figure 22.</a> The first few dependency-review steps in Registry Viewer. The saved execution JSON contains all six steps.</figcaption></figure>
+<figure id="figure-23" class="screenshot-preview" aria-labelledby="figure-23-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation-dag.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation-dag.png" alt="Full Flow overview of the PR investigation" loading="lazy"></a><figcaption id="figure-23-caption"><a class="figure-label" href="#figure-23">Figure 23.</a> The investigation’s three rounds of planning and execution, shown with the viewer’s Fit control. Open the execution JSON to read each instruction and its full response.</figcaption></figure>
+<figure id="figure-24" class="screenshot-preview" aria-labelledby="figure-24-caption"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/jaeger-trace.png" target="_blank" rel="noopener"><img src="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/jaeger-trace.png" alt="Jaeger trace timeline with 435 spans and six services" loading="lazy"></a><figcaption id="figure-24-caption"><a class="figure-label" href="#figure-24">Figure 24.</a> The live Jaeger timeline at capture time. The screenshot shows its initial viewport; the JSON contains all 435 spans. The displayed start time uses America/Chicago.</figcaption></figure>
+</details>
+
+<h3>Read the model exchange behind a finding</h3>
+<p>To see where the line number in Figure 17 came from, expand the model-call table. Find the PR investigation row labeled “Synthesize the findings” and choose “Read full call.” Search the response for <code>tier.MinimumQuantity</code> to find the proposed citation.</p>
+<p>The five execution files retain <strong>25 model calls</strong>: 9 for DevOps Chat, 4 for investigation, 7 for security, 3 for dependencies, and 2 for the final summary. There are 26 interaction entries in total. The extra entry is a history-preparation logic record with no model or tokens; the viewer’s interaction total includes it. The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/model-call-index.json">call index</a> preserves this distinction.</p>
+<details><summary>Find the knowledge-extraction call in the trace</summary><p>The DevOps record gives the duration of that knowledge-extraction call as 6.799 seconds. It has its own <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/followup-trace.json">seven-span follow-up trace</a>, <code>b8b014262ead26793066daf5a25bf2a3</code>, whose root operation is <code>pipeline.hook.async.knowledge-extraction</code>. Its model exchange is <code>/llm_interactions/9</code> in the DevOps JSON. This follow-up is included in the total of 25 model calls. Its timing is recorded in a separate trace.</p></details>
+<details id="pr46-model-evidence"><summary>Inspect all 25 model calls, prompts and responses</summary>
+<p class="small" id="pr46-call-help">Scroll within this half-page table. Each JSON pointer identifies an entry in the linked execution file. “Read full call” loads its complete sanitized exchange below the table.</p>
+<div class="scroll" role="region" aria-label="PR 46 recorded model calls" aria-describedby="pr46-call-help" tabindex="0"><table class="table"><thead><tr><th scope="col">Execution / purpose</th><th scope="col">Model</th><th scope="col">Input / output tokens</th><th scope="col">Seconds</th><th scope="col">Source evidence</th></tr></thead><tbody><tr><td>DevOps Chat<br><span class="small">Prepare activity context</span></td><td><code>gpt-6-luna</code></td><td>1,158 / 603</td><td>4.46</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/1</code><br><button type="button" class="pr46-call" data-role="devops" data-index="1">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Choose review guidance</span></td><td><code>gpt-6-luna</code></td><td>1,151 / 280</td><td>3.07</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/2</code><br><button type="button" class="pr46-call" data-role="devops" data-index="2">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Choose guidance resources</span></td><td><code>gpt-6-luna</code></td><td>1,196 / 171</td><td>1.89</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/3</code><br><button type="button" class="pr46-call" data-role="devops" data-index="3">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Choose capabilities</span></td><td><code>gpt-6.1-sol</code></td><td>8,724 / 75</td><td>2.66</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/4</code><br><button type="button" class="pr46-call" data-role="devops" data-index="4">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Plan the work</span></td><td><code>gpt-6.1-sol</code></td><td>7,146 / 334</td><td>6.55</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/5</code><br><button type="button" class="pr46-call" data-role="devops" data-index="5">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Summarize progress</span></td><td><code>gpt-6-luna</code></td><td>2,525 / 369</td><td>4.42</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/6</code><br><button type="button" class="pr46-call" data-role="devops" data-index="6">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Choose guidance resources</span></td><td><code>gpt-6-luna</code></td><td>1,326 / 338</td><td>4.63</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/7</code><br><button type="button" class="pr46-call" data-role="devops" data-index="7">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Write the chat response</span></td><td><code>gpt-6.1-sol</code></td><td>25,131 / 2,276</td><td>40.20</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/8</code><br><button type="button" class="pr46-call" data-role="devops" data-index="8">Read full call</button></td></tr>
+<tr><td>DevOps Chat<br><span class="small">Extract reusable knowledge</span></td><td><code>gpt-6.1-sol</code></td><td>987 / 252</td><td>6.80</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">Execution JSON</a><br><code>/llm_interactions/9</code><br><button type="button" class="pr46-call" data-role="devops" data-index="9">Read full call</button></td></tr>
+<tr><td>PR investigation<br><span class="small">Plan the work</span></td><td><code>gpt-6.1-sol</code></td><td>35,490 / 537</td><td>9.91</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">Execution JSON</a><br><code>/llm_interactions/0</code><br><button type="button" class="pr46-call" data-role="investigation" data-index="0">Read full call</button></td></tr>
+<tr><td>PR investigation<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>58,660 / 784</td><td>13.97</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">Execution JSON</a><br><code>/llm_interactions/1</code><br><button type="button" class="pr46-call" data-role="investigation" data-index="1">Read full call</button></td></tr>
+<tr><td>PR investigation<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>64,219 / 561</td><td>10.60</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">Execution JSON</a><br><code>/llm_interactions/2</code><br><button type="button" class="pr46-call" data-role="investigation" data-index="2">Read full call</button></td></tr>
+<tr><td>PR investigation<br><span class="small">Synthesize the findings</span></td><td><code>gpt-6.1-sol</code></td><td>74,869 / 1,357</td><td>24.42</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">Execution JSON</a><br><code>/llm_interactions/3</code><br><button type="button" class="pr46-call" data-role="investigation" data-index="3">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Plan the work</span></td><td><code>gpt-6.1-sol</code></td><td>8,728 / 829</td><td>14.89</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/0</code><br><button type="button" class="pr46-call" data-role="security" data-index="0">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>24,983 / 670</td><td>15.42</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/1</code><br><button type="button" class="pr46-call" data-role="security" data-index="1">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>25,872 / 617</td><td>11.09</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/2</code><br><button type="button" class="pr46-call" data-role="security" data-index="2">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>28,086 / 378</td><td>10.06</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/3</code><br><button type="button" class="pr46-call" data-role="security" data-index="3">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>28,399 / 320</td><td>6.66</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/4</code><br><button type="button" class="pr46-call" data-role="security" data-index="4">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Finish gathering evidence</span></td><td><code>gpt-6.1-sol</code></td><td>30,029 / 40</td><td>2.33</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/5</code><br><button type="button" class="pr46-call" data-role="security" data-index="5">Read full call</button></td></tr>
+<tr><td>Security review<br><span class="small">Synthesize the findings</span></td><td><code>gpt-6.1-sol</code></td><td>28,205 / 112</td><td>4.97</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Execution JSON</a><br><code>/llm_interactions/6</code><br><button type="button" class="pr46-call" data-role="security" data-index="6">Read full call</button></td></tr>
+<tr><td>Dependency review<br><span class="small">Plan the work</span></td><td><code>gpt-6.1-sol</code></td><td>4,944 / 321</td><td>6.33</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency.json">Execution JSON</a><br><code>/llm_interactions/0</code><br><button type="button" class="pr46-call" data-role="dependency" data-index="0">Read full call</button></td></tr>
+<tr><td>Dependency review<br><span class="small">Plan follow-up reads</span></td><td><code>gpt-6.1-sol</code></td><td>7,834 / 732</td><td>12.56</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency.json">Execution JSON</a><br><code>/llm_interactions/1</code><br><button type="button" class="pr46-call" data-role="dependency" data-index="1">Read full call</button></td></tr>
+<tr><td>Dependency review<br><span class="small">Synthesize the findings</span></td><td><code>gpt-6.1-sol</code></td><td>18,089 / 375</td><td>10.74</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency.json">Execution JSON</a><br><code>/llm_interactions/2</code><br><button type="button" class="pr46-call" data-role="dependency" data-index="2">Read full call</button></td></tr>
+<tr><td>Final summary<br><span class="small">Confirm no tool calls are needed</span></td><td><code>gpt-6.1-sol</code></td><td>11,274 / 20</td><td>1.81</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/summary.json">Execution JSON</a><br><code>/llm_interactions/0</code><br><button type="button" class="pr46-call" data-role="summary" data-index="0">Read full call</button></td></tr>
+<tr><td>Final summary<br><span class="small">Synthesize the findings</span></td><td><code>gpt-6.1-sol</code></td><td>7,243 / 194</td><td>6.66</td><td><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/summary.json">Execution JSON</a><br><code>/llm_interactions/1</code><br><button type="button" class="pr46-call" data-role="summary" data-index="1">Read full call</button></td></tr>
+</tbody></table></div>
+<div id="pr46-call-detail" hidden><p id="pr46-call-location" class="source"></p><pre id="pr46-call-content" tabindex="0" aria-live="polite"></pre></div>
+</details>
+
+<h3>Check a downloaded record against the archive</h3>
+<p>The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/manifest-v2.json">PR #46 archive manifest</a> lists where each source record came from, when it was captured, and where sensitive text was replaced. To check a download, compare its SHA-256 hash with the hash listed for the exported file. The <a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/sensitivity-review-v2.json">sensitivity review</a> explains which credential checks ran and how each scanner finding was assessed.</p>
+<div class="evidence-list"><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/devops.json">DevOps Chat · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/investigation.json">PR investigation · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/security.json">Security review · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/dependency.json">Dependency review · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/summary.json">Final summary · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/lineage.json">Parent-child lookup · JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/trace.json">Jaeger · full JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/final-chat.txt">Final chat answer · text</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/citation-comparison.json">Citation comparison · JSON</a><a href="https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/manifest-v2.json">Archive inventory and hashes · JSON</a></div>
+<details><summary>Identifiers and archive coverage</summary>
+<p class="source">Root request: orch-1796069848322752823<br>Trace: 3538fef7ccf62aab5245fc9c00197d1c<br>Head: <a href="https://github.com/truvaagents/retail-order-service/commit/47d6af3a0fd5b3485753737d50163292534192eb"><code>47d6af3a0fd5b3485753737d50163292534192eb</code></a><br>Merge base: <a href="https://github.com/truvaagents/retail-order-service/commit/fc24666f9876dcf7e45069c139d7fbacf2724347"><code>fc24666f9876dcf7e45069c139d7fbacf2724347</code></a></p>
+<p>The lineage response reports <code>partial=true</code> and <code>index_incomplete=true</code>, with reason <code>recent_index_limit</code>. The five exported execution IDs match all five orchestration request IDs present in the saved trace. This cross-check supports the observed execution family; it does not establish a complete inventory beyond the returned records.</p>
+<p>The archive supports this single observed run. It does not measure repeatability across models or prompts. Hashes verify that downloaded bytes match the archive; they do not independently attest to what originally ran. PR #46 stayed in chat, so it adds no GitHub publication receipt to the PR #45 example.</p>
+</details>
+</section>
+
+</article>
+<script src="/assets/js/toc-rail.js"></script>
+<script>
+const evidenceBase = 'https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/';
+const rawEvidenceBase = 'https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/audit-v1/';
+const componentNames = {
+  'devops-chat-agent': 'DevOps Chat',
+  'github-pr-review-agent': 'PR reviewer',
+  'security-review-agent': 'Security specialist',
+  'github-repository-tool': 'GitHub repository tool'
+};
+const activities = [
+  {id:'source', label:'Reading or searching source', pattern:/\/(get_pull_request_changes|list_repository_files|read_repository_file|read_repository_file_range|search_repository_text)$/},
+  {id:'security', label:'Security review request', pattern:/\/review_pull_request_security$/},
+  {id:'publication', label:'Posting the GitHub review', pattern:/\/create_pull_request_review$/},
+  {id:'context', label:'Checking access and comments', pattern:/\/(list_repository_profiles|list_pull_request_comments)$/},
+  {id:'models', label:'Model calls and prompts', pattern:/^(ai\.|prompt-builder\.)/},
+  {id:'skills', label:'Loading review instructions', pattern:/^(orchestrator\.skills\.|skills\.)/},
+  {id:'memory', label:'Memory and conversation', pattern:/^(conversation_history\.|orchestrator\.(activity_compaction|event_summarization))|memory|knowledge-extraction|activity-/},
+  {id:'planning', label:'Planning and running steps', pattern:/^(review\.|orchestrator\.)|\/review_(and_comment_)?pull_request$|\/chat\/stream$/},
+  {id:'checks', label:'Applying review checks', pattern:/^pipeline\.hook\./},
+  {id:'network', label:'Sending HTTP requests', pattern:/^HTTP /}
+];
+function activityFor(span) {
+  return activities.find(activity=>activity.pattern.test(span.operationName)) ||
+    {id:'other', label:'Other recorded activity'};
+}
+function componentName(service) {
+  return componentNames[service] || service;
+}
+function refreshActivities() {
+  const component = byId('trace-service').value;
+  const previous = byId('trace-activity').value;
+  const counts = new Map();
+  for (const span of current.spans) {
+    if (component && current.trace.processes[span.processID].serviceName !== component) continue;
+    const activity = activityFor(span);
+    const entry = counts.get(activity.id) || {...activity, count:0};
+    entry.count++;
+    counts.set(activity.id,entry);
+  }
+  const options = [...counts.values()].sort((a,b)=>a.label.localeCompare(b.label));
+  byId('trace-activity').replaceChildren(new Option('All recorded activities',''),...options.map(activity=>new Option(activity.label+' ('+activity.count+')',activity.id)));
+  if (counts.has(previous)) byId('trace-activity').value = previous;
+}
+const roles = ['devops', 'investigation', 'security', 'summary'];
+const roleNames = {devops:'DevOps Chat', investigation:'PR investigation', security:'Security specialist', summary:'Final summary'};
+const byId = id => document.getElementById(id);
+const make = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+};
+let current;
+let loadVersion = 0;
+
+function hasError(span) {
+  return span.tags.some(tag =>
+    (tag.key === 'error' && (tag.value === true || tag.value === 'true')) ||
+    (tag.key === 'otel.status_code' && tag.value === 'ERROR'));
+}
+
+function renderPlans() {
+  const role = byId('execution-choice').value;
+  const execution = current.executions[role];
+  const host = byId('plan-explorer');
+  host.replaceChildren(make('p', execution.request_id, 'source'));
+  for (const [index, plan] of execution.plans.entries()) {
+    const box = make('details');
+    box.open = index === 0;
+    box.append(make('summary', 'Plan ' + (index + 1) + ' · ' + plan.steps.length + ' steps'));
+    if (plan.continuation_note) box.append(make('blockquote', plan.continuation_note));
+    for (const step of plan.steps) {
+      const result = execution.steps.find(item => item.step_id === step.step_id);
+      box.append(make('h3', step.step_id + ' · ' + step.agent_name));
+      box.append(make('p', step.instruction));
+      if (result) {
+        box.append(make('pre', JSON.stringify(result, null, 2)));
+      }
+    }
+    if (!plan.steps.length) box.append(make('p', 'This plan contains no tool steps.'));
+    host.append(box);
+  }
+  const link = make('a', 'Download this execution record');
+  link.href = current.base + role + '.json';
+  host.append(link);
+}
+
+function svgElement(name, attrs, text) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderOverview() {
+  const svg = svgElement('svg', {viewBox:'0 0 920 330', role:'img', 'aria-labelledby':'trace-overview-title'});
+  svg.append(svgElement('title', {id:'trace-overview-title'}, 'Selected Jaeger spans on a shared time axis'));
+  const service = span => current.trace.processes[span.processID].serviceName;
+  const all = current.spans;
+  const summarySpans = all.filter(s => service(s) === 'github-pr-review-agent' && s.operationName === 'orchestrator.process_request');
+  const rows = [
+    ['DevOps orchestration', all.find(s => s.operationName === 'orchestrator.process_request_streaming')],
+    ['PR investigation', summarySpans[0]],
+    ['Security investigation', all.find(s => service(s) === 'security-review-agent' && s.operationName === 'orchestrator.process_request')],
+    ['Final summary', summarySpans[1]],
+    ['GitHub publication', all.find(s => s.operationName === 'HTTP POST /api/capabilities/create_pull_request_review')]
+  ];
+  for (let tick = 0; tick <= 4; tick++) {
+    const x = 260 + tick * 140;
+    svg.append(svgElement('path', {d:'M' + x + ' 44 V278', class:'viz-separator'}));
+    svg.append(svgElement('text', {x, y:28, class:'viz-note', 'text-anchor':'middle'}, (current.duration * tick / 4 / 1e6).toFixed(0) + 's'));
+  }
+  rows.forEach(([label, span], index) => {
+    const y = 69 + index * 45;
+    svg.append(svgElement('text', {x:16,y:y+4,class:'viz-label'}, label));
+    if (!span) {
+      svg.append(svgElement('text', {x:270,y:y+4,class:'viz-note'}, 'Publication skipped in this run'));
+      return;
+    }
+    const x = 260 + (span.startTime-current.start)/current.duration*560;
+    const width = Math.max(3, span.duration/current.duration*560);
+    const group = svgElement('a', {href:'#span-'+span.spanID,'aria-label':'Inspect '+label});
+    group.addEventListener('click', event => {event.preventDefault(); focusSpan(span.spanID);});
+    group.append(svgElement('rect', {x,y:y-10,width,height:15,rx:3,fill:index===2?'#c9b4ff':'#84caff'}));
+    group.append(svgElement('title', {}, label+' · '+(span.duration/1e6).toFixed(2)+' seconds'));
+    svg.append(group);
+    svg.append(svgElement('text', {x:900,y:y+4,class:'viz-note','text-anchor':'end'}, (span.duration/1e6).toFixed(2)+'s'));
+  });
+  svg.append(svgElement('text', {x:16,y:315,class:'viz-note'}, 'Times are relative to the earliest captured span. Select a bar to inspect its record.'));
+  byId('trace-overview').replaceChildren(svg);
+  setFigureCaption('trace-caption', byId('run-choice').value === 'post' ? '5' : '6');
+}
+
+function focusSpan(id) {
+  showEvidenceTab('trace');
+  byId('trace-service').value = '';
+  byId('trace-activity').value = '';
+  refreshActivities();
+  byId('trace-errors').checked = false;
+  renderSpans();
+  const row = byId('span-'+id);
+  if (row) {
+    row.open = true;
+    row.scrollIntoView({block:'center'});
+    row.querySelector('summary').focus();
+  }
+}
+
+function renderSpans() {
+  const serviceFilter = byId('trace-service').value;
+  const activityFilter = byId('trace-activity').value;
+  const errorsOnly = byId('trace-errors').checked;
+  const selected = current.spans.filter(span =>
+    (!serviceFilter || current.trace.processes[span.processID].serviceName === serviceFilter) &&
+    (!activityFilter || activityFor(span).id === activityFilter) &&
+    (!errorsOnly || hasError(span)));
+  byId('span-count').textContent = selected.length + ' of ' + current.spans.length + ' trace entries · ' + current.spans.filter(hasError).length + ' marked as errors';
+  const host = byId('span-list');
+  host.replaceChildren();
+  if (!selected.length) host.append(make('p', 'No recorded entries match these choices. Choose another activity or clear the error filter.'));
+  for (const span of selected) {
+    const row = make('details');
+    row.id = 'span-' + span.spanID;
+    row.append(make('summary', componentName(current.trace.processes[span.processID].serviceName) + ' · ' + activityFor(span).label + ' · ' + (span.duration/1e6).toFixed(3) + 's'));
+    const track = make('div', undefined, 'trace-track');
+    const bar = make('div', undefined, 'trace-bar');
+    bar.style.marginLeft = ((span.startTime-current.start)/current.duration*100)+'%';
+    bar.style.width = (span.duration/current.duration*100)+'%';
+    track.append(bar);
+    row.append(track);
+    row.append(make('p', 'Jaeger operation · '+span.operationName, 'source'));
+    row.append(make('p', 'Span '+span.spanID+' · start +'+((span.startTime-current.start)/1e6).toFixed(3)+'s', 'source'));
+    for (const ref of span.references) {
+      const parent = current.spans.find(item=>item.spanID===ref.spanID);
+      if (parent) {
+        const button = make('button', 'Show the calling operation');
+        button.type = 'button';
+        button.addEventListener('click', ()=>focusSpan(parent.spanID));
+        row.append(button);
+      } else row.append(make('p', 'Parent reference '+ref.spanID, 'source'));
+    }
+    row.append(make('pre', JSON.stringify({references:span.references,tags:span.tags,logs:span.logs},null,2)));
+    host.append(row);
+  }
+}
+
+function renderModels() {
+  const calls = roles.flatMap(role=>current.executions[role].llm_interactions.map((call,index)=>({role,index,...call})).filter(call=>call.model));
+  const input = calls.reduce((sum,call)=>sum+(call.prompt_tokens||0),0);
+  const output = calls.reduce((sum,call)=>sum+(call.completion_tokens||0),0);
+  byId('model-totals').textContent = 'Selected run · '+calls.length+' model calls · '+input.toLocaleString()+' input tokens + '+output.toLocaleString()+' output tokens.';
+  const host = byId('model-calls');
+  host.replaceChildren();
+  for (const call of calls) {
+    const row = make('tr');
+    for (const value of [roleNames[call.role]+' / '+call.type,call.effective_model||call.model,(call.prompt_tokens||0).toLocaleString()+' / '+(call.completion_tokens||0).toLocaleString(),(call.duration_ms/1000).toFixed(2),call.trace_id||'Unrecorded']) row.append(make('td',value));
+    const evidence = make('td');
+    const source = current.rawBase + call.role + '-unified.json';
+    const pointer = '/llm_interactions/' + call.index;
+    const download = make('a', 'Execution JSON');
+    download.href = source;
+    const button = make('button', 'Read full call');
+    button.type = 'button';
+    button.addEventListener('click', ()=>loadRawCall(source,call.index));
+    evidence.append(download,make('p',pointer,'source'),button);
+    row.append(evidence);
+    host.append(row);
+  }
+  const downloads = byId('raw-downloads');
+  downloads.replaceChildren();
+  for (const role of roles) {
+    const link = make('a', roleNames[role] + ' · complete execution');
+    link.href = current.rawBase + role + '-unified.json';
+    downloads.append(link);
+  }
+  const traceLink = make('a','Complete Jaeger export');
+  traceLink.href = current.rawBase + 'trace-full.json';
+  downloads.append(traceLink);
+  if (byId('run-choice').value === 'post') {
+    const receipt = make('a','GitHub publication receipt');
+    receipt.href = current.base+'github.json';
+    downloads.append(receipt);
+  }
+}
+
+let rawCallVersion = 0;
+async function loadRawCall(source,index) {
+  const version = ++rawCallVersion;
+  byId('raw-call-panel').hidden = false;
+  byId('raw-call-panel').open = true;
+  byId('raw-call-location').textContent = source.split('/').slice(-2).join('/') + ' → /llm_interactions/' + index;
+  byId('raw-call-content').textContent = 'Loading saved model exchange…';
+  byId('raw-call-download').href = source;
+  byId('raw-call-panel').scrollIntoView({block:'start'});
+  try {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error('HTTP '+response.status);
+    const record = await response.json();
+    if (version !== rawCallVersion) return;
+    const call = record.llm_interactions[index];
+    if (!call) throw new Error('The requested interaction is missing.');
+    byId('raw-call-content').textContent = JSON.stringify(call,null,2);
+  } catch (error) {
+    if (version === rawCallVersion) byId('raw-call-content').textContent = 'Could not load the source record. '+error.message;
+  }
+}
+
+async function loadRun() {
+  const version = ++loadVersion;
+  const base = evidenceBase + byId('run-choice').value + '/';
+  byId('evidence-status').textContent = 'Loading saved evidence…';
+  byId('run-summary').textContent = '';
+  document.querySelector('.evidence-workspace').setAttribute('aria-busy','true');
+  document.querySelectorAll('.evidence-panel').forEach(panel=>panel.inert=true);
+  try {
+    const values = await Promise.all(['trace',...roles].map(async name=>{
+      const response = await fetch(base+name+'.json');
+      if (!response.ok) throw new Error(name+' returned HTTP '+response.status);
+      return response.json();
+    }));
+    if (version !== loadVersion) return;
+    const trace = values[0].data[0];
+    const spans = [...trace.spans].sort((a,b)=>a.startTime-b.startTime);
+    const start = Math.min(...spans.map(s=>s.startTime));
+    const end = Math.max(...spans.map(s=>s.startTime+s.duration));
+    current = {base,rawBase:rawEvidenceBase+byId('run-choice').value+'/',trace,spans,start,duration:end-start,executions:Object.fromEntries(roles.map((role,index)=>[role,values[index+1]]))};
+    byId('trace-identity').textContent = 'Root '+current.executions.devops.request_id+' · Trace '+trace.traceID;
+    const services = [...new Set(Object.values(trace.processes).map(p=>p.serviceName))].sort();
+    byId('trace-service').replaceChildren(new Option('All components',''),...services.map(name=>new Option(componentName(name),name)));
+    byId('trace-download').href = base+'trace.json';
+    byId('trace-manifest').href = base+'manifest.json';
+    refreshActivities();
+    renderPlans();
+    renderOverview();
+    renderSpans();
+    renderModels();
+    renderScreenshot();
+    renderCompactDownloads();
+    byId('run-summary').textContent = (current.executions.devops.wall_clock_duration_ms/1000).toFixed(2)+' seconds (execution detail) · '+spans.length+' trace entries · 20 model calls';
+    byId('evidence-status').textContent = '';
+    rawCallVersion++;
+    byId('raw-call-panel').hidden = true;
+    byId('service-counts').textContent = services.map(name=>componentName(name)+' · '+spans.filter(s=>trace.processes[s.processID].serviceName===name).length+' spans').join(' | ');
+  } catch (error) {
+    if (version === loadVersion) byId('evidence-status').textContent = 'Could not load the saved evidence. '+error.message;
+  } finally {
+    if (version === loadVersion) {
+      document.querySelector('.evidence-workspace').setAttribute('aria-busy','false');
+      document.querySelectorAll('.evidence-panel').forEach(panel=>panel.inert=false);
+    }
+  }
+}
+byId('run-choice').addEventListener('change',loadRun);
+byId('execution-choice').addEventListener('change',()=>{if(current)renderPlans();});
+byId('trace-service').addEventListener('change',()=>{
+  if (current) {
+    refreshActivities();
+    renderSpans();
+  }
+});
+for (const id of ['trace-activity','trace-errors']) byId(id).addEventListener('change',()=>{if(current)renderSpans();});
+
+const evidenceTabs = [...document.querySelectorAll('.evidence-tab')];
+function showEvidenceTab(name) {
+  for (const tab of evidenceTabs) {
+    const selected = tab.id === 'tab-'+name;
+    tab.setAttribute('aria-selected',String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    byId(tab.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+for (const [index, tab] of evidenceTabs.entries()) {
+  tab.addEventListener('click',()=>showEvidenceTab(tab.id.slice(4)));
+  tab.addEventListener('keydown',event=>{
+    let target;
+    if (event.key === 'ArrowRight') target = (index+1)%evidenceTabs.length;
+    if (event.key === 'ArrowLeft') target = (index+evidenceTabs.length-1)%evidenceTabs.length;
+    if (event.key === 'Home') target = 0;
+    if (event.key === 'End') target = evidenceTabs.length-1;
+    if (target === undefined) return;
+    event.preventDefault();
+    const next = evidenceTabs[target];
+    showEvidenceTab(next.id.slice(4));
+    next.focus();
+  });
+}
+// Figure IDs identify a particular capture/run, independent of the selected tab.
+const figureViews = {
+  '5': {run:'post', tab:'timeline', title:'Posting run — Jaeger timing overview'},
+  '6': {run:'draft', tab:'timeline', title:'Chat draft — Jaeger timing overview'},
+  '7': {tab:'screenshots', shot:'execution-list', title:'Execution list for both recorded reviews'},
+  '8': {run:'post', tab:'screenshots', shot:'devops-steps', title:'Posting run — DevOps Chat step details'},
+  '9': {run:'post', tab:'screenshots', shot:'investigation-steps', title:'Posting run — PR investigation step details'},
+  '10': {run:'post', tab:'screenshots', shot:'devops-full-flow', title:'Posting run — DevOps Chat full flow'},
+  '11': {run:'post', tab:'screenshots', shot:'investigation-full-flow', title:'Posting run — PR investigation full flow'},
+  '12': {run:'post', tab:'screenshots', shot:'security-full-flow', title:'Posting run — security specialist full flow'},
+  '13': {run:'draft', tab:'screenshots', shot:'investigation-steps', title:'Chat draft — PR investigation step details'},
+  '14': {run:'draft', tab:'screenshots', shot:'devops-full-flow', title:'Chat draft — DevOps Chat full flow'},
+  '15': {run:'draft', tab:'screenshots', shot:'investigation-full-flow', title:'Chat draft — PR investigation full flow'},
+  '16': {run:'draft', tab:'screenshots', shot:'security-full-flow', title:'Chat draft — security specialist full flow'}
+};
+function setFigureCaption(captionId, number, description = '') {
+  const caption = byId(captionId);
+  caption.closest('figure').id = 'figure-'+number;
+  const link = make('a', 'Figure '+number+'.', 'figure-label');
+  link.href = '#figure-'+number;
+  caption.replaceChildren(link, document.createTextNode(' '+figureViews[number].title+'.'+(description ? ' '+description : '')));
+}
+async function followEvidenceHash() {
+  const hash = location.hash;
+  const target = figureViews[hash.replace('#figure-','')];
+  if (target) {
+    if (target.run && (!current || current.base !== evidenceBase+target.run+'/')) {
+      byId('run-choice').value = target.run;
+      await loadRun();
+      if (location.hash !== hash) return;
+    }
+    if (!current) return;
+    showEvidenceTab(target.tab);
+    if (target.shot) {
+      byId('screenshot-choice').value = target.shot;
+      renderScreenshot();
+    }
+    byId(hash.slice(1))?.scrollIntoView({block:'start'});
+    return;
+  }
+  const tab = evidenceTabs.find(tab=>'#'+tab.getAttribute('aria-controls') === hash);
+  if (tab) {
+    showEvidenceTab(tab.id.slice(4));
+    byId(tab.getAttribute('aria-controls')).scrollIntoView({block:'start'});
+  } else if (hash === '#citation-review' || /^#figure-(1[7-9]|2[0-4])$/.test(hash)) {
+    const element = byId(hash.slice(1));
+    const disclosure = element?.closest('details');
+    if (disclosure) disclosure.open = true;
+    element?.scrollIntoView({block:'start', behavior:'instant'});
+  }
+}
+window.addEventListener('hashchange',followEvidenceHash);
+// Clicking the same figure link again must restore its view after a manual run change.
+document.addEventListener('click',event=>{
+  const link = event.target.closest?.('a[href^="#figure-"]');
+  if (link && link.hash === location.hash) { event.preventDefault(); followEvidenceHash(); }
+});
+function renderScreenshot() {
+  const choice = byId('screenshot-choice');
+  const postingRun = byId('run-choice').value === 'post';
+  const rootSteps = choice.querySelector('option[value="devops-steps"]');
+  rootSteps.hidden = rootSteps.disabled = !postingRun;
+  if (!postingRun && choice.value === 'devops-steps') choice.value = 'investigation-steps';
+  const refreshed = postingRun && ['investigation-steps','devops-steps'].includes(choice.value);
+  const listView = choice.value === 'execution-list';
+  const captureBase = listView ? 'https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/screenshots/execution-list-v1/' : refreshed ? 'https://assets.truvag3.dev/blogs/github-pr-review/2026-11-24/screenshots/step-details-v2/' : current.base;
+  const url = captureBase+choice.value+'.png';
+  const label = choice.options[choice.selectedIndex].text;
+  const run = byId('run-choice').options[byId('run-choice').selectedIndex].text;
+  byId('screenshot-image').src = url;
+  byId('screenshot-image').alt = listView ? 'Registry Viewer execution list showing both DevOps Chat roots and their PR investigation, security and summary records, with status, step counts and durations.' : run+' · '+label+' in Registry Viewer';
+  byId('screenshot-link').href = url;
+  byId('screenshot-original').href = url;
+  byId('screenshot-provenance').href = captureBase+'manifest.json';
+  const [number] = Object.entries(figureViews).find(([,view])=>view.shot === choice.value && (!view.run || view.run === byId('run-choice').value));
+  setFigureCaption('screenshot-caption', number, listView ? 'Root marks the initial DevOps Chat request; L1 and L2 show how deeply an agent call is nested. In the live Registry Viewer app, selecting a row opens its details in the right panel.' : '');
+}
+function renderCompactDownloads() {
+  const host = byId('compact-downloads');
+  host.replaceChildren();
+  for (const [file,label] of [['devops','DevOps Chat'],['investigation','PR investigation'],['security','Security specialist'],['summary','Final summary'],['lineage','Parent and child executions'],['trace','Trace explorer dataset'],['manifest','Dataset and screenshot hashes']]) {
+    const link = make('a',label);
+    link.href = current.base+file+'.json';
+    host.append(link);
+  }
+}
+byId('screenshot-choice').addEventListener('change',()=>{if(current)renderScreenshot();});
+loadRun().then(followEvidenceHash);
+</script>
+
+
+<script>
+(() => {
+  const base = 'https://assets.truvag3.dev/blogs/github-pr-review/2026-12-01/pr46-v1/';
+  const cache = new Map();
+  let selected = 0;
+  document.querySelectorAll('.pr46-call').forEach(button => {
+    button.addEventListener('click', async () => {
+      const version = ++selected;
+      const role = button.dataset.role;
+      const index = Number(button.dataset.index);
+      const panel = document.getElementById('pr46-call-detail');
+      const content = document.getElementById('pr46-call-content');
+      panel.hidden = false;
+      document.getElementById('pr46-call-location').textContent = role + '.json → /llm_interactions/' + index;
+      content.textContent = 'Loading the complete recorded exchange…';
+      panel.scrollIntoView({block:'start'});
+      try {
+        if (!cache.has(role)) {
+          const response = await fetch(base + role + '.json');
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          cache.set(role, await response.json());
+        }
+        if (version === selected) content.textContent = JSON.stringify(cache.get(role).llm_interactions[index], null, 2);
+      } catch (error) {
+        if (version === selected) content.textContent = 'Could not load the exchange. Use its Execution JSON link. ' + error.message;
+      }
+    });
+  });
+  function revealCapture() {
+    if (/^#figure-(21|22|23|24)$/.test(location.hash)) {
+      const figure = document.querySelector(location.hash);
+      figure.closest('details').open = true;
+      figure.scrollIntoView({block:'start'});
+    }
+  }
+  addEventListener('hashchange', revealCapture);
+  revealCapture();
+})();
+</script>
+
+</body></html>
