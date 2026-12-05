@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
+
+Requires Go 1.27.4 or newer. See the [root changelog](../CHANGELOG.md)
+for coordinated module versions and adoption requirements.
 
 ### Added
 

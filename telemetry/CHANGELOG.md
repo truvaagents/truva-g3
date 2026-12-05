@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.0
+
+Requires Go 1.27.4 or newer and Core v0.7.0. Update go-redis to v9.24.1.
+See the [root changelog](../CHANGELOG.md) for release adoption.
+
 ## v0.6.2
 
 Requires Go 1.27.3 or newer. See the [root changelog](../CHANGELOG.md)

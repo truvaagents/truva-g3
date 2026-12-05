@@ -2,7 +2,7 @@ module github.com/truvaagents/truva-g3
 
 go 1.27.4
 
-require github.com/truvaagents/truva-g3/core v0.6.2
+require github.com/truvaagents/truva-g3/core v0.7.0
 
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0 // indirect
