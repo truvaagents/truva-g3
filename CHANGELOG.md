@@ -1,6 +1,36 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
+
+All seven framework modules share version v0.7.0 and require Go 1.27.4 or
+newer. Upgrade the first-party modules your application uses together.
+
+### AI providers
+
+- Add native OpenAI GPT-6.2 support, reasoning effort, and Fast and Ultrafast
+  service tiers on eligible models. Ultrafast uses the Responses API.
+- Support newer Gemini models, thinking levels, service tiers, and enum output.
+  The Gemini default alias now selects Gemini 4 Neon.
+- Add Claude reasoning effort for supported direct and Vertex routes and opt-in
+  Fast processing for eligible native Messages models.
+- Expose the provider-reported service tier through `AIResponse.ServiceTier`
+  when available. See the [AI changelog](ai/CHANGELOG.md#v070) for model
+  aliases, supported options, and adoption details.
+
+### Framework and examples
+
+- Preserve caller-supplied Redis client options in
+  `core.ApplyRedisClientDefaults` with go-redis v9.24.1. Refresh miniredis,
+  the Qdrant Go client, and AWS SDK dependencies.
+- Validate capability identity before dispatch and report invalid fields to the
+  existing plan-correction flow. See the
+  [orchestration changelog](orchestration/CHANGELOG.md#v070).
+- Standardize example health checks on application-owned `/live` and
+  `/ready` endpoints. The readiness deadline bounds dependency checks, while
+  `/health` provides diagnostics.
+- Extend the example GitHub PR review workflow with security and dependency
+  specialists. The Registry Viewer improves execution graphs and loads details
+  on demand.
 
 ### Security
 
@@ -8,6 +38,14 @@
   The example Go builder images use the same patch release. This includes
   the standard-library fix for [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859).
   Rebuild deployed binaries with a patched toolchain to apply the fix.
+
+### Adoption
+
+- Review the new Gemini and Claude model aliases before rebuilding applications
+  that rely on provider defaults. Pin a model to retain an existing selection.
+- Use explicit service-tier settings when requesting accelerated processing.
+  Pricing, account access, and eligible models are provider-specific.
+- Reference-example version-pin adoption follows module publication.
 
 ## v0.6.2
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.0
+
+Requires Go 1.27.4 or newer. See the [root changelog](../CHANGELOG.md)
+for coordinated module versions and adoption requirements.
+
+- Add the optional `AIResponse.ServiceTier` field for the processing tier
+  a provider reports.
+- Preserve explicit caller options in `ApplyRedisClientDefaults`, including
+  the seven standalone options added by go-redis v9.24.1.
+
 ## v0.6.2
 
 Requires Go 1.27.3 or newer. See the [root changelog](../CHANGELOG.md)
