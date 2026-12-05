@@ -14,8 +14,8 @@ github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj
 github.com/redis/go-redis/v9 v9.24.1/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/truvaagents/truva-g3/core v0.6.2 h1:oHA0dMwc0MvQ8Cd9uN7XVzqVcbRphM4JHhWlXaAiu34=
-github.com/truvaagents/truva-g3/core v0.6.2/go.mod h1:76dlNjR3NACi1sA0o6XyyvnkVx32jc2PDtMT1vtX/zs=
+github.com/truvaagents/truva-g3/core v0.7.0 h1:M9byWjPWVpGpj0Cm4559lQ2Bn0c4qt58W2po2HXvp1M=
+github.com/truvaagents/truva-g3/core v0.7.0/go.mod h1:cPRjAMoIj1HpCWPk2USxgJFtJjAq60JSPWkwCv505J8=
 github.com/yuin/gopher-lua v1.1.1 h1:kYKnWBjvbNP4XLT3+bPEwAXJx262OhaHDWDVOPjL46M=
 github.com/yuin/gopher-lua v1.1.1/go.mod h1:GBR0iDaNXjAgGg9zfCvksxSRnQx76gclCIb7kdAd1Pw=
 github.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=
