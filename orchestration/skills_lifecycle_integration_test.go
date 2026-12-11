@@ -250,7 +250,8 @@ func TestSkillsLifecycleKeepsCompatibilityCheckpointSkillFree(t *testing.T) {
 			if registry.resolveCalls != 0 || registry.manifestCalls != 0 {
 				t.Fatalf("skill reads = candidates %d, manifests %d; want none", registry.resolveCalls, registry.manifestCalls)
 			}
-			if hook.calls != 1 || hook.cacheVary[reservedSkillCacheDimension] != "" || hook.cacheReadDisabled {
+			// A skill-free saved plan still disables answer-cache reads during recovery.
+			if hook.calls != 1 || hook.cacheVary[reservedSkillCacheDimension] != "" || !hook.cacheReadDisabled {
 				t.Fatalf("skill-free pipeline gate = calls %d, vary %#v, disabled %v",
 					hook.calls, hook.cacheVary, hook.cacheReadDisabled)
 			}

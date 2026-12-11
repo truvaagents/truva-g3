@@ -595,6 +595,11 @@ func (o *AIOrchestrator) runRequest(ctx context.Context, input requestRunInput) 
 		)
 		return nil, newSkillDomainError(ErrSkillUnavailable, "resume with skills disabled", SkillRef{})
 	}
+	// A cached answer cannot complete pending work in a saved plan. Keep hooks
+	// running for enrichment and authoritative policy decisions.
+	if GetPlanOverride(state.Context) != nil {
+		gate.cacheReadDisabled = true
+	}
 	state.Context = withResumeStateCapture(state.Context, state.SkillState != nil)
 	decision, err := o.runBeforePlanningHooks(
 		state.Context,

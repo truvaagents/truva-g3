@@ -3288,46 +3288,63 @@ length cap is a fixed coordination-protocol invariant.
 
 #### Application-managed recovery of skill state
 
-`CaptureResumeState` and `WithResumeState` expose the framework-owned part of
-ordinary recovery. Version 1 carries exact pinned skill identities, activation
-and resource-selection state, diagnostics and cache context. It has no plan,
-tool results, credentials, ownership claim or trace context. The application
-persists it consistently with its plan, phase and completed results, and binds
-the combined record to the correct execution. No storage provider or worker
-implementation is introduced by this API.
+Applications that manage their own background workers can save skill state
+with `CaptureResumeState` and restore it with `WithResumeState`. For a worked
+example, see [application-managed recovery in the Skills Guide](../docs/orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
+This section describes how that public API connects to the request runner.
 
-The request runner binds capture to its initialized, synchronized skill holder
-before `BeforePlanning`. Context-bearing hooks read a deep copy of the current
-holder. A required persistence hook runs last among `AfterPlanning` hooks,
-after plan mutations or vetoes, and saves a copy before tools execute. Since
-the phase loop finalizes `plan.PhaseNumber` after these hooks, the application
-maintains its phase counter, seeded from the saved phase on recovery, and
-stamps the persisted copy. Capture is not evidence that later HITL or admission
-checks succeeded. Context-free step callbacks retain the preceding snapshot
-while recording completed results; it excludes later synthesis selections.
-Capture before initialization and restore over an active execution
-context fail. An initialized skill-free request has an explicit versioned empty
-snapshot, so later deployments cannot silently attach new skill bindings.
+Version 1 stores exact skill identities and versions, activation and resource
+choices, diagnostics and cache context. The application saves it together with
+the plan, phase number and completed results under the same execution record.
+The snapshot does not store the plan, tool results, credentials, worker claim
+or trace context. The API does not provide storage or a worker implementation.
 
-The application validates its claim, deadline and incomplete effects before
-calling `WithResumeState` on a fresh worker context, then composes
-`WithPlanOverride` and `WithCompletedSteps`. The existing override contract
-treats the saved plan as authoritative and skips planner generation, planner
-validation and `AfterPlanning` for the restored phase. The host must validate
-the saved plan and required current application admission before using it.
-Configured HITL checks still run without an approval flag from this API.
-Buffered and streaming requests reuse `ResumeCandidates`: current binding
-membership and configured limits remain enforced, exact versions/hashes are
-revalidated, and current runtime policy controls new cache decisions. Restore does not confer HITL approval or
-ownership. Genuine HITL resumes continue through `ResumeCoordinator` below.
+After skill initialization and before `BeforePlanning`, the request runner
+binds capture to the current request's synchronized skill holder. Hooks that
+receive this context can capture a separate copy of the current skill state.
+A required persistence hook must run last among `AfterPlanning` hooks, after
+hooks that can change or reject the plan. It saves a copy before tools run.
+The phase loop assigns the final `plan.PhaseNumber` after those hooks, so the
+application tracks the phase per execution and sets it on the saved copy.
 
-Both capture and restore reject unsupported versions and JSON envelopes above
-`MaxResumeStateBytes` (256 KiB). Applications must stop on failure rather than
-fall back to plan-only recovery. This closed envelope excludes instruction and
-resource bodies; it preserves its text fields without content sanitization.
-Transport/input limits and trusted persistence remain application concerns.
-Fresh cancellation, authorization and trace correlation come from the host
-context, following the existing context propagation contracts.
+A saved plan may still be paused or rejected by later HITL or admission checks.
+Step callbacks without a context can retain the preceding skill snapshot while
+saving results, but that snapshot excludes choices made later during synthesis.
+Capture before initialization and restore onto an active execution context
+both fail. An initialized request with no skills produces an explicit empty
+snapshot, preserving that choice across deployment changes.
+
+Before recovery, the application checks the execution owner, worker claim and
+deadline, and resolves uncertain external effects. It validates the saved plan
+and any current application admission requirements. It then restores onto a
+fresh worker context with `WithResumeState`, `WithPlanOverride` and
+`WithCompletedSteps`. The existing plan override skips planner generation,
+planner validation and `AfterPlanning` for the restored phase. Configured HITL
+checks still run; this API does not set an approval flag.
+Before-planning hooks still run, with response-cache reads disabled for saved
+plans. Authoritative policy decisions and enrichments retain their existing
+behavior. Legacy short-circuit hooks remain authoritative; cache integrations
+must use the decision API to participate in cache gating.
+
+The phase loop counts each step ID once across saved results and admitted
+plans, preserving `MaxTotalSteps` across recovery. Application recovery uses
+`plan_source=application_resume`, log operation
+`application_resume_skip_validation` and trace event
+`orchestrator.resume.validation_skipped`. Explicit HITL resume mode retains
+its existing labels. The saved-plan branch controls validation behavior
+independently of these diagnostic labels.
+
+Buffered and streaming requests reuse `ResumeCandidates` to check current
+binding membership, configured limits and exact saved versions and hashes.
+Current runtime policy controls new cache decisions. Genuine HITL resumes
+continue through `ResumeCoordinator`, which owns the approval flow.
+
+Capture and restore reject unsupported versions and JSON snapshots larger than
+`MaxResumeStateBytes` (256 KiB). On failure, the application must stop recovery
+instead of dropping skill state and restoring only the plan. Snapshots exclude
+skill instruction and resource bodies; other text is not sanitized. The
+application remains responsible for input limits and storage access. Current
+authorization, cancellation and trace correlation come from the worker context.
 
 #### Request observation and transient activity ownership
 

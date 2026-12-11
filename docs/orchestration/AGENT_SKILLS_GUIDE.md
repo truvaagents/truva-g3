@@ -1359,83 +1359,204 @@ a durable claim, rather than reconstructing approval context manually.
 
 ### Application-managed recovery without a human approval
 
-An application with its own durable worker can use `CaptureResumeState(ctx)`
-from an initialized pipeline-hook context. Version 1 captures the pinned skill
-state and cache context only. Capture before `ProcessRequest` initializes the
-request returns `ErrResumeStateUnavailable`. The returned value is isolated
-from later runtime updates and caller mutation.
+Suppose a worker has a two-step plan: read a stock price, then send a message.
+It saves the price result, but stops before sending the message. A replacement
+worker needs the saved plan, the price result and the same skill versions to
+continue the work. Loading the latest skills could change the instructions
+halfway through the request.
 
-Persist this snapshot with the saved plan (including its phase number) and
-completed results in an execution-owned record. Register the persistence hook
-last among `AfterPlanning` hooks, after hooks that may change or reject the
-plan, and implement `core.RequiredAfterPlanningHook` so a failed save stops
-dispatch. Persist a copy and return the input plan unchanged. A successful
-save records a candidate for recovery; it does not establish that subsequent
-HITL or execution admission checks succeeded.
+Use `CaptureResumeState` and `WithResumeState` when your application already
+manages background workers and persistent storage. They let you save and
+restore the skill state used by orchestration. They do not create a worker,
+schedule a job or renew a user's credentials. If execution paused for human
+approval (HITL), use `ResumeCoordinator` instead; it manages that approval flow.
 
-At this hook, `plan.PhaseNumber` is not yet finalized by the phase loop and
-can be zero. Maintain the phase number in request-local application state,
-starting at one and advancing once per successfully persisted new plan. Seed
-that state from the saved phase on recovery, and stamp the persisted plan copy.
-The overridden recovery phase does not invoke `AfterPlanning` again; the next
-newly planned phase advances the counter. Do not hard-code every saved phase
-to one or infer the phase from a planner-generated identifier.
+#### Step 1: Decide what the application will save
 
-Step callbacks without a context can keep the preceding skill snapshot while
-recording successful results. A plan-boundary snapshot does not include
-selections made later during synthesis; choose capture boundaries to match the
-recovery behavior your application promises.
+Keep one execution record that connects these values:
 
-After verifying the record's owner, claim and deadline, and reconciling any
-uncertain tool effects, restore onto a fresh worker context. Validate the
-saved plan and rerun any application-specific admission checks required now:
-`WithPlanOverride` treats it as authoritative and bypasses planner generation,
-planner validation and `AfterPlanning` hooks for that restored phase. Current
-skill validation and configured HITL checks still run. The snapshot itself
-does not carry approval.
+| Value | Purpose |
+| --- | --- |
+| Original request and metadata | Tell the replacement worker what the user asked for. |
+| Plan and phase number | Identify the work to continue and its place in a multi-phase request. |
+| Completed step results | Let later steps reuse results without repeating completed calls. |
+| `ResumeState` | Preserve the exact skill versions and the skill choices already made. Version 1 also stores skill cache information. |
+| Execution owner, worker claim and deadline | Let the application check who may continue, which worker currently owns the work and whether it may still run. |
 
-```text
-Application validates ownership + saved plan + current admission
-  → WithResumeState + WithPlanOverride + WithCompletedSteps
-  → current skill validation + configured HITL checks
-  → remaining tool execution
-```
+A **worker claim** is a record in your application's storage that gives one
+worker permission to process an execution. Your application must prevent two
+workers from claiming and running the same work at the same time.
 
-For an already validated application record:
+Save the plan and skill snapshot together, using a transaction or an equivalent
+consistency guarantee from your storage system. Keep successful step results
+associated with that same execution and plan. `ResumeState` alone is not a
+complete execution record.
+
+#### Step 2: Capture skill state before tools run
+
+Capture inside an `AfterPlanning` pipeline hook, using the context passed to
+that hook. This context contains the initialized skill state. The context you
+have before calling `ProcessRequest` does not; capturing from it returns
+`ErrResumeStateUnavailable`.
+
+The following fragment belongs inside your hook. Here, `plan` is the
+`*orchestration.RoutingPlan` received by the hook, and `phaseNumber` comes from
+your application's per-execution phase tracking:
 
 ```go
-// saved is the application's validated, consistently persisted execution record.
+snapshot, err := orchestration.CaptureResumeState(ctx)
+if err != nil {
+    return nil, err
+}
+
+// Make a separate plan copy so persistence does not change the running plan.
+planJSON, err := json.Marshal(plan)
+if err != nil {
+    return nil, err
+}
+var savedPlan orchestration.RoutingPlan
+if err := json.Unmarshal(planJSON, &savedPlan); err != nil {
+    return nil, err
+}
+savedPlan.PhaseNumber = phaseNumber
+
+// savePlanAndSkills is your application's storage function, not a framework API.
+// It saves both values together under the current execution and worker claim.
+if err := savePlanAndSkills(ctx, &savedPlan, snapshot); err != nil {
+    return nil, err
+}
+return plan, nil
+```
+
+This fragment uses `encoding/json` and the `orchestration` package. The returned
+snapshot is already a separate copy: later runtime changes do not change it.
+
+Register this hook **last among `AfterPlanning` hooks**, after any hook that
+can change or reject a plan. Make it implement `core.RequiredAfterPlanningHook`
+by adding `RequireAfterPlanningSuccess()` to your hook type. This marker tells
+the framework to stop if saving fails, before tools run. For hook definitions
+and registration, see the [Pipeline Hooks Guide](PIPELINE_HOOKS_GUIDE.md).
+
+At this point, the framework has not yet set the final `plan.PhaseNumber`; it
+can be zero. Start your application's phase counter at one. Advance it after
+each successfully saved new plan, and store that number on the plan copy.
+Keep this counter per execution, not in a shared hook field used by concurrent
+requests. Recovery of later phases is explained below.
+
+Saving a plan does not mean it has passed all checks. For example, a later
+HITL check can still pause or reject it.
+
+#### Step 3: Record completed work
+
+After each successful step, save its result under the framework's step ID.
+A step callback without a context parameter can reuse the skill snapshot from
+the preceding planning hook. It should not try to capture state from a new,
+empty context.
+
+In the stock-price example, the saved price result lets the replacement worker
+continue to the message step without fetching the price again. However, if a
+worker stops after sending a message but before saving its success, the saved
+record cannot tell you whether delivery happened. Check the external service
+or use a service-supported duplicate-prevention key before retrying that step.
+These APIs do not guarantee that an external action happens exactly once.
+
+#### Step 4: Validate and resume on a replacement worker
+
+Before restoring, your application must check the record's owner, acquire the
+worker claim, check the deadline and resolve any uncertain tool outcomes.
+It must also validate the saved plan and run any application permission or
+admission checks that apply now. An admission check decides whether execution
+may start or continue.
+
+**Why check again?** `WithPlanOverride` uses the saved plan directly. For that
+restored phase it skips plan generation, planner validation and `AfterPlanning`
+hooks. Checks implemented only in those hooks will not run again automatically.
+Current skill validation and configured HITL checks still run. Restoring a
+snapshot never grants approval or permission to call tools.
+
+Before-planning hooks still run for enrichment and policy decisions, but the
+framework disables response-cache reads when a saved plan is supplied. A cached
+answer must not replace unfinished tool work. Cache hooks should implement
+`BeforePlanningDecisionHook` and return `PipelineShortCircuitCache`; the runner
+rejects these decisions during recovery even if the hook ignores the disabled
+cache gate. Legacy short-circuit hooks are treated as authoritative responses,
+so migrate a legacy cache hook to the decision API. Authoritative policy
+responses can still stop a recovered request before tools run.
+
+The following fragment assumes those application checks have succeeded.
+`saved` is your application's record from Step 1. `workerCtx` is a fresh worker
+context with current authorization, cancellation and trace correlation:
+
+```go
 resumeCtx, err := orchestration.WithResumeState(workerCtx, saved.ResumeState)
 if err != nil {
-    return err
+    return nil, err
 }
 resumeCtx = orchestration.WithPlanOverride(resumeCtx, saved.Plan)
 resumeCtx = orchestration.WithCompletedSteps(resumeCtx, saved.CompletedSteps)
+
 response, err := orchestrator.ProcessRequest(resumeCtx, saved.Request, saved.Metadata)
-// ProcessRequestStreaming accepts the same restored context.
+if err != nil {
+    return nil, err
+}
+return response, nil
 ```
 
-The worker context must carry current cancellation, authorization and trace
-correlation. The snapshot grants no ownership, approval or tool permission and
-contains no dedicated credential or trace fields. Do not accept it as user
-metadata or manufacture an approved HITL checkpoint to recover ordinary work.
-It does not implement scheduling, credential renewal or exactly-once effects.
+`WithCompletedSteps` expects a `map[string]*orchestration.StepResult`, keyed
+by step ID. Use only verified completed results from the same execution.
+`ProcessRequestStreaming` accepts the same restored context if your worker
+streams responses.
 
-`WithResumeState` validates the version and structural integrity before
-installing the state. At execution start the runtime also checks current
-binding membership, runtime limits and exact immutable versions. Removed
-bindings fail recovery; new bindings cannot change a recorded skill-free run.
-Current runtime policy determines continuation cache decisions.
+Trace correlation connects the new worker's activity to the original request
+in your tracing system. It comes from the worker context, along with current
+credentials; the skill snapshot does not store or restore either. Never accept
+resume state directly from user metadata or create a fake approved HITL
+checkpoint to continue ordinary work.
 
-The version-1 JSON representation is bounded to 256 KiB by
-`MaxResumeStateBytes`, including diagnostics. Unknown versions and malformed
-state return `ErrInvalidResumeState`; an oversized snapshot also matches
-`ErrSkillLimitExceeded` through `errors.Is`. Stop on these errors rather than
-silently restoring only the plan. This is a fixed serialization envelope;
-normal skill-runtime limits remain configurable. Applications enforce input
-limits before decoding stored JSON and control persistence access/retention.
-The snapshot excludes instruction and resource bodies and preserves its text
-fields without sanitization.
+#### Advanced cases: multiple phases and changing deployments
+
+- **Multiple phases:** initialize your phase tracker from the saved phase on
+  recovery. The restored phase skips `AfterPlanning`, so it does not advance
+  that tracker. The next newly planned phase uses the next number. For example,
+  restoring phase 3 must let the next new plan save phase 4, not phase 1.
+- **Later skill choices:** a snapshot taken after planning does not contain
+  choices made later during synthesis, when the framework prepares the final
+  response. Capture at a later context-bearing hook if your recovery contract
+  needs those choices too. Keep every snapshot consistent with its saved work.
+- **Changed skill configuration:** execution startup checks current bindings
+  (the skills configured for the agent), runtime limits and exact saved skill
+  versions and hashes. Removing a saved binding causes recovery to fail.
+  Publishing a newer skill does not replace the saved version.
+- **Skill-free requests:** a saved request that used no skills stays skill-free,
+  even if the new deployment adds skill bindings.
+- **Cache policy changes:** the current runtime policy controls new cache
+  decisions after recovery. Restoring skill state does not freeze every setting
+  from the earlier deployment.
+
+For troubleshooting, recovered tool results use `plan_source=application_resume`
+and the trace contains `orchestrator.resume.validation_skipped`. These mean the
+worker reused a saved plan, not that the framework skipped authorization.
+Genuine HITL recovery keeps `plan_source=hitl_resume` and
+`hitl.resume.validation_skipped`. Completed step IDs count only once toward
+`MaxTotalSteps`, including when those steps also appear in the restored plan.
+
+#### Handle invalid or oversized state
+
+Version 1 allows at most 256 KiB of encoded JSON for `ResumeState`, including
+diagnostics. `MaxResumeStateBytes` defines this fixed limit; it is separate
+from configurable skill-runtime limits and does not bound the whole application
+record, such as saved tool results.
+
+Unknown versions and malformed state return `ErrInvalidResumeState`. An
+oversized snapshot also matches `ErrSkillLimitExceeded` through `errors.Is`.
+Stop recovery and report the error. Do not silently retry with only the saved
+plan, because that would lose the original skill state.
+
+Limit the size of stored input before decoding JSON. Restrict who can read or
+write execution records, and choose how long to retain them. The snapshot
+excludes skill instruction and resource bodies, but its text fields are not
+sanitized. Treat it as trusted application data, not as an automatically safe
+public response.
 
 ---
 
