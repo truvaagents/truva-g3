@@ -3346,6 +3346,15 @@ field does not grant authorization or replace the application's worker claim.
 The Registry Viewer uses it to exclude historical steps from the current
 invocation's elapsed-time envelope while retaining those steps in the DAG.
 
+A saved delegation result also satisfies the executor's delegation barrier:
+completed child-agent calls must be considered before choosing ready steps.
+If tools remain pending, the executor refines them using the saved results when
+a refiner is configured, then releases the remaining work. With refinement
+disabled, it releases those tools unchanged. It does not repeat the delegation.
+Known failures still skip dependent steps, and cancellation retains observed
+results without dispatching pending tools. If steps remain pending but none is
+eligible, execution fails instead of waiting for a batch that has already joined.
+
 Buffered and streaming requests reuse `ResumeCandidates` to check current
 binding membership, configured limits and exact saved versions and hashes.
 Current runtime policy controls new cache decisions. Genuine HITL resumes

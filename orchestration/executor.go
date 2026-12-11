@@ -590,6 +590,87 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 			continue
 		}
 
+		// Evaluate the barrier before readiness: restored delegation outcomes can
+		// satisfy it without a new batch. All previous batches have joined here.
+		if splitNeeded && !refinementApplied {
+			allOrchDone := true
+			for orchID := range orchStepIDs {
+				if !executed[orchID] {
+					allOrchDone = false
+					break
+				}
+			}
+
+			if allOrchDone {
+				if err := ctx.Err(); err != nil {
+					return canceledExecutionSnapshot(ctx, result, startTime), err
+				}
+				// Collect orchestrator step results for the refinement prompt
+				orchResults := make(map[string]*StepResult)
+				resultsMutex.Lock()
+				for orchID := range orchStepIDs {
+					if r, ok := stepResults[orchID]; ok {
+						orchResults[orchID] = r
+					}
+				}
+				resultsMutex.Unlock()
+
+				// Collect held steps not yet executed.
+				// Prepopulation and joined batches leave no concurrent writers.
+				var heldSteps []RoutingStep
+				for _, step := range plan.Steps {
+					if heldStepIDs[step.StepID] && !executed[step.StepID] {
+						heldSteps = append(heldSteps, step)
+					}
+				}
+
+				// Skip refinement if all orchestrator steps failed — no useful
+				// sub-step data to inform decisions, and held steps will be
+				// dependency-failed by the sweep on the next iteration.
+				hasSuccessfulOrch := false
+				for _, r := range orchResults {
+					if r.Success {
+						hasSuccessfulOrch = true
+						break
+					}
+				}
+
+				// Run refinement
+				if e.planRefiner != nil && len(heldSteps) > 0 && hasSuccessfulOrch {
+					refinementStart := time.Now()
+					decisions, err := e.planRefiner.Refine(ctx, orchResults, heldSteps)
+					refinementDuration := time.Since(refinementStart)
+
+					telemetry.Histogram("orchestration.plan_refinement.duration_ms",
+						float64(refinementDuration.Milliseconds()),
+						"module", telemetry.ModuleOrchestration,
+					)
+
+					if err != nil {
+						// Fail-open: execute all held steps unchanged
+						if e.logger != nil {
+							e.logger.WarnWithContext(ctx, "Plan refinement failed, executing held steps unchanged", map[string]interface{}{
+								"operation":   "plan_refinement_fallback",
+								"request_id":  requestID,
+								"error":       err.Error(),
+								"duration_ms": refinementDuration.Milliseconds(),
+							})
+						}
+					} else {
+						e.applyRefinementDecisions(ctx, plan, decisions, stepResults, executed, result, &resultsMutex, requestID)
+					}
+				}
+
+				refinementApplied = true
+				if err := ctx.Err(); err != nil {
+					return canceledExecutionSnapshot(ctx, result, startTime), err
+				}
+				// Recheck completion and dependencies: refinement may have skipped
+				// every held step or changed parameters before the next dispatch.
+				continue
+			}
+		}
+
 		// Find steps that can be executed (all dependencies met)
 		readySteps := e.findReadySteps(plan, executed, stepResults)
 
@@ -605,39 +686,15 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 			readySteps = ungated
 		}
 
-		// Handle the case where gating produced an empty readySteps list.
-		// This happens when all dependency-ready steps are held, but orchestrator
-		// steps are still running from a prior batch. The existing deadlock check
-		// below would incorrectly treat this as a circular dependency.
-		if len(readySteps) == 0 && splitNeeded && !refinementApplied {
-			hasUnfinishedOrch := false
-			for orchID := range orchStepIDs {
-				if !executed[orchID] {
-					hasUnfinishedOrch = true
-					break
-				}
-			}
-			if hasUnfinishedOrch {
-				// Orchestrator steps are still running in goroutines from a prior batch.
-				// Wait briefly, respecting context cancellation to avoid goroutine leaks.
-				select {
-				case <-ctx.Done():
-					return canceledExecutionSnapshot(ctx, result, startTime), ctx.Err()
-				case <-time.After(50 * time.Millisecond):
-				}
-				continue
-			}
-			// If all orch steps are done but readySteps is still empty,
-			// fall through — the barrier check below will trigger refinement,
-			// which will mark held steps as executed (skip/modify), breaking the loop.
-		}
-
 		if len(readySteps) == 0 {
+			if err := ctx.Err(); err != nil {
+				return canceledExecutionSnapshot(ctx, result, startTime), err
+			}
 			// The top-of-iteration sweep (skipStepsWithFailedDeps)
 			// has already marked any step with a failed explicit or
 			// template-induced dependency as skipped. If we still reach here
-			// with no ready steps and no remaining pending work, it's a real
-			// circular dependency.
+			// with no ready steps, pending work cannot make progress. Previous
+			// batches have joined; no running goroutine can release a dependency.
 			return nil, fmt.Errorf("no executable steps found - check for circular dependencies")
 		}
 
@@ -911,79 +968,6 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 						Checkpoint:   checkpoint,
 					}
 				}
-			}
-		}
-
-		// Sub-phase barrier: After all orchestrator steps complete, trigger refinement.
-		if splitNeeded && !refinementApplied {
-			allOrchDone := true
-			for orchID := range orchStepIDs {
-				if !executed[orchID] {
-					allOrchDone = false
-					break
-				}
-			}
-
-			if allOrchDone {
-				// Collect orchestrator step results for the refinement prompt
-				orchResults := make(map[string]*StepResult)
-				resultsMutex.Lock()
-				for orchID := range orchStepIDs {
-					if r, ok := stepResults[orchID]; ok {
-						orchResults[orchID] = r
-					}
-				}
-				resultsMutex.Unlock()
-
-				// Collect held steps not yet executed.
-				// Safe to read `executed` without mutex here: all orchestrator step
-				// goroutines have completed (allOrchDone check above), and held steps
-				// were never dispatched (gating filter). No concurrent writers.
-				var heldSteps []RoutingStep
-				for _, step := range plan.Steps {
-					if heldStepIDs[step.StepID] && !executed[step.StepID] {
-						heldSteps = append(heldSteps, step)
-					}
-				}
-
-				// Skip refinement if all orchestrator steps failed — no useful
-				// sub-step data to inform decisions, and held steps will be
-				// dependency-failed by findReadySteps on the next iteration.
-				hasSuccessfulOrch := false
-				for _, r := range orchResults {
-					if r.Success {
-						hasSuccessfulOrch = true
-						break
-					}
-				}
-
-				// Run refinement
-				if e.planRefiner != nil && len(heldSteps) > 0 && hasSuccessfulOrch {
-					refinementStart := time.Now()
-					decisions, err := e.planRefiner.Refine(ctx, orchResults, heldSteps)
-					refinementDuration := time.Since(refinementStart)
-
-					telemetry.Histogram("orchestration.plan_refinement.duration_ms",
-						float64(refinementDuration.Milliseconds()),
-						"module", telemetry.ModuleOrchestration,
-					)
-
-					if err != nil {
-						// Fail-open: execute all held steps unchanged
-						if e.logger != nil {
-							e.logger.WarnWithContext(ctx, "Plan refinement failed, executing held steps unchanged", map[string]interface{}{
-								"operation":   "plan_refinement_fallback",
-								"request_id":  requestID,
-								"error":       err.Error(),
-								"duration_ms": refinementDuration.Milliseconds(),
-							})
-						}
-					} else {
-						e.applyRefinementDecisions(ctx, plan, decisions, stepResults, executed, result, &resultsMutex, requestID)
-					}
-				}
-
-				refinementApplied = true
 			}
 		}
 
