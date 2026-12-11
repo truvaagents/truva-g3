@@ -346,7 +346,17 @@ func TestResumeStateRecoversInterruptedToolPlan(t *testing.T) {
 			if mode == "native" {
 				client = native
 			}
-			second := resumeStateOrchestrator(t, &binding, registry, client, nil)
+			cacheDisabled := false
+			cache := &decisionHook{name: "matching-cache", decision: func(gate core.PipelineGate) (*core.PipelineShortCircuitDecision, error) {
+				cacheDisabled = gate.ResponseCacheReadDisabled()
+				return &core.PipelineShortCircuitDecision{
+					Kind:          core.PipelineShortCircuitCache,
+					ShortCircuit:  &core.PipelineShortCircuit{Response: "old answer"},
+					CachedAgainst: gate.CacheVary(),
+				}, nil
+			}}
+			second := resumeStateOrchestrator(t, &binding, registry, client, cache)
+			second.pipelineHooks = append(second.pipelineHooks, &enrichmentHook{key: "recovery-enrichment", value: "kept"})
 			secondTransport := resumeStateTool(t, second, `{"result":"remaining step result"}`)
 			var execution *ExecutionResult
 			if mode == "buffered" {
@@ -356,6 +366,9 @@ func TestResumeStateRecoversInterruptedToolPlan(t *testing.T) {
 			}
 			if err != nil || execution == nil || !execution.Success || len(execution.Steps) != 2 || secondTransport.GetCallCount() != 1 {
 				t.Fatalf("recovery failed or redispatched completed work: err=%v result=%+v calls=%d", err, execution, secondTransport.GetCallCount())
+			}
+			if !cacheDisabled || cache.decisionCalls != 1 {
+				t.Fatal("recovery allowed response-cache reads or skipped the hook")
 			}
 			seen := make(map[string]bool)
 			for _, result := range execution.Steps {

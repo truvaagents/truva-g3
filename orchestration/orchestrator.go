@@ -2019,6 +2019,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 		executedStepIDs     []string
 		phaseCount          int
 		totalSteps          int
+		countedStepIDs      = make(map[string]struct{})
 		phasePlans          []*RoutingPlan
 		continuationNote    string
 		lastPlan            *RoutingPlan
@@ -2083,7 +2084,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 		phaseTimeout = orchTimeout
 	}
 
-	// --- HITL resume: restore accumulated phase state ---
+	// Restore accumulated phase state for either application or HITL recovery.
 	var resumeOverride *RoutingPlan
 	if override := GetPlanOverride(ctx); override != nil {
 		resumeOverride = override
@@ -2092,6 +2093,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 				allStepResults[stepID] = result
 				allStepsList = append(allStepsList, *result)
 				executedStepIDs = append(executedStepIDs, stepID)
+				countedStepIDs[stepID] = struct{}{}
 			}
 			totalSteps = len(executedStepIDs)
 		}
@@ -2179,6 +2181,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 		var plan *RoutingPlan
 		var err error
 		var planSource string
+		restoringPlan := resumeOverride != nil
 		snapshotPhase := phaseCount
 		if resumeOverride != nil && resumeOverride.PhaseNumber > 0 {
 			snapshotPhase = resumeOverride.PhaseNumber
@@ -2197,14 +2200,22 @@ func (o *AIOrchestrator) executePhaseLoop(
 				}
 				return failedPhaseResult(nil), fmt.Errorf("failed to prepare resume boundary (phase %d): %w", phaseCount, err)
 			}
-			planSource = "hitl_resume"
+			planSource = "application_resume"
+			validationOperation := "application_resume_skip_validation"
+			validationEvent := "orchestrator.resume.validation_skipped"
+			if _, hitlResume := IsResumeMode(phaseCtx); hitlResume {
+				planSource = "hitl_resume"
+				validationOperation = "hitl_resume_skip_validation"
+				validationEvent = "hitl.resume.validation_skipped"
+			}
 			plan = resumeOverride
 			phaseCount = resumeOverride.PhaseNumber
 			resumeOverride = nil
 
 			if o.logger != nil {
-				o.logger.DebugWithContext(phaseCtx, "Skipping plan validation and conflict check for HITL resume plan", map[string]interface{}{
-					"operation":         "hitl_resume_skip_validation",
+				o.logger.DebugWithContext(phaseCtx, "Skipping planner validation and conflict check for saved plan", map[string]interface{}{
+					"operation":         validationOperation,
+					"plan_source":       planSource,
 					"request_id":        requestID,
 					"plan_id":           plan.PlanID,
 					"phase_number":      phaseCount,
@@ -2212,10 +2223,11 @@ func (o *AIOrchestrator) executePhaseLoop(
 					"executed_step_ids": len(executedStepIDs),
 				})
 			}
-			telemetry.AddSpanEvent(phaseCtx, "hitl.resume.validation_skipped",
+			telemetry.AddSpanEvent(phaseCtx, validationEvent,
 				attribute.String("request_id", requestID),
 				attribute.String("plan_id", plan.PlanID),
 				attribute.Int("phase_number", phaseCount),
+				attribute.String("plan_source", planSource),
 			)
 		} else if len(allStepResults) == 0 {
 			planSource = "initial_generation"
@@ -2280,7 +2292,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 		// defect past an earlier one (e.g. a hallucinated agent past validatePlan). The per-step
 		// telemetry lives in runPlanValidationGauntlet; A2 (normalizeTerminalSynthesisPlan) runs at
 		// the top of each round.
-		if planSource != "hitl_resume" {
+		if !restoringPlan {
 			// Build executedStepCaps from prior-phase completed results so
 			// (validateTemplatePaths) can validate cross-phase references. Sourced from actual
 			// StepResult data, NOT from LLM-declared implicit_deps:
@@ -2425,8 +2437,8 @@ func (o *AIOrchestrator) executePhaseLoop(
 		// The documented AfterPlanning stage observes exactly one final,
 		// planner-produced candidate per phase. It runs after the validation
 		// fixpoint and before HITL, persistence, or execution. Resume plans are
-		// approved checkpoint state rather than newly planner-produced values.
-		if planSource != "hitl_resume" && pipelineContext != nil {
+		// previously saved state rather than newly planner-produced values.
+		if !restoringPlan && pipelineContext != nil {
 			plan, err = o.runValidatedAfterPlanningHooks(
 				phaseCtx,
 				pipelineContext,
@@ -2448,7 +2460,14 @@ func (o *AIOrchestrator) executePhaseLoop(
 
 		// Set phase metadata on plan
 		plan.PhaseNumber = phaseCount
-		totalSteps += len(plan.Steps)
+		// A restored plan may include steps already counted from saved results.
+		// Count each step ID once so recovery preserves the original budget.
+		for _, step := range plan.Steps {
+			if _, counted := countedStepIDs[step.StepID]; !counted {
+				countedStepIDs[step.StepID] = struct{}{}
+				totalSteps++
+			}
+		}
 		phasePlans = append(phasePlans, plan)
 		lastPlan = plan
 
@@ -2708,7 +2727,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 				step.Metadata = make(map[string]interface{})
 			}
 			step.Metadata["phase_number"] = phaseCount
-			step.Metadata["plan_source"] = planSource // "initial_generation", "continuation_generation", "hitl_resume"
+			step.Metadata["plan_source"] = planSource // Includes application_resume and hitl_resume for saved plans.
 
 			allStepResults[step.StepID] = step
 			allStepsList = append(allStepsList, *step)
