@@ -12,7 +12,4 @@ use (
 
 // Temporary release bootstrap. Remove each replacement after its v0.7.1 tag
 // is published and the dependent modules use the published checksums.
-replace (
-	github.com/truvaagents/truva-g3/core v0.7.1 => ./core
-	github.com/truvaagents/truva-g3/telemetry v0.7.1 => ./telemetry
-)
+replace github.com/truvaagents/truva-g3/telemetry v0.7.1 => ./telemetry
