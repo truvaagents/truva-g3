@@ -190,7 +190,7 @@ const (
 	MetadataKeyPhaseCount         = "phase_count"              // int
 	MetadataKeyForcedTerminal     = "forced_terminal"          // bool
 	MetadataKeyPlanRegenerations  = "plan_regeneration_events" // []map[string]interface{}
-	MetadataKeyExecutionRequestID = "execution_request_id"     // owning request/segment ID on terminal execution results
+	MetadataKeyExecutionRequestID = "execution_request_id"     // owning request/segment ID on execution and individual step results
 )
 
 // Phase context keys for context-aware tiered re-selection (Issue 7).

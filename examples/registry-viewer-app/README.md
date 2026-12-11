@@ -670,9 +670,18 @@ than presented as globally accurate. Stored execution duration and observed step
 timestamps remain available in the summary; independent LLM duration and call
 counts are loaded with the requested evidence, not reconstructed for every row.
 
-For HITL resume records, elapsed observation ignores restored pre-checkpoint
-steps and uses resume-owned steps/phases plus later LLM evidence. This prevents
-the human approval wait from being presented as active compute time.
+For new execution records, each step's `metadata["execution_request_id"]`
+identifies the invocation that produced it. Elapsed observation uses only steps
+owned by the displayed invocation, plus that invocation's LLM evidence. Restored
+steps remain visible in the DAG, but their timestamps cannot add worker downtime
+or a human approval wait to the current invocation's duration. This also works
+when several workers have resumed the same plan.
+
+Older application-recovery records have no per-step owner. When their steps carry
+`plan_source=application_resume`, the Viewer uses the stored phase-loop duration
+instead of guessing a boundary from historical timestamps. Legacy HITL records
+retain the checkpoint/`hitl_resume` boundary fallback. Stored phase-loop duration
+remains a lower bound for elapsed duration in all cases.
 
 ### Full Flow when a plan is rejected
 

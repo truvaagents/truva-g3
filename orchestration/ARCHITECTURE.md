@@ -3295,9 +3295,10 @@ This section describes how that public API connects to the request runner.
 
 Version 1 stores exact skill identities and versions, activation and resource
 choices, diagnostics and cache context. The application saves it together with
-the plan, phase number and completed results under the same execution record.
-The snapshot does not store the plan, tool results, credentials, worker claim
-or trace context. The API does not provide storage or a worker implementation.
+the plan, phase number and all known terminal results under the same execution
+record, including failures and skips. The application reconciles unknown tool
+outcomes separately before restoring them. The snapshot does not store the plan,
+tool results, credentials, worker claim or trace context. The API does not provide storage or a worker implementation.
 
 After skill initialization and before `BeforePlanning`, the request runner
 binds capture to the current request's synchronized skill holder. Hooks that
@@ -3330,9 +3331,20 @@ The phase loop counts each step ID once across saved results and admitted
 plans, preserving `MaxTotalSteps` across recovery. Application recovery uses
 `plan_source=application_resume`, log operation
 `application_resume_skip_validation` and trace event
-`orchestrator.resume.validation_skipped`. Explicit HITL resume mode retains
-its existing labels. The saved-plan branch controls validation behavior
-independently of these diagnostic labels.
+`orchestrator.resume.validation_skipped`. Executor prepopulation logs use
+`application_resume_prepopulate`. Explicit HITL resume mode retains its existing
+labels. The saved phase number is set before opening the phase span and updating
+activity status. The saved-plan branch controls validation behavior independently
+of these diagnostic labels.
+
+Both orchestration and executor prepopulation restore saved outcomes in
+`(StartTime, StepID)` order, including failures and skips. A saved failure remains
+a failure even when the restored plan has no new calls to execute. New step
+results receive `metadata["execution_request_id"]` before completion callbacks
+run; restored results keep their producing invocation's ID. This diagnostic
+field does not grant authorization or replace the application's worker claim.
+The Registry Viewer uses it to exclude historical steps from the current
+invocation's elapsed-time envelope while retaining those steps in the DAG.
 
 Buffered and streaming requests reuse `ResumeCandidates` to check current
 binding membership, configured limits and exact saved versions and hashes.

@@ -1379,7 +1379,7 @@ Keep one execution record that connects these values:
 | --- | --- |
 | Original request and metadata | Tell the replacement worker what the user asked for. |
 | Plan and phase number | Identify the work to continue and its place in a multi-phase request. |
-| Completed step results | Let later steps reuse results without repeating completed calls. |
+| Known terminal step results (successes, failures and skips) | Preserve what already finished, so recovery neither repeats those calls nor runs dependents of a known failure. |
 | `ResumeState` | Preserve the exact skill versions and the skill choices already made. Version 1 also stores skill cache information. |
 | Execution owner, worker claim and deadline | Let the application check who may continue, which worker currently owns the work and whether it may still run. |
 
@@ -1388,8 +1388,9 @@ worker permission to process an execution. Your application must prevent two
 workers from claiming and running the same work at the same time.
 
 Save the plan and skill snapshot together, using a transaction or an equivalent
-consistency guarantee from your storage system. Keep successful step results
-associated with that same execution and plan. `ResumeState` alone is not a
+consistency guarantee from your storage system. Keep every known terminal step
+result associated with that same execution and plan. Here, **terminal** means
+the step has finished, not that it succeeded. `ResumeState` alone is not a
 complete execution record.
 
 #### Step 2: Capture skill state before tools run
@@ -1448,7 +1449,25 @@ HITL check can still pause or reject it.
 
 #### Step 3: Record completed work
 
-After each successful step, save its result under the framework's step ID.
+Save every known terminal `StepResult` under the framework's step ID, including
+successes, failures and skips. Do not filter saved results with `result.Success`.
+For example, suppose fetching a stock price returns HTTP 400 and the message
+step depends on that price. Save the failed price result. Recovery will preserve
+that failure, avoid repeating the price call and skip the dependent message.
+Save the skip as well, so a later worker sees the same outcome.
+
+A callback alone does not prove that an external action finished. If a timeout,
+cancellation or lost connection leaves the tool's outcome unknown, save that
+uncertainty separately and reconcile it before deciding what to restore. Do not
+turn an unknown outcome into a terminal failure or success. A human-approval
+pause is also not a completed tool call; use the HITL resume flow for it.
+
+Keep each result's timestamps and metadata unchanged. New results include
+`metadata["execution_request_id"]`, the ID of the invocation that produced the
+result. The executor sets it before completion callbacks run. Restored results
+keep their original IDs; the Registry Viewer uses them to exclude earlier
+workers' steps and downtime from the current invocation's elapsed duration.
+
 A step callback without a context parameter can reuse the skill snapshot from
 the preceding planning hook. It should not try to capture state from a new,
 empty context.
@@ -1503,7 +1522,11 @@ return response, nil
 ```
 
 `WithCompletedSteps` expects a `map[string]*orchestration.StepResult`, keyed
-by step ID. Use only verified completed results from the same execution.
+by step ID. Supply every verified terminal outcome from the same execution,
+including failures and skips, with each map key equal to its result's `StepID`.
+The framework restores them in `StartTime` order, using `StepID` to break ties,
+so the result and synthesis input have a stable order. It preserves the saved
+outcomes; restoring a known failure does not request a retry.
 `ProcessRequestStreaming` accepts the same restored context if your worker
 streams responses.
 

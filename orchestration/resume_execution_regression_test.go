@@ -163,7 +163,10 @@ func TestResumeExecutionTelemetryDistinguishesHITL(t *testing.T) {
 				}
 			})
 			plan := validAfterPlanningContractPlan()
-			plan.PhaseNumber = 1
+			plan.PhaseNumber = 3
+			pending := plan.Steps[0]
+			pending.StepID = "step-2"
+			plan.Steps = append(plan.Steps, pending)
 			var ctx context.Context
 			var err error
 			if hitl {
@@ -183,19 +186,50 @@ func TestResumeExecutionTelemetryDistinguishesHITL(t *testing.T) {
 				t.Fatal(err)
 			}
 			o := resumeStateOrchestrator(t, nil, nil, &skillLifecycleAIClient{responses: []string{"done"}}, nil)
+			logger := &resumeOutcomeLogger{}
+			o.executor.logger = logger
 			o.telemetry = skillOTelTestTelemetry{tracer: provider.Tracer("resume-regression")}
 			resumeStateTool(t, o, `{"result":"done"}`)
+			ctx = WithCompletedSteps(ctx, map[string]*StepResult{"step-1": {StepID: "step-1", Success: true, Response: "saved"}})
 			_, execution, err := o.ProcessRequestWithExecution(ctx, "request", nil)
-			if err != nil || execution == nil || len(execution.Steps) != 1 {
+			if err != nil || execution == nil || len(execution.Steps) != 2 {
 				t.Fatalf("execution: %v %+v", err, execution)
 			}
-			if execution.Steps[0].Metadata["plan_source"] != source {
-				t.Fatalf("plan source = %v", execution.Steps[0].Metadata["plan_source"])
+			if execution.Steps[1].Metadata["plan_source"] != source {
+				t.Fatalf("plan source = %v", execution.Steps[1].Metadata["plan_source"])
+			}
+			wantOperation := "application_resume_prepopulate"
+			if hitl {
+				wantOperation = "hitl_resume_prepopulate"
+			}
+			foundOperation := false
+			for _, operation := range logger.operations {
+				if operation == wantOperation {
+					foundOperation = true
+				}
+				if operation == "hitl_resume_prepopulate" && !hitl {
+					t.Fatal("ordinary recovery labelled HITL")
+				}
+			}
+			if !foundOperation {
+				t.Fatal("missing recovery log")
 			}
 			count := 0
 			for _, span := range recorder.Ended() {
 				for _, e := range span.Events() {
 					if e.Name == "hitl.resume.validation_skipped" || e.Name == "orchestrator.resume.validation_skipped" {
+						if span.Name() != "orchestrator.phase.3" {
+							t.Fatalf("wrong phase span %q", span.Name())
+						}
+						phase := int64(0)
+						for _, attr := range e.Attributes {
+							if string(attr.Key) == "phase_number" {
+								phase = attr.Value.AsInt64()
+							}
+						}
+						if phase != 3 {
+							t.Fatalf("event phase=%d", phase)
+						}
 						if e.Name != event {
 							t.Fatalf("wrong event %q", e.Name)
 						}
