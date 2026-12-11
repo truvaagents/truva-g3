@@ -47,6 +47,7 @@ const config: Config = {
           routeBasePath: 'docs',
           sidebarPath: './sidebars.ts',
           exclude: [
+            '**/AGENTS.md',
             'DOCUMENTATION_STRATEGY_NEW.md',
             'PAPER_DRAFT_*.md',
             'PAPER_NOVELTY_ASSESSMENT.md',

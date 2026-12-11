@@ -102,5 +102,32 @@ respective testing requirements.
 
 ## Docs changes
 
+Write documentation that teaches developers how to solve real problems, from
+junior to expert level. This applies across the repository, including guides,
+module READMEs, architecture documents and example documentation.
+
+- Use simple, direct English for an international audience. Explain unfamiliar
+  terms and abbreviations before relying on them; avoid idioms and unnecessary
+  jargon. Keep advanced explanations just as clear as introductory ones.
+- Introduce the problem, purpose and basic concepts before implementation details.
+  In tutorials, guide the reader through a working solution with explained code
+  samples, prerequisites, expected results and ways to verify success.
+- Make examples usable: identify imports, configuration and where code belongs.
+  Clearly label fragments, placeholders and application-owned helpers. Check
+  samples against current APIs; do not present illustrative helpers as framework
+  APIs or imply untested code was verified.
+- Build from a simple common path to relevant advanced cases, explaining choices,
+  trade-offs, failures and limits. Keep precise reference material easy to find.
+  Match detail to the document's purpose; a reference table need not become a
+  full tutorial.
+- When a relevant implementation exists under `examples/`, link to it and the
+  specific files or functions that demonstrate the behavior. Explain how it
+  relates to the guide and any differences from the tutorial. For runnable
+  examples, show the documented `setup.sh` workflow. Verify references against
+  current code; the guide must remain understandable without opening the example.
+
+See [docs/AGENTS.md](docs/AGENTS.md) for tutorial structure, sample verification
+and example-linking guidance.
+
 Treat `*.md` edits as needing explicit human sign-off before commit — propose the
 change and stop at "ready to commit" rather than committing docs automatically.
