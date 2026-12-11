@@ -2042,6 +2042,7 @@ These features are not yet implemented but could be added:
 - `ServiceCapabilityConfig` - Configuration for service-based provider
 - `WorkflowDefinition` - YAML workflow structure
 - `ExecutionResult` - Execution results
+- `ResumeState` - Versioned skill snapshot for application-managed recovery; plan, completed results and ownership remain application-managed
 - `StreamingOrchestratorResponse` - Streaming response with accumulated content and metadata
 - `StepCallback` - Callback type for per-step progress notifications
 - `LLMDebugStore` - Interface for LLM debug payload storage
@@ -2064,6 +2065,8 @@ These features are not yet implemented but could be added:
 - `ConfigResolution` / `ConfigResolutionResult` - Explicit defaults/environment/code resolution contract
 
 ### Key Functions
+- `CaptureResumeState(ctx)` - Copy skill state from an initialized pipeline-hook context
+- `WithResumeState(ctx, state)` - Restore skill state on a fresh host context without granting approval or ownership; compose with `WithPlanOverride` and `WithCompletedSteps` after validating the execution record. See [ordinary recovery](../docs/orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
 - `CreateOrchestrator(config, deps)` - Create orchestrator with dependencies
 - `CreateResolvedOrchestrator(config, deps)` - Canonical environment-free, error-returning constructor
 - `CreateOrchestratorFromEnvironment(deps, opts...)` - Strict environment resolution followed by canonical construction

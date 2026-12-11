@@ -815,6 +815,7 @@ eligibility. Other skill environment values fill only code fields left unset.
 | Runtime policy ID | 128 bytes | none (code-only) | `SkillConfig.RuntimePolicyID` |
 | Trusted explicit activations / resource requests | 32 / 32 | none | `WithTrustedSkillActivations` / `WithTrustedSkillResourceRequests` |
 | Expected capability hints | 32 values, 128 bytes each | none | `WithSkillExpectedCapabilities` |
+| Application-managed resume state | 256 KiB encoded JSON, version 1 | none (fixed envelope) | `MaxResumeStateBytes` / `ResumeStateVersion`; capture and restore reject overflow |
 
 The selector temperature (`0.01`), deliberately unset provider-native response
 format, strict JSON body validation, two-attempt ceiling, framework prompts, and
