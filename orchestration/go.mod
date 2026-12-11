@@ -8,8 +8,8 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/stretchr/testify v1.12.1
-	github.com/truvaagents/truva-g3/core v0.7.0
-	github.com/truvaagents/truva-g3/telemetry v0.7.0
+	github.com/truvaagents/truva-g3/core v0.7.1
+	github.com/truvaagents/truva-g3/telemetry v0.7.1
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0

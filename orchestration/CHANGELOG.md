@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.7.1
+
+- Use `CaptureResumeState` and `WithResumeState` with `WithPlanOverride` and
+  `WithCompletedSteps` to resume a saved plan with its pinned skill versions.
+  The application persists the state and controls which worker may resume it.
+  See the [recovery walkthrough](../docs/orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
+- Restore successful, failed and skipped steps in a stable order. Saved steps
+  count once toward the step budget. A saved delegation result lets the
+  replacement worker refine and run pending tools without repeating the
+  delegation.
+
 ## v0.7.0
 
 Requires Go 1.27.4 or newer. See the [root changelog](../CHANGELOG.md)

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.7.1
+
+This coordinated release adds application-managed recovery to orchestration.
+Upgrade the framework modules your application uses together.
+
+- A replacement worker can restore the saved plan, terminal step results and
+  pinned skill versions to finish pending work. See the
+  [recovery walkthrough](docs/orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
+- The Registry Viewer example uses the producing execution ID on step results
+  to exclude earlier workers’ steps from the current worker’s elapsed time
+  while keeping them visible in the execution graph.
+
 ## v0.7.0
 
 All seven framework modules share version v0.7.0 and require Go 1.27.4 or

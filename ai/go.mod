@@ -9,8 +9,8 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.64.2
 	github.com/aws/smithy-go v1.28.11
 	github.com/stretchr/testify v1.12.1
-	github.com/truvaagents/truva-g3/core v0.7.0
-	github.com/truvaagents/truva-g3/telemetry v0.7.0
+	github.com/truvaagents/truva-g3/core v0.7.1
+	github.com/truvaagents/truva-g3/telemetry v0.7.1
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
 )
