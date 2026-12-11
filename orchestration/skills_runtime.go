@@ -59,10 +59,9 @@ type skillExecutionStateContextKey struct{}
 type skillExecutionHolderContextKey struct{}
 type checkpointSkillStateContextKey struct{}
 
-// skillFreeCheckpointResumeContextKey is an internal provenance marker set
-// only by BuildResumeContext. It distinguishes a checkpoint that genuinely
-// predates skills (or carries an explicitly empty compatibility snapshot) from
-// a new request whose caller merely set the public resume-mode flag.
+// skillFreeCheckpointResumeContextKey records a skill-free checkpoint restored
+// by BuildResumeContext or WithResumeState, including legacy empty snapshots.
+// Merely setting the public resume-mode flag does not establish this provenance.
 type skillFreeCheckpointResumeContextKey struct{}
 
 type checkpointSkillState struct {

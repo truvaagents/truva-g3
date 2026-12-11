@@ -1353,9 +1353,89 @@ A selector model or runtime-policy deployment change while the request is
 suspended does not fail resume. The difference is diagnostic, and the current
 behavior identity is used for new continuation/synthesis cache decisions.
 
-A legacy checkpoint with no skill state remains skill-free. Host code should
-always resume through `ResumeCoordinator`, which calls `BuildResumeContext`
-after a durable claim, rather than reconstructing resume context manually.
+A legacy checkpoint with no skill state remains skill-free. Genuine HITL
+resumes always use `ResumeCoordinator`, which calls `BuildResumeContext` after
+a durable claim, rather than reconstructing approval context manually.
+
+### Application-managed recovery without a human approval
+
+An application with its own durable worker can use `CaptureResumeState(ctx)`
+from an initialized pipeline-hook context. Version 1 captures the pinned skill
+state and cache context only. Capture before `ProcessRequest` initializes the
+request returns `ErrResumeStateUnavailable`. The returned value is isolated
+from later runtime updates and caller mutation.
+
+Persist this snapshot with the saved plan (including its phase number) and
+completed results in an execution-owned record. Register the persistence hook
+last among `AfterPlanning` hooks, after hooks that may change or reject the
+plan, and implement `core.RequiredAfterPlanningHook` so a failed save stops
+dispatch. Persist a copy and return the input plan unchanged. A successful
+save records a candidate for recovery; it does not establish that subsequent
+HITL or execution admission checks succeeded.
+
+At this hook, `plan.PhaseNumber` is not yet finalized by the phase loop and
+can be zero. Maintain the phase number in request-local application state,
+starting at one and advancing once per successfully persisted new plan. Seed
+that state from the saved phase on recovery, and stamp the persisted plan copy.
+The overridden recovery phase does not invoke `AfterPlanning` again; the next
+newly planned phase advances the counter. Do not hard-code every saved phase
+to one or infer the phase from a planner-generated identifier.
+
+Step callbacks without a context can keep the preceding skill snapshot while
+recording successful results. A plan-boundary snapshot does not include
+selections made later during synthesis; choose capture boundaries to match the
+recovery behavior your application promises.
+
+After verifying the record's owner, claim and deadline, and reconciling any
+uncertain tool effects, restore onto a fresh worker context. Validate the
+saved plan and rerun any application-specific admission checks required now:
+`WithPlanOverride` treats it as authoritative and bypasses planner generation,
+planner validation and `AfterPlanning` hooks for that restored phase. Current
+skill validation and configured HITL checks still run. The snapshot itself
+does not carry approval.
+
+```text
+Application validates ownership + saved plan + current admission
+  → WithResumeState + WithPlanOverride + WithCompletedSteps
+  → current skill validation + configured HITL checks
+  → remaining tool execution
+```
+
+For an already validated application record:
+
+```go
+// saved is the application's validated, consistently persisted execution record.
+resumeCtx, err := orchestration.WithResumeState(workerCtx, saved.ResumeState)
+if err != nil {
+    return err
+}
+resumeCtx = orchestration.WithPlanOverride(resumeCtx, saved.Plan)
+resumeCtx = orchestration.WithCompletedSteps(resumeCtx, saved.CompletedSteps)
+response, err := orchestrator.ProcessRequest(resumeCtx, saved.Request, saved.Metadata)
+// ProcessRequestStreaming accepts the same restored context.
+```
+
+The worker context must carry current cancellation, authorization and trace
+correlation. The snapshot grants no ownership, approval or tool permission and
+contains no dedicated credential or trace fields. Do not accept it as user
+metadata or manufacture an approved HITL checkpoint to recover ordinary work.
+It does not implement scheduling, credential renewal or exactly-once effects.
+
+`WithResumeState` validates the version and structural integrity before
+installing the state. At execution start the runtime also checks current
+binding membership, runtime limits and exact immutable versions. Removed
+bindings fail recovery; new bindings cannot change a recorded skill-free run.
+Current runtime policy determines continuation cache decisions.
+
+The version-1 JSON representation is bounded to 256 KiB by
+`MaxResumeStateBytes`, including diagnostics. Unknown versions and malformed
+state return `ErrInvalidResumeState`; an oversized snapshot also matches
+`ErrSkillLimitExceeded` through `errors.Is`. Stop on these errors rather than
+silently restoring only the plan. This is a fixed serialization envelope;
+normal skill-runtime limits remain configurable. Applications enforce input
+limits before decoding stored JSON and control persistence access/retention.
+The snapshot excludes instruction and resource bodies and preserves its text
+fields without sanitization.
 
 ---
 

@@ -125,9 +125,12 @@ func GetMetadata(ctx context.Context) map[string]interface{} {
 // When set, ProcessRequest/ProcessRequestStreaming will skip LLM plan generation.
 const planOverrideContextKey orchestratorContextKey = "orchestrator_plan_override"
 
-// WithPlanOverride injects a pre-approved plan into context for HITL resume.
-// When set, the orchestrator will use this plan instead of generating a new one via LLM.
-// This is critical for HITL resume flows to ensure step IDs remain stable.
+// WithPlanOverride injects a saved plan for HITL or application-managed recovery.
+// The orchestrator uses this plan instead of generating a new one via LLM,
+// preserving step IDs. It does not grant approval or execution ownership.
+// For ordinary recovery, pair it with WithResumeState and WithCompletedSteps
+// after the application validates ownership and reconciles incomplete effects.
+// Genuine HITL resumes use ResumeCoordinator, which composes these contexts.
 //
 // Usage:
 //
@@ -160,7 +163,9 @@ const completedStepsContextKey orchestratorContextKey = "orchestrator_completed_
 
 // WithCompletedSteps injects already-completed step results into context.
 // The executor will skip these steps and use the provided results for dependency resolution.
-// This prevents re-execution of steps that were completed before a HITL checkpoint.
+// For ordinary recovery, pair it with WithResumeState and WithPlanOverride.
+// The application must verify these results belong to the saved execution and
+// reconcile incomplete effects; this helper cannot establish external idempotency.
 //
 // Usage:
 //
