@@ -161,7 +161,8 @@ func GetPlanOverride(ctx context.Context) *RoutingPlan {
 // The executor will skip these steps and use the cached results.
 const completedStepsContextKey orchestratorContextKey = "orchestrator_completed_steps"
 
-// WithCompletedSteps injects already-completed step results into context.
+// WithCompletedSteps injects known terminal step outcomes into context, including
+// successes, failures and skips. Unknown in-flight outcomes require reconciliation.
 // The executor will skip these steps and use the provided results for dependency resolution.
 // For ordinary recovery, pair it with WithResumeState and WithPlanOverride.
 // The application must verify these results belong to the saved execution and
@@ -2088,8 +2089,12 @@ func (o *AIOrchestrator) executePhaseLoop(
 	var resumeOverride *RoutingPlan
 	if override := GetPlanOverride(ctx); override != nil {
 		resumeOverride = override
+		if override.PhaseNumber > 0 {
+			phaseCount = override.PhaseNumber - 1
+		}
 		if priorResults := GetCompletedSteps(ctx); priorResults != nil {
-			for stepID, result := range priorResults {
+			for _, stepID := range sortedCompletedStepIDs(priorResults) {
+				result := priorResults[stepID]
 				allStepResults[stepID] = result
 				allStepsList = append(allStepsList, *result)
 				executedStepIDs = append(executedStepIDs, stepID)
@@ -2182,13 +2187,9 @@ func (o *AIOrchestrator) executePhaseLoop(
 		var err error
 		var planSource string
 		restoringPlan := resumeOverride != nil
-		snapshotPhase := phaseCount
-		if resumeOverride != nil && resumeOverride.PhaseNumber > 0 {
-			snapshotPhase = resumeOverride.PhaseNumber
-		}
 		phaseCtx = withExecutionRunSnapshot(
 			phaseCtx,
-			newExecutionRunSnapshot(snapshotPhase, allStepResults, executedStepIDs, continuationNote),
+			newExecutionRunSnapshot(phaseCount, allStepResults, executedStepIDs, continuationNote),
 		)
 
 		if resumeOverride != nil {
@@ -2209,7 +2210,6 @@ func (o *AIOrchestrator) executePhaseLoop(
 				validationEvent = "hitl.resume.validation_skipped"
 			}
 			plan = resumeOverride
-			phaseCount = resumeOverride.PhaseNumber
 			resumeOverride = nil
 
 			if o.logger != nil {

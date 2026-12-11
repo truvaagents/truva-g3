@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 const (
@@ -145,4 +146,23 @@ func cloneValidatedResumeState(state ResumeState) (ResumeState, error) {
 		return ResumeState{}, fmt.Errorf("%w: %w", ErrInvalidResumeState, ErrSkillIntegrity)
 	}
 	return cloned, nil
+}
+
+// sortedCompletedStepIDs gives saved outcomes a stable execution order without
+// filtering failures or skips. Map keys are the persisted framework step IDs.
+func sortedCompletedStepIDs(results map[string]*StepResult) []string {
+	ids := make([]string, 0, len(results))
+	for id, result := range results {
+		if result != nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		left, right := results[ids[i]], results[ids[j]]
+		if !left.StartTime.Equal(right.StartTime) {
+			return left.StartTime.Before(right.StartTime)
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
 }

@@ -489,18 +489,26 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 		}
 
 		planRelevantCount := 0
-		for stepID, cachedResult := range completedSteps {
+		for _, stepID := range sortedCompletedStepIDs(completedSteps) {
+			cachedResult := completedSteps[stepID]
 			// Always make available for template resolution ({{step-N.response.data.field}})
 			stepResults[stepID] = cachedResult
 
 			if planStepIDs[stepID] {
-				// HITL resume: step is in current plan, mark as executed
+				// A known terminal outcome in the saved plan must not be executed again.
 				executed[stepID] = true
 				result.Steps = append(result.Steps, *cachedResult)
+				if !cachedResult.Success {
+					result.Success = false
+				}
 				planRelevantCount++
 				if e.logger != nil {
-					e.logger.DebugWithContext(ctx, "Pre-populated completed step from checkpoint", map[string]interface{}{
-						"operation":  "hitl_resume_prepopulate",
+					operation := "application_resume_prepopulate"
+					if _, hitlResume := IsResumeMode(ctx); hitlResume {
+						operation = "hitl_resume_prepopulate"
+					}
+					e.logger.DebugWithContext(ctx, "Restored known step outcome", map[string]interface{}{
+						"operation":  operation,
 						"request_id": requestID,
 						"plan_id":    plan.PlanID,
 						"step_id":    stepID,
@@ -695,6 +703,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 							Duration:  time.Since(stepStartTime),
 						}
 
+						annotateStepExecution(&panicResult, requestID)
 						stepResults[s.StepID] = &panicResult
 						result.Steps = append(result.Steps, panicResult)
 						executed[s.StepID] = true
@@ -727,6 +736,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 				// Execute the step
 				stepResult := e.executeStep(stepCtx, s)
+				annotateStepExecution(&stepResult, requestID)
 
 				// Persist template auto-include metadata for DAG visualization (Phase 12)
 				if len(autoIncludes) > 0 {
@@ -1296,6 +1306,7 @@ func (e *SmartExecutor) skipStepsWithFailedDeps(
 			Duration:    0,
 			Metadata:    skipMeta,
 		}
+		annotateStepExecution(&skippedResult, requestID)
 		stepResults[step.StepID] = &skippedResult
 		result.Steps = append(result.Steps, skippedResult)
 		skippedStepIndex := len(result.Steps) - 1
@@ -4835,6 +4846,7 @@ func (e *SmartExecutor) applyRefinementDecisions(
 			}
 
 			resultsMutex.Lock()
+			annotateStepExecution(&skippedResult, requestID)
 			stepResults[step.StepID] = &skippedResult
 			result.Steps = append(result.Steps, skippedResult)
 			skippedStepIndex := len(result.Steps) - 1
@@ -4958,4 +4970,18 @@ func NewExecutor() *SimpleExecutor {
 			httpClient:     tracedClient,
 		},
 	}
+}
+
+// Record ownership before persistence callbacks run. Restored outcomes keep
+// their original owner, even across multiple worker takeovers.
+func annotateStepExecution(result *StepResult, requestID string) {
+	if requestID == "" {
+		return
+	}
+	metadata := cloneInterfaceMap(result.Metadata)
+	if metadata == nil {
+		metadata = make(map[string]interface{})
+	}
+	metadata[MetadataKeyExecutionRequestID] = requestID
+	result.Metadata = metadata
 }

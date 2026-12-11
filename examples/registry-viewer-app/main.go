@@ -2861,6 +2861,22 @@ func executionObservationWindow(execution *StoredExecution) (time.Time, time.Tim
 	if execution == nil || execution.Result == nil {
 		return start, end
 	}
+	// New records identify each step's producing invocation. This remains
+	// reliable after repeated takeovers, unlike plan_source alone.
+	hasStepOwners := false
+	legacyApplicationResume := false
+	for i := range execution.Result.Steps {
+		step := &execution.Result.Steps[i]
+		if owner, _ := step.Metadata["execution_request_id"].(string); owner != "" {
+			hasStepOwners = true
+		}
+		legacyApplicationResume = legacyApplicationResume || stepPlanSource(step) == "application_resume"
+	}
+	if !hasStepOwners && legacyApplicationResume {
+		// Older application resumes have no reliable invocation boundary.
+		// Retain the phase-loop duration instead of charging worker downtime.
+		return start, end
+	}
 	resumeExecution := execution.Metadata["resume_checkpoint_id"] != ""
 	resumeBoundary := resumeObservationBoundary(execution)
 	for i := range execution.Result.Steps {
@@ -2868,7 +2884,12 @@ func executionObservationWindow(execution *StoredExecution) (time.Time, time.Tim
 		if result.StartTime == nil {
 			continue
 		}
-		if resumeExecution && (resumeBoundary.IsZero() || result.StartTime.Before(resumeBoundary)) {
+		if hasStepOwners {
+			owner, _ := result.Metadata["execution_request_id"].(string)
+			if owner == "" || owner != execution.RequestID {
+				continue
+			}
+		} else if resumeExecution && (resumeBoundary.IsZero() || result.StartTime.Before(resumeBoundary)) {
 			continue
 		}
 		candidateEnd := *result.StartTime
