@@ -3,6 +3,7 @@ package resilience
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,19 +75,55 @@ func TestRetryMaxAttemptsExceeded(t *testing.T) {
 	}
 
 	attempts := 0
+	firstErr := errors.New("temporary error")
 	testErr := errors.New("persistent error")
 
 	err := Retry(context.Background(), config, func() error {
 		attempts++
+		if attempts < config.MaxAttempts {
+			return firstErr
+		}
 		return testErr
 	})
 
 	if !errors.Is(err, core.ErrMaxRetriesExceeded) {
 		t.Errorf("Expected ErrMaxRetriesExceeded, got: %v", err)
 	}
+	if !errors.Is(err, testErr) {
+		t.Errorf("errors.Is(%v, %v) = false, want true for the final attempt error", err, testErr)
+	}
+	if errors.Is(err, firstErr) {
+		t.Errorf("errors.Is(%v, %v) = true, want false for an earlier attempt error", err, firstErr)
+	}
+	if want := "max retry attempts (3) exceeded for persistent error: " + core.ErrMaxRetriesExceeded.Error(); err == nil || err.Error() != want {
+		t.Errorf("Retry() error = %q, want %q", err, want)
+	}
 
 	if attempts != 3 {
 		t.Errorf("Expected 3 attempts, got %d", attempts)
+	}
+}
+
+func TestRetryMaxAttemptsExceededPreservesTypedError(t *testing.T) {
+	config := &RetryConfig{MaxAttempts: 2}
+	firstErr := &fs.PathError{Op: "open", Path: "first", Err: fs.ErrNotExist}
+	lastErr := &fs.PathError{Op: "open", Path: "last", Err: fs.ErrPermission}
+
+	attempts := 0
+	err := Retry(context.Background(), config, func() error {
+		attempts++
+		if attempts == 1 {
+			return firstErr
+		}
+		return lastErr
+	})
+
+	var got *fs.PathError
+	if !errors.As(err, &got) {
+		t.Fatalf("errors.As(%v, *fs.PathError) = false, want true for the final attempt error", err)
+	}
+	if got != lastErr {
+		t.Errorf("errors.As matched %v, want final attempt error %v", got, lastErr)
 	}
 }
 
@@ -533,8 +570,11 @@ func TestRetryZeroAttempts(t *testing.T) {
 	})
 
 	// Should immediately fail without any attempts
-	if err == nil {
-		t.Error("Expected error with zero attempts")
+	if !errors.Is(err, core.ErrMaxRetriesExceeded) {
+		t.Errorf("Expected ErrMaxRetriesExceeded with zero attempts, got: %v", err)
+	}
+	if want := "max retry attempts (0) exceeded for <nil>: " + core.ErrMaxRetriesExceeded.Error(); err == nil || err.Error() != want {
+		t.Errorf("Retry() error = %q, want %q", err, want)
 	}
 
 	if attempts != 0 {
