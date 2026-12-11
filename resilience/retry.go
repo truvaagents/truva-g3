@@ -293,7 +293,10 @@ func (r *RetryExecutor) Execute(ctx context.Context, operation string, fn func()
 		r.logger.ErrorWithContext(ctx, "Retry operation failed after all attempts", logData)
 	}
 
-	return fmt.Errorf("max retry attempts (%d) exceeded for %v: %w", r.config.MaxAttempts, lastErr, core.ErrMaxRetriesExceeded)
+	if lastErr == nil {
+		return fmt.Errorf("max retry attempts (%d) exceeded for <nil>: %w", r.config.MaxAttempts, core.ErrMaxRetriesExceeded)
+	}
+	return fmt.Errorf("max retry attempts (%d) exceeded for %w: %w", r.config.MaxAttempts, lastErr, core.ErrMaxRetriesExceeded)
 }
 
 // RetryWithLogging provides backward compatibility function with logging
