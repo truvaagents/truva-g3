@@ -207,8 +207,8 @@ func TestSmartExecutorCancellationAtSubphaseGate(t *testing.T) {
 	executor, plan := newCancellationTestExecutor(transport, 3)
 	executor.catalog.agents["test-tool"].Capabilities = append(executor.catalog.agents["test-tool"].Capabilities,
 		EnhancedCapability{Name: "delegate", Type: core.CapabilityOrchestrator, Endpoint: "/delegate"})
-	// The direct executor's existing wait boundary also handles a blocked
-	// subphase. Cancellation at that boundary must retain restored evidence.
+	// A cancelled request at a blocked subphase must retain restored evidence
+	// rather than returning a circular-dependency error.
 	plan.Steps[0].Metadata["capability"] = "delegate"
 	plan.Steps[0].DependsOn = []string{"step-1"}
 	plan.Steps[1].DependsOn = []string{"step-1"}
