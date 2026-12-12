@@ -34,6 +34,7 @@ and Registry Viewer workflows.
 - [6. Bind skills to an agent](#6-bind-skills-to-an-agent)
 - [7. Runtime lifecycle](#7-runtime-lifecycle)
 - [8. Multi-phase execution, regeneration, and HITL](#8-multi-phase-execution-regeneration-and-hitl)
+  - [Recover a worker between tool calls](#application-managed-recovery-without-a-human-approval)
 - [9. Configuration and customization](#9-configuration-and-customization)
 - [10. Integrity, caching, versions, and consistency](#10-integrity-caching-versions-and-consistency)
 - [11. Skills management lifecycle](#11-skills-management-lifecycle)
@@ -1367,13 +1368,18 @@ halfway through the request.
 
 Use `CaptureResumeState` and `WithResumeState` when your application already
 manages background workers and persistent storage. They let you save and
-restore the skill state used by orchestration. They do not create a worker,
-schedule a job or renew a user's credentials. If execution paused for human
-approval (HITL), use `ResumeCoordinator` instead; it manages that approval flow.
+restore the skill state used by orchestration. Your application manages
+the workers, scheduling and credentials. When execution pauses for human
+approval (HITL), `ResumeCoordinator` manages continuation from the approved
+checkpoint.
 
 #### Step 1: Decide what the application will save
 
-Keep one execution record that connects these values:
+Start with the [`SavedWork` struct and `Resume` function](../reference/API_REFERENCE.md#application-managed-worker-recovery)
+in your Go worker package. The snippets below use those definitions and
+Orchestration v0.7.1. Keep the following values together in storage, including
+the ownership and deadline fields your application manages separately from
+`SavedWork`.
 
 | Value | Purpose |
 | --- | --- |
@@ -1400,59 +1406,118 @@ that hook. This context contains the initialized skill state. The context you
 have before calling `ProcessRequest` does not; capturing from it returns
 `ErrResumeStateUnavailable`.
 
-The following fragment belongs inside your hook. Here, `plan` is the
-`*orchestration.RoutingPlan` received by the hook, and `phaseNumber` comes from
-your application's per-execution phase tracking:
+Add this hook to `worker/capture.go`. It copies the plan before handing it to
+storage so assigning a phase number cannot change the plan that will run.
 
 ```go
-snapshot, err := orchestration.CaptureResumeState(ctx)
-if err != nil {
-    return nil, err
+package worker
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+
+    "github.com/truvaagents/truva-g3/core"
+    "github.com/truvaagents/truva-g3/orchestration"
+)
+
+type captureHook struct {
+    save func(context.Context, *orchestration.RoutingPlan, orchestration.ResumeState) error
 }
 
-// Make a separate plan copy so persistence does not change the running plan.
-planJSON, err := json.Marshal(plan)
-if err != nil {
-    return nil, err
-}
-var savedPlan orchestration.RoutingPlan
-if err := json.Unmarshal(planJSON, &savedPlan); err != nil {
-    return nil, err
-}
-savedPlan.PhaseNumber = phaseNumber
+func (captureHook) Name() string { return "save-worker-plan" }
+func (captureHook) RequireAfterPlanningSuccess() {}
 
-// savePlanAndSkills is your application's storage function, not a framework API.
-// It saves both values together under the current execution and worker claim.
-if err := savePlanAndSkills(ctx, &savedPlan, snapshot); err != nil {
-    return nil, err
+func (h captureHook) AfterPlanning(ctx context.Context, _ *core.PipelineContext,
+    candidate interface{}) (interface{}, error) {
+    plan, ok := candidate.(*orchestration.RoutingPlan)
+    if !ok || plan == nil {
+        return nil, errors.New("expected a routing plan")
+    }
+    snapshot, err := orchestration.CaptureResumeState(ctx)
+    if err != nil {
+        return nil, err
+    }
+    raw, err := json.Marshal(plan)
+    if err != nil {
+        return nil, err
+    }
+    var savedPlan orchestration.RoutingPlan
+    if err := json.Unmarshal(raw, &savedPlan); err != nil {
+        return nil, err
+    }
+    if err := h.save(ctx, &savedPlan, snapshot); err != nil {
+        return nil, err
+    }
+    return plan, nil
 }
-return plan, nil
+
+var _ core.AfterPlanningHook = captureHook{}
+var _ core.RequiredAfterPlanningHook = captureHook{}
 ```
 
-This fragment uses `encoding/json` and the `orchestration` package. The returned
-snapshot is already a separate copy: later runtime changes do not change it.
+Register it at startup on both workers, before creating the orchestrator.
+In this fragment, `deps` is your `orchestration.OrchestratorDependencies` and
+`store.SaveNextPhase` is an application method with the signature of `save`.
 
-Register this hook **last among `AfterPlanning` hooks**, after any hook that
-can change or reject a plan. Make it implement `core.RequiredAfterPlanningHook`
-by adding `RequireAfterPlanningSuccess()` to your hook type. This marker tells
-the framework to stop if saving fails, before tools run. For hook definitions
-and registration, see the [Pipeline Hooks Guide](PIPELINE_HOOKS_GUIDE.md).
+```go
+deps.PipelineHooks = append(deps.PipelineHooks, captureHook{save: store.SaveNextPhase})
+```
 
-At this point, the framework has not yet set the final `plan.PhaseNumber`; it
-can be zero. Start your application's phase counter at one. Advance it after
-each successfully saved new plan, and store that number on the plan copy.
-Keep this counter per execution, not in a shared hook field used by concurrent
-requests. Recovery of later phases is explained below.
+Implement `SaveNextPhase` as one transaction under the execution's current
+worker claim. The orchestrator sets the final phase number **after** this
+hook. Read the last saved phase for this execution (zero for a new request),
+set `savedPlan.PhaseNumber = lastSavedPhase + 1`, then store the copy and
+snapshot together. Keep earlier results. Never share a phase counter across
+requests.
 
-Saving a plan does not mean it has passed all checks. For example, a later
-HITL check can still pause or reject it.
+Only one [required planning hook](PIPELINE_HOOKS_GUIDE.md#42-afterplanninghook)
+is allowed, and it must run last among `AfterPlanning` hooks. If you already
+have one, save the plan at the end of that hook. Returning a storage error
+stops the request before tool dispatch. A successful save still leaves plan
+revalidation and any HITL checks to run.
 
 #### Step 3: Record completed work
 
-Save every known terminal `StepResult` under the framework's step ID, including
-successes, failures and skips. Do not filter saved results with `result.Success`.
-For example, suppose fetching a stock price returns HTTP 400 and the message
-step depends on that price. Save the failed price result. Recovery will preserve
+Install a per-request callback on **each** worker before processing the
+request. In this handler fragment, `workerCtx` is the worker's context.
+Supply a concurrency-safe application function
+`saveObservation(stepID string, data []byte) error` bound to the execution
+and worker claim. It writes each observation to durable storage and keeps
+uncertain outcomes separate from verified results.
+
+```go
+runCtx, cancel := context.WithCancelCause(workerCtx)
+defer cancel(nil)
+runCtx = orchestration.WithStepCallback(runCtx,
+    func(_, _ int, step orchestration.RoutingStep, result orchestration.StepResult) {
+        data, err := json.Marshal(result)
+        if err == nil {
+            err = saveObservation(step.StepID, data)
+        }
+        if err != nil {
+            cancel(err)
+        }
+    })
+```
+
+This fragment uses the `context`, `encoding/json` and `orchestration` imports
+from Step 2. It serializes each result inside the callback, including failures
+and skips. Parallel steps can call it concurrently. The callback cannot return
+an error, so it requests cancellation if a write fails. Check
+`context.Cause(runCtx)` after processing, as shown in Step 4. Cancellation
+cannot undo a call already in progress.
+
+For a working example of concurrent writes, see `dependencyPass.run` and
+`recordStep` in the [dependency review agent](https://github.com/truvaagents/truva-g3/tree/main/examples/dependency-review-agent)
+([orchestration.go](https://github.com/truvaagents/truva-g3/blob/main/examples/dependency-review-agent/orchestration.go)).
+It protects scan updates with a mutex and records write failures. It uses its
+own scan format. The [setup instructions](https://github.com/truvaagents/truva-g3/tree/main/examples/dependency-review-agent#quick-start-recommended)
+cover its provider key, tools and `./setup.sh deploy` workflow. The recovery
+test below exercises `ResumeState` without deploying an agent.
+
+Suppose the price lookup ends in a confirmed failure and the message step
+depends on that price. Save the failed price result. Recovery will preserve
 that failure, avoid repeating the price call and skip the dependent message.
 Save the skip as well, so a later worker sees the same outcome.
 
@@ -1462,15 +1527,16 @@ uncertainty separately and reconcile it before deciding what to restore. Do not
 turn an unknown outcome into a terminal failure or success. A human-approval
 pause is also not a completed tool call; use the HITL resume flow for it.
 
-Keep each result's timestamps and metadata unchanged. New results include
-`metadata["execution_request_id"]`, the ID of the invocation that produced the
-result. The executor sets it before completion callbacks run. Restored results
-keep their original IDs; the Registry Viewer uses them to exclude earlier
-workers' steps and downtime from the current invocation's elapsed duration.
+Keep each result's timestamps and metadata unchanged. When the executor has
+the current request ID, it sets `metadata["execution_request_id"]` before the
+callback runs. Restored results keep their producing request IDs. Registry
+Viewer uses those IDs to decide which step timestamps contribute to the
+current request's elapsed time. The orchestrator adds `phase_number` and
+`plan_source` to newly accumulated results after execution. Do not depend
+on those fields being present in the callback.
 
-A step callback without a context parameter can reuse the skill snapshot from
-the preceding planning hook. It should not try to capture state from a new,
-empty context.
+The step callback has no context parameter. Use the skill snapshot saved by
+the preceding planning hook for that phase.
 
 In the stock-price example, the saved price result lets the replacement worker
 continue to the message step without fetching the price again. However, if a
@@ -1502,31 +1568,29 @@ cache gate. Legacy short-circuit hooks are treated as authoritative responses,
 so migrate a legacy cache hook to the decision API. Authoritative policy
 responses can still stop a recovered request before tools run.
 
-The following fragment assumes those application checks have succeeded.
-`saved` is your application's record from Step 1. `workerCtx` is a fresh worker
-context with current authorization, cancellation and trace correlation:
+In the same handler, pass the context from Step 3 to the
+[application's `Resume` function](../reference/API_REFERENCE.md#application-managed-worker-recovery).
+Here `orchestrator` is the replacement worker's `*orchestration.AIOrchestrator`
+and `saved` is the validated `SavedWork` record. Import `errors` for `errors.Join`.
 
 ```go
-resumeCtx, err := orchestration.WithResumeState(workerCtx, saved.ResumeState)
-if err != nil {
-    return nil, err
+response, err := Resume(runCtx, orchestrator, saved)
+if cause := context.Cause(runCtx); cause != nil {
+    return nil, errors.Join(cause, err)
 }
-resumeCtx = orchestration.WithPlanOverride(resumeCtx, saved.Plan)
-resumeCtx = orchestration.WithCompletedSteps(resumeCtx, saved.CompletedSteps)
-
-response, err := orchestrator.ProcessRequest(resumeCtx, saved.Request, saved.Metadata)
-if err != nil {
-    return nil, err
-}
-return response, nil
+return response, err
 ```
+
+On the first worker, use `orchestrator.ProcessRequest(runCtx, request, metadata)`
+in place of `Resume` and check the cancellation cause the same way. If storage
+failed, reconcile any missing outcomes before allowing another worker to run.
 
 `WithCompletedSteps` expects a `map[string]*orchestration.StepResult`, keyed
 by step ID. Supply every verified terminal outcome from the same execution,
 including failures and skips, with each map key equal to its result's `StepID`.
 The framework restores them in `StartTime` order, using `StepID` to break ties,
-so the result and synthesis input have a stable order. It preserves the saved
-outcomes; restoring a known failure does not request a retry.
+so the result and synthesis input have a stable order. Restoring a known
+failure preserves that outcome without requesting a retry.
 `ProcessRequestStreaming` accepts the same restored context if your worker
 streams responses.
 
@@ -1536,12 +1600,38 @@ credentials; the skill snapshot does not store or restore either. Never accept
 resume state directly from user metadata or create a fake approved HITL
 checkpoint to continue ordinary work.
 
+#### Verify the restart
+
+From the repository root, run the recovery test with Go 1.27.4 or newer. It
+uses a fake tool transport and AI client, so it needs no cluster or provider key.
+
+```bash
+go test ./orchestration -run '^TestResumeStateRecoversInterruptedToolPlan$' -count=1
+```
+
+The test stops the first worker after saving step 1, then loads the JSON
+record into a fresh orchestrator. It checks that the second worker makes one
+tool call for step 2, retains step 1's saved result, and uses the pinned skill
+revision. The [test](https://github.com/truvaagents/truva-g3/blob/v0.7.1/orchestration/resume_state_test.go)
+uses the executor's completion callback to interrupt the request. The worker
+above uses the per-request callback so concurrent requests can save to
+different records.
+
+To verify failure handling and step counting, run these additional tests.
+
+```bash
+go test ./orchestration -count=1 -run '^(TestResumePreservesFailedAndSkippedOutcomes|TestResumeExecutionCountsStepsOnce)$'
+```
+
+Both should pass. The first checks that saved failures and skips survive a
+restart. The second checks that a restored two-step phase exhausts a budget
+of two and leaves room for a third step with a budget of three.
+
 #### Advanced cases: multiple phases and changing deployments
 
-- **Multiple phases:** initialize your phase tracker from the saved phase on
-  recovery. The restored phase skips `AfterPlanning`, so it does not advance
-  that tracker. The next newly planned phase uses the next number. For example,
-  restoring phase 3 must let the next new plan save phase 4, not phase 1.
+- **Multiple phases:** restoring phase 3 skips `AfterPlanning`. The last
+  saved phase stays at 3 until the next new plan calls `SaveNextPhase`,
+  which stores phase 4.
 - **Later skill choices:** a snapshot taken after planning does not contain
   choices made later during synthesis, when the framework prepares the final
   response. Capture at a later context-bearing hook if your recovery contract
@@ -1556,12 +1646,12 @@ checkpoint to continue ordinary work.
   decisions after recovery. Restoring skill state does not freeze every setting
   from the earlier deployment.
 
-For troubleshooting, recovered tool results use `plan_source=application_resume`
-and the trace contains `orchestrator.resume.validation_skipped`. These mean the
-worker reused a saved plan, not that the framework skipped authorization.
-Genuine HITL recovery keeps `plan_source=hitl_resume` and
-`hitl.resume.validation_skipped`. Completed step IDs count only once toward
-`MaxTotalSteps`, including when those steps also appear in the restored plan.
+In the execution record, new results added by the restored phase carry
+`plan_source=application_resume`. Previously saved results keep their original
+metadata. Look for `orchestrator.resume.validation_skipped` on the phase span
+when the worker reaches the saved plan. An approved HITL resume uses
+`plan_source=hitl_resume` and `hitl.resume.validation_skipped`. A step that
+appears in both the saved results and the plan counts once toward `MaxTotalSteps`.
 
 #### Handle invalid or oversized state
 
@@ -1574,6 +1664,23 @@ Unknown versions and malformed state return `ErrInvalidResumeState`. An
 oversized snapshot also matches `ErrSkillLimitExceeded` through `errors.Is`.
 Stop recovery and report the error. Do not silently retry with only the saved
 plan, because that would lose the original skill state.
+
+For example, use this helper in your worker to classify a `WithResumeState`
+error before reporting it. Check the size error first because it also matches
+the general invalid-state error.
+
+```go
+func restoreFailure(err error) string {
+    switch {
+    case errors.Is(err, orchestration.ErrSkillLimitExceeded):
+        return "snapshot exceeds the JSON size limit"
+    case errors.Is(err, orchestration.ErrInvalidResumeState):
+        return "check the snapshot version, contents and worker context"
+    default:
+        return "check the restore error"
+    }
+}
+```
 
 Limit the size of stored input before decoding JSON. Restrict who can read or
 write execution records, and choose how long to retain them. The snapshot

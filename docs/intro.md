@@ -117,7 +117,7 @@ Both run side-by-side on the same cluster.
 ## After your first deploy
 
 - **[Framework Features Guide](/docs/overview/FRAMEWORK_FEATURES_GUIDE)** — the conceptual overview of what's in the framework and how the pieces fit.
-- **[Go Package Reference](/docs/reference/GO_PACKAGE_REFERENCE)** — exported types, interfaces, and signatures on pkg.go.dev.
+- **[Go Package Reference](/docs/reference/GO_PACKAGE_REFERENCE)** — look up exported types and signatures for the Go module version you use.
 - **[Agent Development Guide](/docs/building/AGENT_DEVELOPMENT_GUIDE)** and **[Tool Development Guide](/docs/building/TOOL_DEVELOPMENT_GUIDE)** — patterns for building your own.
 - **[Agent Skills Guide](/docs/orchestration/AGENT_SKILLS_GUIDE)** — author, publish, bind, operate, and troubleshoot reusable skills.
 

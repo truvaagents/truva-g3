@@ -1,40 +1,30 @@
 # Go Package Reference
 
-The canonical Go API reference for TruvaG3 — all exported types, interfaces,
-functions, and their documentation — is hosted on **pkg.go.dev**, regenerated
-automatically on every release.
+Use the [framework API reference](API_REFERENCE.md) for usage examples and
+`go doc` for the exact signatures and comments in the version your application
+builds. The published Go modules are the root framework, AI, Core, Memory,
+Orchestration, Resilience and Telemetry.
 
-**[→ pkg.go.dev/github.com/truvaagents/truva-g3](https://pkg.go.dev/github.com/truvaagents/truva-g3)**
+## Look up a symbol
 
-## What's on pkg.go.dev
+Run these commands from a Go module that uses TruvaG3 Orchestration. The
+recovery symbols shown here are available from v0.7.1.
 
-- **Every exported symbol** across all subpackages: `core/`, `orchestration/`,
-  `memory/`, `ai/`, `tools/`, `telemetry/`, and more.
-- **Doc comments** rendered from the source — same content as `go doc <pkg>`.
-- **Type relationships** — interfaces and the concrete types that implement
-  them, methods, embedded structs.
-- **Examples** that show in the sidebar when source files include
-  `Example_*` test functions.
-- **Versioned views** — pick any tagged release from the version selector.
+```bash
+go list -m github.com/truvaagents/truva-g3/orchestration
+go doc github.com/truvaagents/truva-g3/orchestration.ResumeState
+go doc github.com/truvaagents/truva-g3/orchestration.WithResumeState
+```
 
-## When to use this vs. the docs site
+The first command shows the selected version or workspace module. The next two
+print the snapshot fields and the restore function's signature and contract.
+Use `go doc -all github.com/truvaagents/truva-g3/orchestration` to browse all
+exported symbols in the package.
 
-- **You're reading guides, tutorials, or conceptual material** → stay on the
-  docs site.
-- **You're integrating against a specific function or type and need the exact
-  signature, godoc, or example** → use pkg.go.dev.
-- **You're writing code with an LLM/IDE assistant** → pkg.go.dev is the
-  authoritative machine-readable surface.
+## Browse a released version online
 
-## Why we don't mirror godoc here
-
-Running `go doc` or one of the `godoc → markdown` generators would duplicate
-content that pkg.go.dev already hosts, with two downsides:
-
-1. **Drift.** A generated mirror gets stale between releases. pkg.go.dev
-   re-indexes on every tag.
-2. **Maintenance.** A solo maintainer can't credibly own both a CI generator
-   and the docs site. pkg.go.dev does it for free.
-
-So this page is intentionally one link. The detail lives where it stays
-fresh.
+The [v0.7.1 package listing](https://pkg.go.dev/github.com/truvaagents/truva-g3/orchestration@v0.7.1)
+provides module and version information. pkg.go.dev omits the rendered
+documentation for this release under its license policy. For signatures and
+comments online, see the
+[tagged recovery API source](https://github.com/truvaagents/truva-g3/blob/v0.7.1/orchestration/resume_state.go).

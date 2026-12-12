@@ -239,7 +239,7 @@ and the [Azure OpenAI v1 chat-completions reference](https://learn.microsoft.com
 |------|---------|---------|----------------|
 | Enabled | true | `TRUVAG3_ITERATIVE_PLANNING_ENABLED` | — |
 | Max phases per request | 20 | `TRUVAG3_ITERATIVE_MAX_PHASES` | — |
-| Max total steps (all phases) | 200 | `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | — |
+| Step threshold for [continuing to another phase](ENVIRONMENT_VARIABLES_GUIDE.md#iterative-planning-multi-phase-dag) | 200 | `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | — |
 | Configured phase budget (may be enlarged; see [Execution Limits](#execution-limits)) | 25m | `TRUVAG3_ITERATIVE_PHASE_TIMEOUT` | — |
 | Max validation rounds | 4 | `TRUVAG3_ITERATIVE_MAX_VALIDATION_ROUNDS` | Regen attempts after first validation failure; phase fails if exceeded |
 | Plan/selector correction feedback | 16384 bytes | `TRUVAG3_ITERATIVE_REGENERATION_FEEDBACK_MAX_BYTES` | `IterativePlanning.RegenerationFeedbackMaxBytes`; effective value must be > 0 when validated. Encoded added context, not the full prompt. Also bounds the complete tiered-selector correction section; direct callers use `SetRegenerationFeedbackMaxBytes` before use (0 = shared default, negative rejected), optionally with the value from `ResolveOrchestratorConfig` |
@@ -815,7 +815,7 @@ eligibility. Other skill environment values fill only code fields left unset.
 | Runtime policy ID | 128 bytes | none (code-only) | `SkillConfig.RuntimePolicyID` |
 | Trusted explicit activations / resource requests | 32 / 32 | none | `WithTrustedSkillActivations` / `WithTrustedSkillResourceRequests` |
 | Expected capability hints | 32 values, 128 bytes each | none | `WithSkillExpectedCapabilities` |
-| Application-managed resume state | 256 KiB encoded JSON, version 1 | none (fixed envelope) | `MaxResumeStateBytes` / `ResumeStateVersion`; capture and restore reject overflow |
+| Application-managed resume state | 256 KiB encoded JSON, version 1 | none (fixed envelope) | [`MaxResumeStateBytes` / `ResumeStateVersion`](API_REFERENCE.md#application-managed-worker-recovery). Limit applies to the snapshot alone. [Check oversized snapshots](../orchestration/AGENT_SKILLS_GUIDE.md#handle-invalid-or-oversized-state) with `errors.Is` for both `ErrInvalidResumeState` and `ErrSkillLimitExceeded`. |
 
 The selector temperature (`0.01`), deliberately unset provider-native response
 format, strict JSON body validation, two-attempt ceiling, framework prompts, and

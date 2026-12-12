@@ -670,18 +670,40 @@ than presented as globally accurate. Stored execution duration and observed step
 timestamps remain available in the summary; independent LLM duration and call
 counts are loaded with the requested evidence, not reconstructed for every row.
 
-For new execution records, each step's `metadata["execution_request_id"]`
-identifies the invocation that produced it. Elapsed observation uses only steps
-owned by the displayed invocation, plus that invocation's LLM evidence. Restored
-steps remain visible in the DAG, but their timestamps cannot add worker downtime
-or a human approval wait to the current invocation's duration. This also works
-when several workers have resumed the same plan.
+### Step timing after recovery
 
-Older application-recovery records have no per-step owner. When their steps carry
-`plan_source=application_resume`, the Viewer uses the stored phase-loop duration
-instead of guessing a boundary from historical timestamps. Legacy HITL records
-retain the checkpoint/`hitl_resume` boundary fallback. Stored phase-loop duration
-remains a lower bound for elapsed duration in all cases.
+A step's `metadata["execution_request_id"]` identifies the request that
+produced it. When any step has a nonempty ID, the Viewer uses timestamps only
+from steps whose producing ID matches the selected request. Steps restored
+from earlier workers remain visible in the DAG, including after repeated
+worker restarts.
+
+With the local Viewer running and `jq` installed, replace `orch-102` with a
+request ID from the DAG. The raw section returns the stored JSON as a string,
+so decode it with `fromjson` before selecting fields.
+
+```bash
+request_id=orch-102
+curl -fsS "http://registry.localhost/api/executions/${request_id}/unified?section=raw" |
+  jq -r '.raw_execution_json | fromjson | .request_id as $current |
+    .result.steps[]? | [.step_id, (.metadata.execution_request_id // ""), $current] | @tsv'
+```
+
+The columns show step ID, producing request ID and selected request ID.
+For example, `step-1    orch-101    orch-102` identifies a historical step.
+A blank second column means the producing request is unknown.
+
+If every step lacks a producing ID and any step has
+`plan_source=application_resume`, the Viewer excludes all step timestamps.
+For older human-in-the-loop (HITL) records with a checkpoint ID, it uses the
+earliest `start_time` among steps marked `hitl_resume` as the boundary.
+If none has a start time, the Viewer excludes all step timestamps.
+Records without either kind of recovery evidence can include older step times.
+For all records, the stored phase-loop duration is a lower bound, and timing
+from the selected request's LLM calls can extend **Elapsed**.
+
+See `executionObservationWindow` in [main.go](main.go) and
+`buildExecutionDetailSection` in [execution_detail.go](execution_detail.go).
 
 ### Full Flow when a plan is rejected
 

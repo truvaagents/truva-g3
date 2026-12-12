@@ -2,8 +2,8 @@
 
 This reference describes the source checkout. Native OpenAI Ultrafast, the
 Gemini Neon default, Claude effort/Fast controls, and `AIResponse.ServiceTier`
-were added after `ai/v0.6.2`. Use the matching checkout modules for these
-examples. [AI release notes](https://github.com/truvaagents/truva-g3/blob/main/ai/CHANGELOG.md)
+are available from `ai/v0.7.0`. Application-managed worker recovery is available
+from `orchestration/v0.7.1`. [AI release notes](https://github.com/truvaagents/truva-g3/blob/main/ai/CHANGELOG.md)
 
 
 ## Quick Navigation
@@ -13,6 +13,7 @@ examples. [AI release notes](https://github.com/truvaagents/truva-g3/blob/main/a
 - [Failed-operation views](#failed-operation-view-configuration)
 - [Shared memory interfaces and construction](#shared-memory-interfaces)
 - [Model capabilities and provider adaptation](#model-capability-lookup-and-adaptation)
+- [Application-managed worker recovery](#application-managed-worker-recovery)
 - [Iterative planning configuration](#iterativeplanconfig)
 - [Dispatch evidence and request lifecycle](#step-dispatch-evidence-and-request-lifecycle)
 - [Completion/debug records](#llminteraction-type)
@@ -964,9 +965,11 @@ gate's current dimensions during lookup. Orchestration accepts a cache hit only
 when every consumer-designated reserved dimension has the same presence and
 value in the stored and current maps; a value present on only one side is a
 mismatch. Other opaque dimensions are not enforced until their owning feature
-designates them. Cache reads are bypassed when `ResponseCacheReadDisabled` is
-true. Dimension semantics belong to the feature that adds them; core treats
-their names and values as opaque strings.
+designates them. Core treats the dimension names and values as opaque strings.
+
+On a request with a saved plan, `ResponseCacheReadDisabled()` returns true
+and orchestration rejects cache short-circuits. Authoritative decisions can
+still stop the request. Check the gate [before reading the cache](../orchestration/PIPELINE_HOOKS_GUIDE.md#6-short-circuiting-the-pipeline).
 
 An opt-in decision with no payload returns an error matching
 `orchestration.ErrInvalidPipelineShortCircuitDecision`; an empty or unsupported
@@ -1013,8 +1016,8 @@ At runtime, a rejected required mutation returns
 `Cause`. `orchestration.IsRequiredAfterPlanningError(err)` and
 `orchestration.IsInvalidRequiredAfterPlanningHook(err)` provide stable checks.
 The request stops before phase-plan persistence, HITL evaluation, tool
-execution, or synthesis. Required hooks do not run again for HITL resume plans;
-those plans are restored approved checkpoint state.
+execution, or synthesis. Both HITL and application-managed recovery reuse the
+saved plan without invoking `AfterPlanning` for that phase.
 
 #### Background Redis Retry
 
@@ -4957,6 +4960,100 @@ if err != nil {
 orchestrator, err := orchestration.CreateResolvedOrchestrator(resolved.Config, deps)
 ```
 
+### Application-managed worker recovery
+
+Use these functions when a replacement worker must finish a saved plan using
+the skill versions selected by the original worker. Both are available in
+`github.com/truvaagents/truva-g3/orchestration` from v0.7.1.
+
+```go
+func CaptureResumeState(ctx context.Context) (ResumeState, error)
+func WithResumeState(ctx context.Context, state ResumeState) (context.Context, error)
+
+type ResumeState struct {
+    Version           int                  `json:"version"`
+    SkillState        *SkillExecutionState `json:"skill_state,omitempty"`
+    SkillCacheContext *SkillCacheContext   `json:"skill_cache_context,omitempty"`
+}
+```
+
+Call `CaptureResumeState` with the context passed to a pipeline hook after
+request initialization. A required `AfterPlanning` hook, registered last
+among hooks for that stage, can save the snapshot and a copy of the plan before
+dispatch. Record the phase number on the copy and save known terminal results
+by step ID, including failures and skips. A nil `SkillState` in a valid
+snapshot preserves a skill-free request across deployment changes.
+
+Add this file to your worker package. Your application defines the
+`SavedWork` record and the `Resume` function. Load a fresh copy of the work from
+trusted storage for each attempt. Before calling `Resume`, verify the owner,
+worker claim, deadline and current permissions. Validate the plan and resolve
+any uncertain tool outcomes. Each map entry must hold a non-nil result whose
+`StepID` matches its key.
+
+```go
+package worker
+
+import (
+    "context"
+    "errors"
+
+    "github.com/truvaagents/truva-g3/orchestration"
+)
+
+type SavedWork struct {
+    Request        string
+    Metadata       map[string]interface{}
+    Plan           *orchestration.RoutingPlan
+    CompletedSteps map[string]*orchestration.StepResult
+    ResumeState    orchestration.ResumeState
+}
+
+func Resume(ctx context.Context, orch *orchestration.AIOrchestrator,
+    saved SavedWork) (*orchestration.OrchestratorResponse, error) {
+    if saved.Plan == nil || saved.Plan.PhaseNumber < 1 {
+        return nil, errors.New("missing saved plan or phase number")
+    }
+    for id, result := range saved.CompletedSteps {
+        if id == "" || result == nil || result.StepID != id {
+            return nil, errors.New("invalid saved step result")
+        }
+    }
+
+    ctx, err := orchestration.WithResumeState(ctx, saved.ResumeState)
+    if err != nil {
+        return nil, err
+    }
+    ctx = orchestration.WithPlanOverride(ctx, saved.Plan)
+    ctx = orchestration.WithCompletedSteps(ctx, saved.CompletedSteps)
+    return orch.ProcessRequest(ctx, saved.Request, saved.Metadata)
+}
+```
+
+Pass a fresh context with current credentials, trace context and any
+[step callback](../orchestration/AGENT_SKILLS_GUIDE.md#step-3-record-completed-work).
+The positive phase number is an application safeguard. Without it, the
+orchestrator starts the restored plan at phase 1.
+
+The restored phase keeps its step IDs and skips planner generation, planner
+validation and `AfterPlanning`. Configured human-in-the-loop (HITL) checks
+still apply. A saved success can supply inputs to pending tools. A saved failure
+still skips dependent steps. Each distinct step ID counts once toward
+`MaxTotalSteps`. Approved HITL checkpoints resume through `ResumeCoordinator`.
+
+| Condition | API behavior |
+|---|---|
+| Capture with a nil context or without an initialized request hook context | Returns `ErrResumeStateUnavailable`. |
+| Unsupported version, malformed snapshot, or restore onto a nil or already initialized execution context | Returns an error matching `ErrInvalidResumeState`. |
+| Encoded snapshot exceeds `MaxResumeStateBytes` (256 KiB in version 1) | The error matches both `ErrInvalidResumeState` and `ErrSkillLimitExceeded` via `errors.Is`. |
+| A saved skill binding was removed from the agent configuration | Request startup fails with an error matching `ErrSkillUnavailable`. Startup also checks current limits and the pinned revisions. |
+
+`ResumeStateVersion` is 1. The size limit applies to the JSON snapshot alone.
+Keep the execution record in trusted application storage. Skill instruction
+and resource bodies are excluded, but diagnostic text can contain application
+data. For the full capture and restore sequence, see the
+[worker recovery walkthrough](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
+
 ### Agent Skills
 
 Skills are orchestration-owned, provider-neutral instruction packages. An agent
@@ -5991,8 +6088,8 @@ type IterativePlanConfig struct {
     // Default: 20 | Env: TRUVAG3_ITERATIVE_MAX_PHASES
     MaxPhases int `json:"max_phases"`
 
-    // MaxTotalSteps is the maximum total steps across all phases.
-    // Prevents runaway plan generation.
+    // MaxTotalSteps stops further planning at a phase boundary.
+    // Count each step ID once across saved results and admitted plans.
     // Default: 200 | Env: TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS
     MaxTotalSteps int `json:"max_total_steps"`
 
@@ -6016,8 +6113,8 @@ type IterativePlanConfig struct {
 ```
 
 Fresh model JSON is decoded against the plan-intent contract before validation.
-An empty plan supplies explicit `terminal:true` or a clarification with a
-nonempty question. Initial/continuation generation uses its configured plan-parse
+For an empty plan, use [explicit terminal intent or a clarification](../orchestration/LLM_PLANNING_PROMPT_GUIDE.md#when-no-tool-calls-remain)
+with a nonblank question. Initial/continuation generation uses its configured plan-parse
 retry path; initial unavailable-agent replacements share the hallucination
 recovery budget. During validation regeneration, a parse/intent failure consumes
 `MaxValidationRounds` instead. Continuation unknown-agent recovery makes one
@@ -6025,7 +6122,7 @@ regeneration attempt and returns the original unknown-agent error if it fails;
 it does not use the initial generation's replacement-parse loop. The outer phase
 loop may subsequently attempt fallback regeneration, subject to its existing
 context and preparation gates; the inner attempt is not a whole-request cap.
-Direct/typed plans and approved HITL checkpoints retain their existing contract.
+Direct plans and saved plan overrides bypass the model JSON decoder.
 
 `MaxValidationRounds` is a ceiling, not a guarantee of that many model calls.
 Continuation regeneration checks for conflicts with already executed step IDs
@@ -7096,9 +7193,16 @@ is failed; HITL interruption is suspended. A completed pipeline does not prove a
 that every step succeeded. `StoredExecution` and `ExecutionSummary` expose
 `Lifecycle` and `RecordRevision`; record revision also advances on late effects
 without reverting the latest snapshot. Legacy/direct-plan omissions and zero
-record revision mean unknown, not failure. Resume uses a new linked request ID.
-`MetadataKeyExecutionRequestID` (`execution_request_id`) identifies the owning
-segment on terminal execution results; legacy records may omit it.
+record revision mean unknown, not failure. HITL resume uses a new linked
+request ID.
+
+On an execution result, `MetadataKeyExecutionRequestID` (`execution_request_id`)
+identifies the request that produced the execution record. On an individual
+step, it identifies the request that produced that step. When the executor has
+the request ID, it sets the field before completion callbacks run. Saved steps
+retain the field they were recorded with, including its absence. See the
+[Registry Viewer example](../operations/DEV_TOOLS_GUIDE.md#which-steps-count-toward-elapsed-time)
+for a record with two different producing requests.
 
 Before **each** HTTP dispatch, including retries and corrected inputs,
 `validateDispatchParameters` rejects unresolved reserved references, absent
@@ -7987,7 +8091,7 @@ func GetMetadata(ctx context.Context) map[string]interface{}
 // Calling this alone does not acquire or finalize ownership.
 func BuildResumeContext(ctx context.Context, checkpoint *ExecutionCheckpoint) (context.Context, func(), error)
 
-// Individual context helpers are not alternatives to the resume coordinator.
+// For an approved HITL checkpoint, ResumeCoordinator composes the helpers.
 func WithResumeMode(ctx context.Context, checkpointID string) context.Context
 func WithPlanOverride(ctx context.Context, plan *RoutingPlan) context.Context
 func WithCompletedSteps(ctx context.Context, results map[string]*StepResult) context.Context

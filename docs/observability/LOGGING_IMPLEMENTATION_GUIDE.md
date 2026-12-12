@@ -869,37 +869,25 @@ When logging in HITL-related code, include these fields:
 | `checkpoint_id` | For HITL | Identifies the interrupt/resume checkpoint |
 | `interrupted` | For HITL | Boolean indicating if this request was interrupted |
 
-**Example: HITL checkpoint creation log** (from orchestrator.go)
+For a plan-level approval, look for the following fields in
+[`DefaultInterruptController.CheckPlanApproval`](https://github.com/truvaagents/truva-g3/blob/v0.7.1/orchestration/hitl_controller.go).
+This excerpt runs after the checkpoint has been saved.
 
 ```go
-if o.logger != nil {
-    o.logger.InfoWithContext(ctx, "Plan execution interrupted for human approval", map[string]interface{}{
-        "operation":     "hitl_plan_approval",
-        "request_id":    requestID,
-        "plan_id":       plan.PlanID,
+if c.logger != nil {
+    c.logger.InfoWithContext(ctx, "Plan approval interrupt triggered", map[string]interface{}{
+        "operation":     "hitl_plan_approval_complete",
         "checkpoint_id": checkpoint.CheckpointID,
+        "request_id":    requestID,
+        "reason":        decision.Reason,
+        "priority":      decision.Priority,
     })
 }
 ```
 
-> **Note**: `ExecutionCheckpoint.OriginalRequestID` preserves request-family
-> lineage. The validated `conversation_id` is carried independently in the
-> checkpoint’s framework-owned metadata.
-
-**Example: Resume execution log**
-
-```go
-if a.Logger != nil {
-    a.Logger.InfoWithContext(ctx, "Resuming execution from checkpoint", map[string]interface{}{
-        "operation":           "hitl_resume",
-        "request_id":          newRequestID,        // New request_id
-        "original_request_id": originalRequestID,  // Preserved from parent
-        "conversation_id":     conversationID,     // Preserved across turns
-        "checkpoint_id":       checkpoint.CheckpointID,
-        "checkpoint_status":   checkpoint.Status,
-    })
-}
-```
+The checkpoint ID connects the interrupt to the command and coordinator logs.
+`ExecutionCheckpoint.OriginalRequestID` preserves the request family. The
+checkpoint carries the validated conversation ID separately in its metadata.
 
 ### Filtering Logs by `original_request_id`
 
@@ -933,111 +921,88 @@ kubectl logs -n truvag3-examples -l app=agent-with-human-approval | \
 {service_name="agent-with-human-approval"}
   | conversation_id="chat-456"
 
-# HITL interrupts only
+# Plan approval interrupts
 {k8s_namespace_name="truvag3-examples"}
-  | interrupted="true"
+  | operation="hitl_plan_approval_complete"
 
-# Correlation: find resume logs for a checkpoint
+# Successful resume for a checkpoint
 {k8s_namespace_name="truvag3-examples"}
   | checkpoint_id="cp-xyz789"
-  | operation="hitl_resume"
+  | operation="hitl_resume_complete"
 ```
 
 ### Example: Complete HITL Request-Family Logs
 
-Here is an interrupt and resume within conversation `chat-456`:
+Follow one plan from interruption through approval to completion. These
+illustrative JSON excerpts show selected fields. The saved-plan entry requires
+DEBUG logging. The coordinator includes the original request and conversation
+IDs when available in tracing context.
 
 ```json
-// === INITIAL REQUEST (Parent) ===
-{
-  "timestamp": "2025-01-15T10:00:00Z",
-  "level": "INFO",
-  "component": "framework/orchestration",
-  "message": "Starting request processing",
-  "operation": "process_request",
-  "request_id": "req-abc123",
-  "original_request_id": "req-abc123",
-  "conversation_id": "chat-456",
-  "request_length": 45
-}
+[
+  {
+    "level": "INFO",
+    "message": "Plan approval interrupt triggered",
+    "operation": "hitl_plan_approval_complete",
+    "request_id": "req-abc123",
+    "checkpoint_id": "cp-xyz789"
+  },
+  {
+    "level": "INFO",
+    "message": "Command processed",
+    "operation": "hitl_command_processed",
+    "checkpoint_id": "cp-xyz789",
+    "command_type": "approve",
+    "should_resume": true
+  },
+  {
+    "level": "DEBUG",
+    "message": "Skipping planner validation and conflict check for saved plan",
+    "operation": "hitl_resume_skip_validation",
+    "request_id": "req-def456",
+    "plan_id": "plan-001",
+    "plan_source": "hitl_resume",
+    "phase_number": 1,
+    "plan_step_count": 3,
+    "executed_step_ids": 0
+  },
+  {
+    "level": "INFO",
+    "message": "HITL resume lifecycle",
+    "operation": "hitl_resume_complete",
+    "checkpoint_id": "cp-xyz789",
+    "request_id": "req-def456",
+    "original_request_id": "req-abc123",
+    "conversation_id": "chat-456",
+    "outcome": "completed",
+    "status": "success"
+  }
+]
+```
 
+The resumed request has a new ID, `req-def456`. Its `original_request_id`
+points back to `req-abc123`. Filtering on the conversation alone can also
+return unrelated turns.
+
+### Example: A replacement worker reuses a result
+
+For [application-managed recovery](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval),
+look for `application_resume_skip_validation` followed by a DEBUG entry like
+this one from the executor.
+
+```json
 {
-  "timestamp": "2025-01-15T10:00:01Z",
-  "level": "INFO",
-  "component": "framework/orchestration",
-  "message": "Plan generated successfully",
-  "operation": "plan_generation",
-  "request_id": "req-abc123",
+  "level": "DEBUG",
+  "message": "Restored known step outcome",
+  "operation": "application_resume_prepopulate",
+  "request_id": "orch-102",
   "plan_id": "plan-001",
-  "step_count": 3
-}
-
-{
-  "timestamp": "2025-01-15T10:00:01Z",
-  "level": "INFO",
-  "component": "framework/orchestration",
-  "message": "Plan execution interrupted for human approval",
-  "operation": "hitl_plan_approval",
-  "request_id": "req-abc123",
-  "original_request_id": "req-abc123",
-  "conversation_id": "chat-456",
-  "plan_id": "plan-001",
-  "checkpoint_id": "cp-xyz789"
-}
-
-// === HUMAN APPROVES (separate trace) ===
-{
-  "timestamp": "2025-01-15T10:05:00Z",
-  "level": "INFO",
-  "component": "agent/agent-with-human-approval",
-  "message": "Checkpoint approved by human",
-  "operation": "hitl_approve",
-  "checkpoint_id": "cp-xyz789",
-  "command": "approve"
-}
-
-// === RESUME REQUEST (Child) ===
-{
-  "timestamp": "2025-01-15T10:05:01Z",
-  "level": "INFO",
-  "component": "agent/agent-with-human-approval",
-  "message": "Resuming execution from checkpoint",
-  "operation": "hitl_resume",
-  "request_id": "req-def456",
-  "original_request_id": "req-abc123",
-  "conversation_id": "chat-456",
-  "checkpoint_id": "cp-xyz789"
-}
-
-{
-  "timestamp": "2025-01-15T10:05:02Z",
-  "level": "INFO",
-  "component": "framework/orchestration",
-  "message": "Using plan override from checkpoint",
-  "operation": "hitl_resume_plan_override",
-  "request_id": "req-def456",
-  "plan_id": "plan-001",
-  "step_count": 3
-}
-
-{
-  "timestamp": "2025-01-15T10:05:05Z",
-  "level": "INFO",
-  "component": "framework/orchestration",
-  "message": "Plan execution completed",
-  "operation": "plan_execution",
-  "request_id": "req-def456",
-  "original_request_id": "req-abc123",
-  "conversation_id": "chat-456",
-  "plan_id": "plan-001",
-  "success": true,
-  "duration_ms": 3000
+  "step_id": "step-1"
 }
 ```
 
-**Observation**: `original_request_id` joins the interrupt and resume.
-`conversation_id` can also find other turns that are not part of this request
-family.
+Here `orch-102` loaded a saved outcome for `step-1`. To find which request
+originally ran that step, check its [execution metadata](../operations/DEV_TOOLS_GUIDE.md#which-steps-count-toward-elapsed-time).
 
 ### DAG Visualization: Conversation vs Request Family
 
@@ -1413,8 +1378,11 @@ change request correlation or caller-owned span-error handling.
 | orchestration | `process_request_complete` | Exactly one terminal buffered-turn record for each successfully started request lifecycle. Carries `success`, bounded `status` (`success` / `partial` / `error` / `interrupted`), `termination_reason`, `duration_ms`, and compatibility `total_duration_ms`. Error completion is emitted at ERROR with `error_type=request_failed`; interruption remains INFO |
 | orchestration | `streaming_complete` | Exactly one terminal streaming-turn record for each successfully started request lifecycle, with field and severity parity with `process_request_complete` |
 | orchestration | `plan_generation` | LLM plan creation |
+| orchestration | `application_resume_skip_validation` / `hitl_resume_skip_validation` | DEBUG when a phase reuses a saved plan. Inspect `plan_source`, `plan_id` and `phase_number` to identify the recovery path. |
+| orchestration | `application_resume_prepopulate` / `hitl_resume_prepopulate` | DEBUG when a saved step outcome belongs to the restored plan. `step_id` identifies the result the executor reused. |
 | orchestration | `plan_validation` | Plan structural validation |
-| orchestration | `plan_execution` | Executing plan steps |
+| orchestration | `execute_plan` | DEBUG at the start of execution. Locate a plan by `plan_id` and check its `step_count`. |
+| orchestration | `phase_execution` | Phase completion or failure. Use `request_id` and `phase` to locate the phase. |
 | orchestration | `step_retry_stopped` | INFO when a component explicitly forbids retry. Fields: `request_id`, `step_id`, `http_status`, `reason=component_retry_forbidden`. This is a structured log operation, not a span event; it stops all same-step retries, including parameter correction |
 | orchestration | `parameter_binding` | ERROR when pre-dispatch binding rejects a parameter shape. Fields: `request_id`, `step_id`, `error_type=shape_mismatch`, application-owned error text, `dispatch_count=0`; paired with trace event `parameter.binding.rejected` |
 | orchestration | `agent_discovery` | Finding agents |

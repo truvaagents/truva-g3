@@ -1196,7 +1196,26 @@ The `TemplateData` struct ([template_prompt_builder.go:43-54](https://github.com
 | `{{.PhaseBudget}}` | `string` | Phase budget information for iterative planning |
 | `{{.SystemInstructions}}` | `string` | The configured SystemInstructions from PromptConfig |
 
-> **No-work model plans:** Emit `{"terminal": true, "steps": []}` when available capabilities cannot fulfill the request or only answer composition remains. This applies with iterative planning enabled or disabled, and during agent-name retries. Omitted-terminal compatibility applies to nonempty model plans; an empty model plan needs explicit terminal intent or a clarification with a nonblank question. Typed/direct plans and HITL resume retain their existing contracts.
+#### When no tool calls remain
+
+If no available capability can fulfill the request, or only the final answer
+remains, ask the model to end planning explicitly. Use the same response
+when retrying an unavailable agent name and when iterative planning is off.
+
+```json
+{"terminal": true, "steps": []}
+```
+
+If the user can supply missing information, ask a nonblank question instead.
+
+```json
+{"steps": [], "needs_user_input": {"question": "Which city should I check?"}}
+```
+
+For a nonempty plan, omitting `terminal` still means the plan is terminal.
+An empty `steps` array alone is insufficient. These rules apply to model
+output. A phase that [reuses a saved plan](../reference/API_REFERENCE.md#application-managed-worker-recovery)
+skips plan generation and planner validation.
 
 > **Initial-planning correction after an unavailable agent:** If the replacement fails parsing or intent decoding, the next attempt receives the latest failure feedback with the same selected catalog and system prompt. It uses the remaining hallucination-recovery budget, including when ordinary plan-parse retries are disabled. A decoded replacement still undergoes normal validation. Exhaustion reports the latest typed failure; phase fallback may then attempt regeneration. Continuation unknown-agent recovery instead makes one regeneration attempt and returns the original unknown-agent error if recovery fails; the outer phase loop may then attempt fallback regeneration, subject to its context and preparation gates.
 

@@ -2323,8 +2323,30 @@ labels, then marks the phase/request path failed with
 follow for that phase. The hook span starts before cloning and covers return-type
 and plan validation. A clone failure therefore records a failed span as well as
 the bounded rejection metric and warning, even though the callback did not run.
-HITL resume plans do not emit this span because they restore approved checkpoint
-state rather than a new planner-produced plan.
+A phase that reuses a saved plan skips `AfterPlanning` and its hook span.
+For a saved phase 3, inspect `orchestrator.phase.3`. The validation event
+records the `plan_source` and `phase_number`.
+
+| Saved plan source | Validation event on the phase span |
+|---|---|
+| `application_resume` (application-managed worker) | `orchestrator.resume.validation_skipped` |
+| `hitl_resume` (human approval) | `hitl.resume.validation_skipped` |
+
+For example, a worker resuming phase 3 can produce this event in Jaeger.
+The IDs are illustrative.
+
+```text
+orchestrator.phase.3
+└── orchestrator.resume.validation_skipped
+    request_id   = orch-102
+    plan_id      = plan-001
+    phase_number = 3
+    plan_source  = application_resume
+```
+
+This event identifies the saved plan. To determine which calls actually ran,
+[compare the producing request IDs](../operations/DEV_TOOLS_GUIDE.md#which-steps-count-toward-elapsed-time)
+on individual results.
 
 ### Pipeline-Hook Evidence: Traces vs Execution Debug
 
@@ -3065,11 +3087,30 @@ effective report records their integer value. Active reasoning multiplier
 changes also change `ai.request.policy_fingerprint`; this is expected cache
 invalidation, not a new trace/metric event or an additional model call.
 
-Existing terminal execution results now expose the owning segment's
-`execution_request_id` metadata on both returned and stored results. Application
-failure projections bind it with `orchestration.WithRequestID` after orchestration
-returns; missing historical identities stay unknown. Resume identity is the current
-segment, not its parent. This adds no metric label or competing terminal publisher.
+On a terminal execution result, `execution_request_id` identifies the request
+that produced the record. On an individual step, it identifies the request that
+produced that step. Restored steps keep their producing request IDs. A missing
+ID leaves step ownership unknown.
+
+After `ProcessRequestWithExecution`, use both returned values to find the
+request ID, even when the response is nil. This helper uses `context` and
+`github.com/truvaagents/truva-g3/orchestration`. Call it from the handler
+before recording a failure.
+
+```go
+func evidenceContext(ctx context.Context, response *orchestration.OrchestratorResponse,
+    execution *orchestration.ExecutionResult) (context.Context, error) {
+    id, err := orchestration.ExecutionRequestID(response, execution)
+    if err != nil || id == "" {
+        return ctx, err
+    }
+    return orchestration.WithRequestID(ctx, id), nil
+}
+```
+
+Conflicting IDs return an error. A missing ID leaves the context unchanged.
+`WithRequestID` sets the value read by `orchestration.GetRequestID`. It does
+not rewrite tracing baggage or assign the next orchestration's ID.
 
 Builtin event summarization reports `summary_timeout`, `parent_cancelled`, or
 `llm_unavailable` using the existing error counter, failed interaction and

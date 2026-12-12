@@ -677,7 +677,10 @@ func (a *Agent) HandleTravelResearch(ctx context.Context, task *core.Task, repor
 
 ### 4.8 Framework vs Developer Responsibilities
 
-Understanding what the framework handles automatically versus what you must implement is crucial for building effective async agents. This section provides a comprehensive breakdown.
+If a worker can stop between tool calls, its handler needs a durable plan, step
+outcomes and a worker claim to continue the same execution. Queue delivery
+alone cannot tell the next worker which external actions finished. See the
+[worker recovery walkthrough](AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
 
 #### Overview: Who Does What?
 

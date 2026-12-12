@@ -46,6 +46,7 @@ does not configure them.
 
 | Behavior | Programmatic control | Default / scope |
 |---|---|---|
+| Application-managed worker recovery | `orchestration.CaptureResumeState` and `orchestration.WithResumeState` | Per request. The application supplies the saved state. See the [recovery API and snapshot limit](API_REFERENCE.md#application-managed-worker-recovery). |
 | Reasoning-as-answer compatibility | `ai.WithReasoningContentFallback(bool)`, `ai.WithChainReasoningContentFallback(bool)`, direct codec `ReasoningContentFallback` | false; compatible-codec response policy, not a model/token limit |
 | Shared-memory lookback | `WithMemoryLookback(d)` / direct `WithEnrichmentLookback(d)` | 24h; independent of event retention and digest TTL |
 | Event-summary batch size | `WithSummarizerMaxStepsPerBatch(n)` | 20; excess steps get heuristic fallback |
@@ -1192,7 +1193,7 @@ budget does not bypass refusal, immutable inputs or the delegated-call limit.
 | `TRUVAG3_HALLUCINATION_MAX_RETRIES` | `1` | **Implemented** | Maximum retry attempts for hallucination correction (0 = disabled) | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_PLANNING_ENABLED` | `true` | **Implemented** | Enable multi-phase iterative planning. LLM planner can generate partial plans that execute in phases. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_MAX_PHASES` | `20` | **Implemented** | Maximum planning phases per request. Forces termination with synthesis if reached. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
-| `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | `200` | **Implemented** | Maximum total steps across all phases. Prevents runaway plan generation. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
+| `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | `200` | **Implemented** | Threshold for starting another phase. Counts distinct step IDs across saved results and planned steps. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_PHASE_TIMEOUT` | `25m` | **Implemented** | Configured phase budget (plan generation + execution). The phase loop raises it to the delegation allowance (`HITL.DefaultTimeout + StepTimeout`) when larger, even if the plan has no delegated step. Earlier parent deadlines still apply. | [orchestration/orchestrator.go](../../orchestration/orchestrator.go) |
 | `TRUVAG3_ITERATIVE_MAX_VALIDATION_ROUNDS` | `4` | **Implemented** | Regeneration attempts after the first validation failure; at most 1 + N validations. Malformed or intent-invalid regenerated JSON spends a round without validation; provider/boundary/cancellation errors and persistent continuation step-ID conflicts can stop earlier. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_REGENERATION_FEEDBACK_MAX_BYTES` | `16384` | **Implemented** | Byte limit on encoded added plan-correction context and the complete tiered-selector correction section. Effective value must be positive when validated. Plan preparation fails if required feedback cannot fit; selection uses its retained-subset/fallback path. Direct provider callers pass the resolved value to `SetRegenerationFeedbackMaxBytes` before use; the setter does not read env. Not a whole-prompt/token limit. | [orchestration/plan_attempt.go](../../orchestration/plan_attempt.go), [tiered provider](../../orchestration/tiered_capability_provider.go) |
@@ -1420,7 +1421,7 @@ Iterative planning allows the LLM planner to generate partial plans (`terminal: 
 |----------|---------|--------|-------------|--------|
 | `TRUVAG3_ITERATIVE_PLANNING_ENABLED` | `true` | **Implemented** | Enable multi-phase iterative planning. When enabled, the LLM planner can signal partial plans that execute in phases. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_MAX_PHASES` | `20` | **Implemented** | Maximum number of planning phases per request. If reached without a terminal plan, the orchestrator forces termination and synthesizes with available results. Most queries need at most 2. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
-| `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | `200` | **Implemented** | Maximum total steps across all phases. Prevents runaway plan generation. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
+| `TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS` | `200` | **Implemented** | Threshold for starting another phase. Counts distinct step IDs across saved results and planned steps. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_PHASE_TIMEOUT` | `25m` | **Implemented** | Configured phase budget (plan generation + execution), raised to the delegation allowance when larger. Earlier parent deadlines still apply; see [Execution Limits](LIMITS_CHEATSHEET.md#execution-limits). | [orchestration/orchestrator.go](../../orchestration/orchestrator.go) |
 | `TRUVAG3_ITERATIVE_MAX_VALIDATION_ROUNDS` | `4` | **Implemented** | Regeneration attempts after the first validation failure; at most 1 + N validations. Malformed or intent-invalid regenerated JSON spends a round without validation; provider/boundary/cancellation errors and persistent continuation step-ID conflicts can stop earlier. | [orchestration/interfaces.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/interfaces.go) |
 | `TRUVAG3_ITERATIVE_REGENERATION_FEEDBACK_MAX_BYTES` | `16384` | **Implemented** | Byte limit on encoded correction context added to a selected phase prompt. The effective value must be greater than zero when validated; environment handling follows the selected configuration-resolution mode. Omitted prior evidence is marked; failure to fit required plan feedback stops preparation. Also bounds selector correction; selection uses its retained-subset/fallback path. Direct providers use `SetRegenerationFeedbackMaxBytes` with the resolved value. Not a whole-prompt/token limit. | [orchestration/plan_attempt.go](../../orchestration/plan_attempt.go) |
@@ -1445,16 +1446,24 @@ Phase 2: geocode(Vancouver, Banff, ...) + weather(coordinates) → terminal: tru
 # Enable iterative planning (default: true)
 export TRUVAG3_ITERATIVE_PLANNING_ENABLED=true
 
-# Allow up to 5 phases for complex queries
-export TRUVAG3_ITERATIVE_MAX_PHASES=20
+# Allow up to 5 phases
+export TRUVAG3_ITERATIVE_MAX_PHASES=5
 
-# Allow up to 30 total steps across all phases
+# Stop planning more phases once 30 distinct steps have been counted
 export TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS=30
 
-# Increase phase timeout for slow external APIs
+# Request a shorter phase budget than the 25-minute default
 export TRUVAG3_ITERATIVE_PHASE_TIMEOUT=60s
+```
 
-# Disable iterative planning (all plans treated as single-shot)
+For example, if a worker restores a two-step plan with `step-1` already
+complete, `step-1` and `step-2` count as two steps in total. The orchestrator
+checks the threshold before continuing to another phase. A phase already
+underway can take the count above the threshold.
+
+To run a single phase instead, set this before starting the agent.
+
+```bash
 export TRUVAG3_ITERATIVE_PLANNING_ENABLED=false
 ```
 
@@ -2386,7 +2395,7 @@ export TRUVAG3_DEBUG=true
 # Enable multi-phase planning (default: true)
 export TRUVAG3_ITERATIVE_PLANNING_ENABLED=true
 export TRUVAG3_ITERATIVE_MAX_PHASES=20          # Max planning phases per request
-export TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS=200   # Max total steps across all phases
+export TRUVAG3_ITERATIVE_MAX_TOTAL_STEPS=200   # Stop before another phase at this step count
 export TRUVAG3_ITERATIVE_PHASE_TIMEOUT=25m    # Configured phase budget; delegation may enlarge it
 ```
 

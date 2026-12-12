@@ -212,8 +212,10 @@ type RequiredAfterPlanningHook interface {
 
 Runs exactly once for the final planner-produced plan in each phase, after the
 normalization/validation fixpoint and before HITL, persistence, or execution.
-HITL resume plans do not run this hook because they are approved checkpoint
-state rather than newly produced plans.
+A phase that reuses a saved plan skips this hook, whether it comes from an
+approved HITL checkpoint or an application-managed worker. A later phase that
+generates a new plan runs the hook again. See the
+[worker recovery walkthrough](AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
 
 Mutation is copy-on-write and chained in registration order. Each hook must
 return a non-nil `*orchestration.RoutingPlan`. The framework applies terminal-synthesis
@@ -419,6 +421,13 @@ its variation map can be empty until an installed orchestration feature owns a
 reserved dimension. Unknown kinds and missing payloads fail the request as hook
 contract errors. Other rejected cache decisions continue through planning.
 
+When a worker supplies a saved plan, `BeforePlanning` hooks can still enrich
+the request and return authoritative decisions. The runner disables
+response-cache reads and rejects `PipelineShortCircuitCache` decisions.
+Use `BeforePlanningDecisionHook` for cache lookups so the runner can reject
+cached answers during recovery. The runner treats legacy short-circuits as
+authoritative.
+
 When a decision is accepted:
 
 - The orchestrator **stops running further `BeforePlanning` hooks** — the first short-circuit wins.
@@ -435,17 +444,25 @@ The canonical cache use case is a **semantic cache**: hash or embed the request,
 look for a hit, and return the cached answer without paying for an LLM round
 trip. None of the shipped hooks short-circuit.
 
+This method belongs on your application's `SemanticCacheHook`. It assumes
+the hook implements `Name()` and that `h.cache.Lookup` returns an entry, a
+hit flag and an error. Each entry stores its response and the variation
+dimensions used when writing it. Check the gate before contacting the cache.
+
 ```go
 func (h *SemanticCacheHook) BeforePlanningDecision(
     ctx context.Context,
     pctx *core.PipelineContext,
     gate core.PipelineGate,
 ) (*core.PipelineShortCircuitDecision, error) {
+    if gate.ResponseCacheReadDisabled() {
+        return nil, nil
+    }
     entry, ok, err := h.cache.Lookup(ctx, pctx.Request)
     if err != nil {
         return nil, err // fail open — logged & skipped, pipeline continues normally
     }
-    if !ok || gate.ResponseCacheReadDisabled() {
+    if !ok {
         return nil, nil // cache miss — carry on with planning
     }
     return &core.PipelineShortCircuitDecision{
@@ -728,8 +745,9 @@ in [§13.1](#131-verify-an-allowed-and-a-rejected-request).
 
 The hook checks the proposed operation, not every possible parameter or later
 change in authority. Enforce parameter-level permissions and time-sensitive
-authorization in the application/tool as well. In particular, an approved HITL
-checkpoint resumes without running `AfterPlanning` again.
+authorization in the application and tool as well. Apply any required
+permission checks before restoring a plan because `AfterPlanning` runs only
+on newly planned phases.
 
 ### 7.5 Recipe: report a hook effect
 
@@ -1125,7 +1143,7 @@ There is no exported NoOp hook in non-test code; if you want one for tests, the 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Hook never runs | Not in `deps.PipelineHooks`, or doesn't implement the stage interface you expect | Confirm it's in the slice and that the method signature exactly matches the interface (pointer vs value receiver matters for the type assertion) |
-| `AfterPlanning` hook never fires | Request short-circuited, no planner-produced plan was accepted, the request is a HITL resume, or an ordinary hook signature does not match | Confirm the request reached planning and look for `pipeline.hook.after_planning.<name>` plus `after_planning_hook` diagnostics. A drifted required hook prevents construction instead of being skipped |
+| `AfterPlanning` hook never fires | Request short-circuited, no planner-produced plan was accepted, the phase reused a saved plan, or an ordinary hook signature does not match | Confirm the request reached planning and look for `pipeline.hook.after_planning.<name>` plus `after_planning_hook` diagnostics. A drifted required hook prevents construction instead of being skipped |
 | Enrichment set but LLM ignores it | Wrong key, or a custom `PromptBuilder` that doesn't read enrichments | Use a well-known key (§5) with the default builder, or have your custom builder call `core.GetPipelineEnrichments(ctx)` |
 | Guardrail didn't block streamed text | `AfterSynthesis` runs after tokens stream | Move the check to `BeforePlanning`, a guarded prompt builder, or the non-streaming path |
 | Optional hook error was ignored | Ordinary hooks are fail-open by design | Check the stage's WARN diagnostic; use `RequiredAfterPlanningHook` when a rejected plan mutation must stop before HITL and execution |

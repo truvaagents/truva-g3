@@ -630,7 +630,8 @@ Available hook stages:
   phase plan, before HITL persistence and execution. Mutations are applied to a
   copy and fully revalidated. An ordinary hook's invalid mutation is rejected
   while the last valid plan is retained; a required hook's rejection stops the
-  phase. HITL resume does not rerun this boundary.
+  phase. Application-managed recovery and HITL resume skip this hook for the
+  restored phase.
 - **AfterExecutionHook** — Runs after tool execution completes.
 - **AfterSynthesisHook** — Runs after synthesis. Can mutate the final response.
 
@@ -814,8 +815,8 @@ whitespace is inspected only to recognize intent. Null controls alone, identity-
 unknown-only envelopes and null roots do not establish intent. Known-field type
 errors remain typed errors; additive unknown fields on recognized plans remain
 compatible. Structural recovery passes through the same check before generated
-fields and terminal-synthesis normalization. Typed/direct plans, refinement and
-HITL resume retain their existing validation/terminal semantics.
+fields and terminal-synthesis normalization. Typed plans, refinement decisions
+and saved plan overrides follow their own validation paths.
 
 Envelope correction uses the existing regeneration feedback byte budget,
 JSON-encoded sorted top-level keys and an omitted-key count. Field values are
@@ -3339,12 +3340,13 @@ of these diagnostic labels.
 
 Both orchestration and executor prepopulation restore saved outcomes in
 `(StartTime, StepID)` order, including failures and skips. A saved failure remains
-a failure even when the restored plan has no new calls to execute. New step
-results receive `metadata["execution_request_id"]` before completion callbacks
-run; restored results keep their producing invocation's ID. This diagnostic
-field does not grant authorization or replace the application's worker claim.
-The Registry Viewer uses it to exclude historical steps from the current
-invocation's elapsed-time envelope while retaining those steps in the DAG.
+a failure even when the restored plan has no new calls to execute. When the
+executor has the current request ID, it sets `metadata["execution_request_id"]`
+before completion callbacks run. Restored results retain their producing request
+IDs. This field is diagnostic only. The application must still verify the
+worker claim and permissions. [Registry Viewer](../examples/registry-viewer-app/README.md#step-timing-after-recovery)
+uses the field to select step timestamps for the current request's elapsed
+time. It keeps historical steps in the DAG.
 
 A saved delegation result also satisfies the executor's delegation barrier:
 completed child-agent calls must be considered before choosing ready steps.

@@ -767,6 +767,33 @@ The header strip above the canvas shows a comprehensive metadata line:
 
 Below the header, if the plan was regenerated mid-flight, a warning strip shows each regeneration event: which phase regenerated, what validation error caused it, and the old → new plan ID transition. This is the single biggest debugging shortcut for "why did the orchestrator change its mind halfway through?"
 
+##### Which steps count toward elapsed time?
+
+Open **Raw JSON** and compare each step's `metadata.execution_request_id`
+with the execution's `request_id`. Here is a shortened example after a worker
+restart.
+
+```json
+{
+  "request_id": "orch-102",
+  "result": {
+    "steps": [
+      {"step_id": "step-1", "metadata": {"execution_request_id": "orch-101"}},
+      {"step_id": "step-2", "metadata": {"execution_request_id": "orch-102", "plan_source": "application_resume"}}
+    ]
+  }
+}
+```
+
+Both steps appear in the graph. Only `step-2` contributes timestamps to
+**Elapsed** for `orch-102`. When any step has a nonempty producing ID,
+the Viewer excludes steps with missing or different IDs from the time
+calculation. The phase-loop duration and the selected request's LLM calls
+can still extend **Elapsed**. See the [Viewer README](https://github.com/truvaagents/truva-g3/tree/main/examples/registry-viewer-app#step-timing-after-recovery)
+for the command-line check and fallback rules for older records.
+
+##### Switching between steps and the full flow
+
 A **Steps Only / Full Flow toggle** at the top switches between two modes:
 
 - **Steps Only** — just the tool-invocation steps, clean and compact
