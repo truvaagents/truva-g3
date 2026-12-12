@@ -3,7 +3,7 @@
 Use this guide to choose a provider, configure model aliases and generation
 options, and set up failover. It describes the source checkout. Native OpenAI
 Ultrafast, the Gemini Neon default, and the Claude effort and Fast controls
-require an AI module build newer than `ai/v0.6.2`.
+are available from `ai/v0.7.0`.
 [AI module changelog](https://github.com/truvaagents/truva-g3/blob/main/ai/CHANGELOG.md)
 
 ## Table of Contents

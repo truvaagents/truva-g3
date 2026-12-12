@@ -105,7 +105,10 @@ HITL adds overhead (the human has to respond), so use it when:
 - **Compliance requirements**: When you need an audit trail of human approvals
 - **Learning phase**: While you're still building confidence in your AI's decisions
 
-Don't use HITL for everything - that defeats the purpose of automation. Use it strategically for high-stakes operations.
+Use `ResumeCoordinator` to continue from an approved HITL checkpoint. For a
+worker restart between tool calls where the application owns the saved plan
+and the continuation, see the
+[application-managed recovery walkthrough](AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
 
 ---
 

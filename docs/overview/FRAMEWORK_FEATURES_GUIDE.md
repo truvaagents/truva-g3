@@ -552,6 +552,10 @@ instead of carrying every previously loaded resource forward. Plan regeneration
 within the same phase reuses the already accepted projection exactly; it does
 not rerun activation or resource selection.
 
+A replacement worker can continue with the same pinned versions by restoring
+the skill snapshot alongside the application's saved plan and step results.
+See [worker recovery](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
+
 Application code injects the provider-neutral `SkillRegistry` interface. The
 included adapter supports Redis and Valkey, but agents do not depend directly
 on either product. Bindings belong to developer code or Kubernetes deployment

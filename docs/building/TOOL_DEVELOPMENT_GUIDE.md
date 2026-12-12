@@ -1202,18 +1202,25 @@ module github.com/truvaagents/truva-g3/examples/your-tool
 go 1.27.4
 
 require (
-    github.com/truvaagents/truva-g3/core v0.6.2
-    github.com/truvaagents/truva-g3/telemetry v0.6.2
+    github.com/truvaagents/truva-g3/core v0.7.1
+    github.com/truvaagents/truva-g3/telemetry v0.7.1
     go.opentelemetry.io/otel v1.47.0
 )
 ```
 
-These pins match the checked-in stock-market example; they are not a guarantee
-that a published release contains every API in the current workspace. Verify
-the release against the APIs you use, or select the local modules in a temporary
-workspace during development.
+After adding the tool imports, verify the published dependencies from the
+new tool module.
 
-After adding the tool imports, run `GOWORK=off go mod tidy` once in the new module and commit the resulting `go.mod` and `go.sum`. Verify the standalone module with `GOWORK=off go build -mod=readonly ./...`. Use a local Go workspace when developing against framework sources. In the workspace image, select the copied modules during its build as shown below.
+```bash
+GOWORK=off go mod tidy
+GOWORK=off go list -m github.com/truvaagents/truva-g3/core
+GOWORK=off go build -mod=readonly ./...
+```
+
+With the pins above, the second command should show `v0.7.1`. A copied
+example may use a different version. Commit the resulting `go.mod` and
+`go.sum`. Use a local Go workspace when developing against framework sources.
+The workspace image below selects the copied modules during its build.
 
 ### Dockerfile (standalone)
 

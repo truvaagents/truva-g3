@@ -153,7 +153,7 @@ separate API/worker deployments and new test suites are not required for every a
 | Registry Viewer, when used | Confirm Root and L1 labels on parent/child executions. Enable execution and LLM debug storage on the agent being checked; set access and retention. In a fresh run, follow the first Planning node in Full Flow to its LLM Calls card. | [Delegated execution navigation](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#delegated-execution-navigation) · [LLM debug storage](https://github.com/truvaagents/truva-g3/blob/main/examples/registry-viewer-app/README.md#llm-debug-storage) |
 | Logging and delivery | Check correlated completion logs for success and failure, with `operation`, `status` and `duration_ms`. Server failures need `ERROR` logs, safe error text and an `error_type` from a limited set of categories. Test write/flush failure separately from completed external actions. Keep credentials and full source/prompt bodies out of ordinary logs and spans. | [Logging checklist](../observability/LOGGING_IMPLEMENTATION_GUIDE.md#logging-checklist-for-new-code) · [SSE delivery](#8-step-5-add-sse-streaming-streaming-agents-only) |
 | Liveness and readiness | Prove `/live` avoids dependency I/O. Check only dependencies required by the process role in `/ready`. Stall a dependency and verify the response respects its deadline, including clients that ignore command-context cancellation. | [Handlers and probes](#7-step-4-implement-handlers); [Core shutdown limits](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management) |
-| Skills, when used | Verify Git package/publication agreement, effective binding, pinned version/hash and phase-appropriate projection. Exercise activation/resource selection modes in use, required-content failure and resume pinning if HITL is used; keep stored lifecycle evidence free of instruction bodies. | [Skills §§6–9, 11, 13–15](../orchestration/AGENT_SKILLS_GUIDE.md) |
+| Skills, when used | Verify Git package/publication agreement, effective binding, pinned version/hash and phase-appropriate projection. Test the activation and resource selection modes you use, required-content failures, and version pinning after worker recovery or human approval. Keep skill instruction bodies out of stored lifecycle evidence. | [Skills guide](../orchestration/AGENT_SKILLS_GUIDE.md) · [Worker recovery](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval) |
 | Capability outcomes and external effects | Check schemas, self-call exclusions and the distinction between task acceptance and completion. Pass valid and unusable results through the caller's parser; verify the reported outcome against the capability contract. For writes, test retries and uncertain outcomes. Test approval and resume when enabled. | [Capabilities](#6-step-3-register-capabilities) · [Async responsibilities](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#48-framework-vs-developer-responsibilities) · [HITL](#15-adding-human-in-the-loop-hitl-approval) |
 | Configuration and deployment | Check effective precedence, invalid explicit values, selected backend roles, service identity and probe/drain budgets. Validate the setup paths being changed; use the documented skills-specific precedence and publication rules. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
 
@@ -2424,10 +2424,10 @@ go 1.27.4
 
 require (
     github.com/google/uuid v1.6.0
-    github.com/truvaagents/truva-g3/ai v0.6.2
-    github.com/truvaagents/truva-g3/core v0.6.2
-    github.com/truvaagents/truva-g3/orchestration v0.6.2
-    github.com/truvaagents/truva-g3/telemetry v0.6.2
+    github.com/truvaagents/truva-g3/ai v0.7.1
+    github.com/truvaagents/truva-g3/core v0.7.1
+    github.com/truvaagents/truva-g3/orchestration v0.7.1
+    github.com/truvaagents/truva-g3/telemetry v0.7.1
     go.opentelemetry.io/otel v1.47.0
 )
 
@@ -2439,14 +2439,21 @@ Those are the minimum framework modules for this orchestration example.
 `memory.ReflectionJob` must add the matching module:
 
 ```gomod
-require github.com/truvaagents/truva-g3/memory v0.6.2
+require github.com/truvaagents/truva-g3/memory v0.7.1
 ```
 
-These are example release pins, not a promise that an older framework version
-contains every API described here. Verify the selected matching release against
-the actual generated code. Use an explicit temporary workspace or the setup
-workspace Dockerfile to select local modules; do not commit local `replace`
-paths that break a copied standalone example.
+After adding your imports, run these commands in the new agent module to
+verify the published dependencies independently of the repository workspace.
+
+```bash
+GOWORK=off go mod tidy
+GOWORK=off go list -m github.com/truvaagents/truva-g3/orchestration
+GOWORK=off go build -mod=readonly ./...
+```
+
+With the pins above, the second command should show `v0.7.1`. Commit the
+resulting `go.mod` and `go.sum`. For source development, use a temporary
+workspace or the setup workspace Dockerfile to select local modules.
 
 ### .env
 
@@ -2881,6 +2888,9 @@ TRUVAG3_AGENT_NAME=my-agent
 The orchestrator will automatically pause before executing any step that uses a sensitive capability, creating a checkpoint that stores the full execution state (plan, completed steps, resolved parameters). At construction, the framework logs a startup `WARN HITL checkpoint store using shared key prefix` if no isolating identifier was supplied — treat that log line as a configuration error, not noise.
 
 ### 15.2 Resume Context: The Critical Contract
+
+Use this flow when a human has approved a checkpoint. For a worker restart
+between tool calls, use the [application-managed recovery walkthrough](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval).
 
 Managed requests using lease-aware shared memory release investigation handles
 when a segment suspends or otherwise exits. `BuildResumeContext` restores

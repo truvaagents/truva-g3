@@ -2044,7 +2044,7 @@ These features are not yet implemented but could be added:
 - `ExecutionResult` - Execution results
 - `ResumeState` - Versioned skill snapshot for application-managed recovery; plan, completed results and ownership remain application-managed
 - `StreamingOrchestratorResponse` - Streaming response with accumulated content and metadata
-- `StepCallback` - Callback type for per-step progress notifications
+- `StepCompleteCallback` - Callback type accepted by `WithStepCallback` for [per-step progress](#step-callbacks-for-real-time-progress) and [recording outcomes](../docs/orchestration/AGENT_SKILLS_GUIDE.md#step-3-record-completed-work)
 - `LLMDebugStore` - Interface for LLM debug payload storage
 - `LLMDebugRetentionPreserver` - Optional late/cross-process retention-floor capability
 - `LLMInteraction` - Single LLM call record with `SourceComponent`, `CallDescription` and optional per-call `TraceID` attribution; legacy missing traces remain unknown
