@@ -98,12 +98,12 @@ for (const mode of ['full', 'steps']) {
     try {
         const connections = [...view.collectDAGLegendEntries(styled).connections.values()];
         const expected = [
-            ['step_dependency', 'Step dependency', 'rgb(245,237,71)', 'dashed', '11 5'],
+            ['step_dependency', 'Step dependency', 'rgb(131,151,180)', 'solid', ''],
             ['implicit_dependency', 'Earlier-step data', 'rgb(243,187,99)', 'dotted', '1 1'],
         ];
         if (mode === 'full') {
             expected.push(
-                [undefined, 'Execution flow', 'rgb(144,144,144)', 'solid', ''],
+                [undefined, 'Execution flow', 'rgb(197,205,216)', 'solid', ''],
                 ['skill_selection', 'Skill selection', 'rgb(244,120,232)', 'dashed', '6 3 1 3'],
             );
         }
@@ -115,10 +115,17 @@ for (const mode of ['full', 'steps']) {
             assert.equal(edge.style('line-style'), pattern);
             const sample = connections.find(entry => entry.label === label)?.sample;
             assert.ok(sample?.includes(`stroke="${color}"`) && sample.includes(`fill="${color}"`));
+            assert.ok(sample.includes(`stroke-width="${parseFloat(edge.style('width'))}"`));
             assert.equal(sample.includes('stroke-dasharray='), Boolean(dashes));
             if (dashes) assert.ok(sample.includes(`stroke-dasharray="${dashes}"`));
+            if (type === undefined) assert.equal(edge.style('width'), '2px');
+            if (type === 'step_dependency') {
+                assert.equal(edge.style('width'), '1px');
+                assert.equal(edge.style('arrow-scale'), '0.9');
+            }
             edge.select();
             assert.equal(edge.style('line-color'), color, 'selection preserves the connection color');
+            if (type === 'step_dependency') assert.equal(edge.style('width'), '3px');
         }
     } finally {
         styled.destroy();

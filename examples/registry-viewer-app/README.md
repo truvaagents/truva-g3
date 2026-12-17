@@ -251,9 +251,10 @@ execution-storage keys, rewrite records, or change framework retention.
   only the node types, indicators and connections present in that view; opening
   it does not resize the graph or fetch more data. Close it with Escape, the
   close button, or an outside click. Step-layout statistics are inside the panel.
-  **Execution flow** uses solid gray arrows. **Skill selection** uses fuchsia
+  **Execution flow** uses solid silver-white arrows. **Skill selection** uses fuchsia
   dash-dot arrows, **Prompt injection** uses solid teal, and **Step dependency**
-  uses yellow long dashes. Dotted amber arrows show **Earlier-step data**, which
+  uses thin, solid slate-blue lines. Select a dependency to make it
+  easier to follow. Closely spaced amber dots show **Earlier-step data**, which
   identifies data provenance. Its popup and step-detail labels use the same
   amber. The **Phase Transition** popup shows the recorded continuation note
   in a scrollable area.

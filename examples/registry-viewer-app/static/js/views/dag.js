@@ -80,6 +80,8 @@ const CONVERSATION_CACHE_MAX = 10;
 const CONVERSATION_TITLE_CACHE_MAX = 100;
 const CONVERSATION_TITLE_CACHE_TTL_MS = 60_000;
 const CURSOR_HISTORY_MAX = 100;
+const DAG_EXECUTION_FLOW_COLOR = '#c5cdd8';
+const DAG_STEP_DEPENDENCY_COLOR = '#8397b4';
 // Amber dotted provenance remains distinct from dashed memory/approval links.
 const DAG_PROVENANCE_COLOR = '#f3bb63';
 const listLoad = createLoadGuard();
@@ -3335,9 +3337,10 @@ function dagLegendSample(element, edge = false) {
     const svg = body => `<svg class="dag-legend-sample" width="44" height="28" viewBox="0 0 44 28" aria-hidden="true">${body}</svg>`;
     if (edge) {
         const color = attr(style('line-color'));
+        const width = parseFloat(style('width')) || 2;
         const pattern = dash(style('line-style'), style('line-dash-pattern'));
         const arrow = style('target-arrow-shape') !== 'none';
-        return svg(`<path d="M3 14h${arrow ? 33 : 38}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="${attr(style('line-cap') || 'butt')}"${pattern ? ` stroke-dasharray="${pattern}"` : ''}/>${arrow ? `<path d="m33 9 8 5-8 5Z" fill="${attr(style('target-arrow-color'))}"/>` : ''}`);
+        return svg(`<path d="M3 14h${arrow ? 33 : 38}" fill="none" stroke="${color}" stroke-width="${width}" stroke-linecap="${attr(style('line-cap') || 'butt')}"${pattern ? ` stroke-dasharray="${pattern}"` : ''}/>${arrow ? `<path d="m33 9 8 5-8 5Z" fill="${attr(style('target-arrow-color'))}"/>` : ''}`);
     }
     const pattern = dash(style('border-style'), style('border-dash-pattern'));
     const attributes = `fill="${attr(style('background-color'))}" fill-opacity="${opacity(style('background-opacity'))}" stroke="${attr(style('border-color'))}" stroke-width="2" stroke-linecap="${attr(style('border-cap') || 'butt')}"${pattern ? ` stroke-dasharray="${pattern}"` : ''}`;
@@ -4573,8 +4576,8 @@ function initCytoscape() {
                 selector: 'edge',
                 style: {
                     'width': 2,
-                    'line-color': '#909090',
-                    'target-arrow-color': '#909090',
+                    'line-color': DAG_EXECUTION_FLOW_COLOR,
+                    'target-arrow-color': DAG_EXECUTION_FLOW_COLOR,
                     'target-arrow-shape': 'triangle',
                     'curve-style': 'bezier',
                     'arrow-scale': 1.2,
@@ -4582,18 +4585,20 @@ function initCytoscape() {
                 }
             },
             {
-                selector: 'edge:selected',
+                // Keep dense groups of prerequisites visually lighter than the steps.
+                selector: 'edge[edgeType="step_dependency"]',
                 style: {
-                    'width': 3
+                    'width': 1,
+                    'line-color': DAG_STEP_DEPENDENCY_COLOR,
+                    'target-arrow-color': DAG_STEP_DEPENDENCY_COLOR,
+                    'arrow-scale': 0.9,
+                    'line-style': 'solid'
                 }
             },
             {
-                selector: 'edge[edgeType="step_dependency"]',
+                selector: 'edge:selected',
                 style: {
-                    'line-color': '#f5ed47',
-                    'target-arrow-color': '#f5ed47',
-                    'line-style': 'dashed',
-                    'line-dash-pattern': [11, 5]
+                    'width': 3
                 }
             },
             // === Full Flow Node Types ===

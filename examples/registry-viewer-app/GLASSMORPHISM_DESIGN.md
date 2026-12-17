@@ -266,9 +266,10 @@ width can make Fit center the graph outside the visible canvas after resizing.
 - Group entries into **Node types**, **Status & indicators**, and **Connections**.
   Include only symbols present in the current graph view, keeping checkpoint
   entries out of flows that contain no checkpoints.
-- For the connection styles in the table, match each arrowhead to its stroke.
-  Selection widens flow, skill, and step-dependency arrows while preserving
-  their colors.
+- Match each arrowhead in the table to its stroke color. Keep **Step dependency**
+  lines light in dense graphs with a 1 px stroke and an arrow scale of 0.9.
+  Selection widens the flow, skill selection, prompt injection and step
+  dependency strokes to 3 px while preserving their colors.
 - Use the same warm amber for **Earlier-step data** arrows and their labels in
   popups and step details. Their dotted stroke distinguishes data provenance
   from the dashed amber memory and approval links.
@@ -288,10 +289,10 @@ width can make Fit center the graph outside the visible canvas after resizing.
 
 | Connection | Color | Stroke |
 |------------|-------|--------|
-| **Execution flow** | Neutral gray `#909090` | Solid |
+| **Execution flow** | Soft silver-white `#C5CDD8` | Solid, 2 px |
 | **Skill selection** | Fuchsia `#F478E8` | Dash-dot `[6, 3, 1, 3]` |
 | **Prompt injection** | Teal `#3ED6BA` | Solid |
-| **Step dependency** | Lemon yellow `#F5ED47` | Long dashes `[11, 5]` |
+| **Step dependency** | Muted slate blue `#8397B4` | Solid, 1 px |
 | **Earlier-step data** | Warm amber `#F3BB63` | Dotted |
 
 Cyan marks hook and phase links, purple marks agent-model links, red marks
