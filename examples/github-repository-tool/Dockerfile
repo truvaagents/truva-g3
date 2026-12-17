@@ -1,5 +1,5 @@
 # Published framework build with the standalone tool as the build context.
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 RUN apk add --no-cache git ca-certificates
 WORKDIR /app
 COPY go.mod go.sum ./

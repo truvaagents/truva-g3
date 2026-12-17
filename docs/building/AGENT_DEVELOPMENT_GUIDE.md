@@ -2465,7 +2465,7 @@ For the full story on scheduling -- architecture, delivery semantics, observabil
 
 ### go.mod
 
-Use Go **1.27.4 or newer** for workspace and standalone builds.
+Use Go **1.27.5 or newer** for workspace and standalone builds.
 
 The basic orchestration agent in this guide directly depends on four framework
 modules: `ai`, `core`, `orchestration`, and `telemetry`.
@@ -2473,7 +2473,7 @@ modules: `ai`, `core`, `orchestration`, and `telemetry`.
 ```gomod
 module github.com/truvaagents/truva-g3/examples/your-agent
 
-go 1.27.4
+go 1.27.5
 
 require (
     github.com/google/uuid v1.6.0

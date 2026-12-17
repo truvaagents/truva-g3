@@ -1192,14 +1192,14 @@ operation, not evidence that export is working; record the chosen failure policy
 
 ### go.mod
 
-Use Go **1.27.4 or newer** for workspace and standalone builds.
+Use Go **1.27.5 or newer** for workspace and standalone builds.
 
 Pin published versions of `core` and `telemetry` in the tool module so that the tool also builds outside the repository.
 
 ```gomod
 module github.com/truvaagents/truva-g3/examples/your-tool
 
-go 1.27.4
+go 1.27.5
 
 require (
     github.com/truvaagents/truva-g3/core v0.7.1
@@ -1227,7 +1227,7 @@ The workspace image below selects the copied modules during its build.
 For publishing to a container registry. Copies the tool directory only — no local module references.
 
 ```dockerfile
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 RUN apk add --no-cache git make gcc musl-dev ca-certificates
 
@@ -1279,7 +1279,7 @@ Let `setup.sh` select the runtime, build context and Kind image-loading steps.
 # Workspace Dockerfile for your-tool
 # Selected by setup.sh for a workspace build; build context is the repository root.
 
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 RUN apk add --no-cache git make gcc musl-dev ca-certificates
 

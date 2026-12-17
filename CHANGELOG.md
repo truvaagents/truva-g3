@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Require Go 1.27.5 or later for the framework and examples. Rebuild and
+  redeploy existing binaries and images to pick up the
+  [Go standard library fixes](https://go.dev/doc/devel/release#go1.27.5).
+- Update `golang.org/x/net` to v0.64.0 in modules that use it to address
+  [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and
+  [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052).
+- Update the orchestration backend portability example to
+  [`github.com/klauspost/compress` v1.20.2](https://github.com/advisories/GHSA-fpmh-frq8-7rj8).
+- Patch the documentation site's `semver` dependencies to 6.3.2 and 7.8.6
+  and use `css-what` 8.1.0 for CSS selector parsing. To build the site, run
+  `npm ci` in `docs-site/` with Node.js 20.19+ on the 20.x line or 22.12+
+  so CommonJS plugins can load the updated ES module.
+
 ## v0.7.1
 
 This coordinated release adds application-managed recovery to orchestration.

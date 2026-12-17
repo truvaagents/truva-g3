@@ -1602,7 +1602,7 @@ checkpoint to continue ordinary work.
 
 #### Verify the restart
 
-From the repository root, run the recovery test with Go 1.27.4 or newer. It
+From the repository root, run the recovery test with Go 1.27.5 or newer. It
 uses a fake tool transport and AI client, so it needs no cluster or provider key.
 
 ```bash
