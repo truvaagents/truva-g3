@@ -23,7 +23,7 @@ import (
 // Pipeline:
 //  1. Deserialize alert from task input
 //  2. Build enriched natural language query for the LLM planner
-//  3. Call orchestrator.ProcessRequest() for AI-driven DAG execution
+//  3. Call orchestrator.ProcessRequestWithExecution() for AI-driven DAG execution
 //  4. Handle ProviderError (AI client failures)
 //  5. Cleanup dedup key on completion
 func (a *EventDrivenAgent) HandleAlertInvestigation(
@@ -102,24 +102,18 @@ func (a *EventDrivenAgent) HandleAlertInvestigation(
 		return nil
 	}
 
-	// Track step results
-	var stepResults []StepResultSummary
-	var stepResultsMu sync.Mutex
-
+	var progressMu sync.Mutex
 	// Set up step completion callback
 	ctx = orchestration.WithStepCallback(ctx, func(stepIndex, totalSteps int, step orchestration.RoutingStep, result orchestration.StepResult) {
 		status := "completed"
-		if !result.Success {
+		if result.Skipped {
+			status = "skipped"
+		} else if !result.Success {
 			status = "failed"
 		}
 
-		stepResultsMu.Lock()
-		stepResults = append(stepResults, StepResultSummary{
-			ToolName: step.AgentName,
-			Success:  result.Success,
-			Duration: result.Duration.String(),
-		})
-		stepResultsMu.Unlock()
+		progressMu.Lock()
+		defer progressMu.Unlock()
 
 		// Report progress
 		percentage := 10 + int(float64(stepIndex+1)/float64(totalSteps)*80)
@@ -141,7 +135,7 @@ func (a *EventDrivenAgent) HandleAlertInvestigation(
 	})
 
 	// 4. Call orchestrator
-	response, err := orch.ProcessRequest(ctx, enrichedQuery, map[string]interface{}{
+	response, execution, err := orch.ProcessRequestWithExecution(ctx, enrichedQuery, map[string]interface{}{
 		"task_id":     task.ID,
 		"alertname":   alert.Labels["alertname"],
 		"fingerprint": alert.Fingerprint,
@@ -196,23 +190,23 @@ func (a *EventDrivenAgent) HandleAlertInvestigation(
 		})
 	}
 
-	// Report completion
+	workflow, tools, stepResults := incidentWorkflow(execution)
 	duration := time.Since(startTime)
 	_ = reporter.Report(&core.TaskProgress{
-		CurrentStep: len(response.AgentsInvolved) + 2,
-		TotalSteps:  len(response.AgentsInvolved) + 2,
-		StepName:    "Complete",
+		CurrentStep: len(stepResults) + 2,
+		TotalSteps:  len(stepResults) + 2,
+		StepName:    workflow.Status,
 		Percentage:  100,
-		Message:     fmt.Sprintf("Investigation complete. %d tools used.", len(response.AgentsInvolved)),
+		Message:     workflow.message(),
 	})
 
 	// Build result
 	task.Result = map[string]interface{}{
-		"status":         "completed",
+		"status": workflow.Status, "workflow": workflow,
 		"alertname":      alert.Labels["alertname"],
 		"fingerprint":    alert.Fingerprint,
 		"response":       response.Response,
-		"tools_used":     response.AgentsInvolved,
+		"tools_used":     tools,
 		"step_results":   stepResults,
 		"confidence":     response.Confidence,
 		"request_id":     response.RequestID,
@@ -221,17 +215,17 @@ func (a *EventDrivenAgent) HandleAlertInvestigation(
 	}
 
 	// Emit metrics
-	telemetry.Counter("event_agent.alerts_processed", "status", "completed", "module", "agent")
+	telemetry.Counter("event_agent.alerts_processed", "status", workflow.Status, "module", "agent")
 	telemetry.Histogram("event_agent.processing_duration_ms", float64(duration.Milliseconds()))
 
-	a.Logger.InfoWithContext(ctx, "Alert investigation completed", map[string]interface{}{
+	a.Logger.InfoWithContext(ctx, "Alert investigation finished", map[string]interface{}{
 		"task_id":     task.ID,
 		"alertname":   alert.Labels["alertname"],
-		"tools_used":  len(response.AgentsInvolved),
+		"tools_used":  len(tools),
 		"duration_ms": duration.Milliseconds(),
 		"confidence":  response.Confidence,
 		"operation":   "alert_investigation",
-		"status":      "success",
+		"status":      workflow.Status,
 	})
 
 	return nil
@@ -239,10 +233,7 @@ func (a *EventDrivenAgent) HandleAlertInvestigation(
 
 // buildEnrichedQuery constructs a natural language query from the alert for the LLM planner.
 func buildEnrichedQuery(alert Alert) string {
-	incidentChannel := os.Getenv("TRUVAG3_SLACK_CHANNEL_INCIDENTS")
-	if incidentChannel == "" {
-		incidentChannel = "#incidents"
-	}
+
 	return fmt.Sprintf(
 		"ALERT: %s (severity: %s). %s. "+
 			"Affected instance or target: %s. Investigate and respond using the agent's "+
@@ -252,12 +243,20 @@ func buildEnrichedQuery(alert Alert) string {
 		alert.Labels["severity"],
 		alert.Annotations["summary"],
 		alert.Labels["instance"],
-		incidentChannel,
+		incidentChannel(),
 	)
+}
+
+func incidentChannel() string {
+	if ch := os.Getenv("TRUVAG3_SLACK_CHANNEL_INCIDENTS"); ch != "" {
+		return ch
+	}
+	return "#incidents"
 }
 
 // StepResultSummary provides a summary of each tool execution step.
 type StepResultSummary struct {
+	Skipped  bool   `json:"skipped,omitempty"`
 	ToolName string `json:"tool_name"`
 	Success  bool   `json:"success"`
 	Duration string `json:"duration"`
@@ -279,17 +278,17 @@ func (a *EventDrivenAgent) executeApprovedCheckpoint(ctx context.Context, checkp
 	return execution, err
 }
 
-func (a *EventDrivenAgent) resumeCheckpoint(ctx context.Context, checkpointID string) (*orchestration.OrchestratorResponse, error) {
+func (a *EventDrivenAgent) resumeCheckpoint(ctx context.Context, checkpointID string) (*orchestration.OrchestratorResponse, *orchestration.ExecutionResult, error) {
 	a.mu.RLock()
 	hitl := a.hitl
 	a.mu.RUnlock()
 	if hitl == nil || hitl.Resumer == nil {
-		return nil, errors.New("HITL resume coordinator not available")
+		return nil, nil, errors.New("HITL resume coordinator not available")
 	}
 	var response *orchestration.OrchestratorResponse
+	var execution *orchestration.ExecutionResult
 	_, err := hitl.Resumer.ResumeWithExecutor(ctx, checkpointID,
 		orchestration.ResumeExecutorFunc(func(resumeCtx context.Context, checkpoint *orchestration.ExecutionCheckpoint) (*orchestration.ExecutionResult, error) {
-			var execution *orchestration.ExecutionResult
 			var executeErr error
 			response, execution, executeErr = a.executeApprovedCheckpointResponse(resumeCtx, checkpoint)
 			if executeErr == nil && response == nil {
@@ -297,7 +296,7 @@ func (a *EventDrivenAgent) resumeCheckpoint(ctx context.Context, checkpointID st
 			}
 			return execution, executeErr
 		}))
-	return response, err
+	return response, execution, err
 }
 
 // resumeSuccessor recognizes only a durably finalized continuation, not an
@@ -327,7 +326,7 @@ func (a *EventDrivenAgent) HandleHITLResumeTask(ctx context.Context, task *core.
 		"operation": "hitl_resume_task", "checkpoint_id": checkpointID, "task_id": task.ID,
 	})
 	_ = reporter.Report(&core.TaskProgress{CurrentStep: 1, TotalSteps: 3, StepName: "Resuming from checkpoint", Percentage: 10})
-	response, err := a.resumeCheckpoint(ctx, checkpointID)
+	response, execution, err := a.resumeCheckpoint(ctx, checkpointID)
 	if child := resumeSuccessor(err); child != nil {
 		task.Result = map[string]interface{}{
 			"status": "pending_approval", "checkpoint_id": child.CheckpointID,
@@ -346,14 +345,15 @@ func (a *EventDrivenAgent) HandleHITLResumeTask(ctx context.Context, task *core.
 	if response == nil {
 		return &orchestration.ErrCheckpointExecutionFailed{}
 	}
+	workflow, tools, steps := incidentWorkflow(execution)
 	duration := time.Since(started)
 	task.Result = map[string]interface{}{
-		"status": "completed", "resumed_from": checkpointID, "response": response.Response,
-		"tools_used": response.AgentsInvolved, "confidence": response.Confidence,
+		"status": "completed", "workflow": workflow, "step_results": steps, "resumed_from": checkpointID, "response": response.Response,
+		"tools_used": tools, "confidence": response.Confidence,
 		"request_id": response.RequestID, "duration_ms": duration.Milliseconds(),
 	}
 	_ = reporter.Report(&core.TaskProgress{CurrentStep: 3, TotalSteps: 3, StepName: "Complete", Percentage: 100,
-		Message: fmt.Sprintf("Resume completed. %d tools used.", len(response.AgentsInvolved))})
+		Message: workflow.message()})
 	telemetry.Counter("event_agent.hitl_resume_completed", "status", "completed", "module", "agent")
 	telemetry.Histogram("event_agent.hitl_resume_duration_ms", float64(duration.Milliseconds()))
 	a.Logger.InfoWithContext(ctx, "HITL resume task completed", map[string]interface{}{
@@ -382,7 +382,7 @@ func (a *EventDrivenAgent) HandleHITLResume(w http.ResponseWriter, r *http.Reque
 		writeHITLResumeError(w, &orchestration.ErrInvalidResumeRequest{Field: "checkpoint_id"})
 		return
 	}
-	response, err := a.resumeCheckpoint(r.Context(), checkpointID)
+	response, execution, err := a.resumeCheckpoint(r.Context(), checkpointID)
 	if child := resumeSuccessor(err); child != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -400,10 +400,11 @@ func (a *EventDrivenAgent) HandleHITLResume(w http.ResponseWriter, r *http.Reque
 		writeHITLResumeError(w, &orchestration.ErrCheckpointExecutionFailed{})
 		return
 	}
+	workflow, tools, steps := incidentWorkflow(execution)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"status": "completed", "resumed_from": checkpointID,
-		"response": response.Response, "tools_used": response.AgentsInvolved,
+		"status": "completed", "workflow": workflow, "step_results": steps, "resumed_from": checkpointID,
+		"response": response.Response, "tools_used": tools,
 		"confidence": response.Confidence, "request_id": response.RequestID,
 	})
 }

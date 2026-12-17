@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -200,9 +201,15 @@ func (d *DevOpsTool) handleGetClusterStatus(w http.ResponseWriter, r *http.Reque
 func (d *DevOpsTool) handleGetPods(w http.ResponseWriter, r *http.Request) {
 	ctx, requestID, startTime := d.extractHandlerContext(w, r, "get_pods")
 
-	var req GetPodsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		// Empty body OK — list all pods
+	req := &GetPodsRequest{}
+	// Only an empty body may select the defaults. A malformed namespace
+	// or filter must never turn into a wider cluster read.
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if req == nil || (err != nil && err != io.EOF) || dec.Decode(new(any)) != io.EOF || !validReadNames(req.Namespace) {
+		sendError(w, ErrCodeInvalidRequest, "Invalid pod query", http.StatusBadRequest)
+		return
 	}
 
 	// Build kubectl args
@@ -314,6 +321,11 @@ func (d *DevOpsTool) handleGetPodLogs(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		sendError(w, ErrCodeMissingField, "pod_name is required", http.StatusBadRequest)
+		return
+	}
+
+	if !validReadNames(req.Namespace, req.PodName, req.Container) {
+		sendError(w, ErrCodeInvalidRequest, "Invalid pod name, namespace or container", http.StatusBadRequest)
 		return
 	}
 
@@ -429,6 +441,10 @@ func (d *DevOpsTool) handleDescribeResource(w http.ResponseWriter, r *http.Reque
 			})
 		}
 		sendError(w, ErrCodeMissingField, "resource_type and resource_name are required", http.StatusBadRequest)
+		return
+	}
+	if !validReadNames(req.Namespace, req.ResourceType, req.ResourceName) {
+		sendError(w, ErrCodeInvalidRequest, "Invalid resource type, name or namespace", http.StatusBadRequest)
 		return
 	}
 
@@ -757,8 +773,8 @@ func (d *DevOpsTool) handleKubectlCommand(w http.ResponseWriter, r *http.Request
 
 	// Validate required field
 	req.Args = strings.TrimSpace(req.Args)
-	if req.Args == "" {
-		err := fmt.Errorf("args is required")
+	if (req.Args == "") == (req.Argv == nil) || (req.Argv != nil && len(req.Argv) == 0) {
+		err := fmt.Errorf("provide exactly one nonempty args string or argv array")
 		telemetry.RecordSpanError(ctx, err)
 		telemetry.Counter("devops.errors.total",
 			"module", "devops-tool",
@@ -766,7 +782,7 @@ func (d *DevOpsTool) handleKubectlCommand(w http.ResponseWriter, r *http.Request
 			"error_type", "validation_error",
 		)
 		if d.Logger != nil {
-			d.Logger.WarnWithContext(ctx, "Empty kubectl args", map[string]interface{}{
+			d.Logger.WarnWithContext(ctx, "Invalid kubectl argument selection", map[string]interface{}{
 				"operation":   "kubectl_command",
 				"error_type":  "validation_error",
 				"request_id":  requestID,
@@ -774,12 +790,30 @@ func (d *DevOpsTool) handleKubectlCommand(w http.ResponseWriter, r *http.Request
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		sendError(w, ErrCodeMissingField, "args is required", http.StatusBadRequest)
+		sendError(w, ErrCodeMissingField, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// Validate the command is not blocked
-	if err := validateKubectlArgs(req.Args); err != nil {
+	args := req.Argv
+	if args == nil {
+		args = strings.Fields(req.Args)
+	}
+	// Inject namespace if provided and not already present
+	if req.Namespace != "" {
+		hasNs := false
+		for _, a := range args {
+			if a == "-n" || a == "--namespace" || strings.HasPrefix(a, "-n=") || strings.HasPrefix(a, "--namespace=") {
+				hasNs = true
+				break
+			}
+		}
+		if !hasNs {
+			args = append(args, "--namespace", req.Namespace)
+		}
+	}
+
+	req.Args = strings.Join(args, " ")
+	if err := validateKubectlArgs(args); err != nil {
 		telemetry.RecordSpanError(ctx, err)
 		telemetry.Counter("devops.errors.total",
 			"module", "devops-tool",
@@ -808,23 +842,6 @@ func (d *DevOpsTool) handleKubectlCommand(w http.ResponseWriter, r *http.Request
 	}
 	if timeout > 120 {
 		timeout = 120
-	}
-
-	// Build args from the string
-	args := strings.Fields(req.Args)
-
-	// Inject namespace if provided and not already present
-	if req.Namespace != "" {
-		hasNs := false
-		for _, a := range args {
-			if a == "-n" || a == "--namespace" || strings.HasPrefix(a, "-n=") || strings.HasPrefix(a, "--namespace=") {
-				hasNs = true
-				break
-			}
-		}
-		if !hasNs {
-			args = append(args, "--namespace", req.Namespace)
-		}
 	}
 
 	telemetry.SetSpanAttributes(ctx,
@@ -875,4 +892,15 @@ func (d *DevOpsTool) handleKubectlCommand(w http.ResponseWriter, r *http.Request
 		Success: true,
 		Data:    result,
 	})
+}
+
+// Validate positional names at the tool boundary, including corrected requests.
+// Empty optional fields use the handler defaults.
+func validReadNames(names ...string) bool {
+	for _, name := range names {
+		if strings.HasPrefix(name, "-") || strings.ContainsAny(name, " /\\\t\r\n\x00") {
+			return false
+		}
+	}
+	return true
 }

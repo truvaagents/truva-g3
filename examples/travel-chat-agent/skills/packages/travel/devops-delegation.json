@@ -5,6 +5,8 @@
   "tags": ["delegation", "devops", "kubernetes", "infrastructure", "observability"],
   "planning_instructions": [
     "For work whose meaning is Kubernetes, infrastructure, or DevOps investigation or operations, delegate the complete natural-language request to the currently discovered devops-chat-agent capability named devops_operations instead of decomposing it into Travel's own lower-level infrastructure calls.",
+    "For a standalone read-only investigation, plan exactly one terminal devops_operations step with a self-contained literal query and no session_id. Set investigation_report to true as a sibling of capability and parameters inside the step metadata. This is a Travel routing hint. Never put it inside parameters. Omit the hint for actions, approvals, conditional notifications, mixed or unclear requests.",
+    "Use the original absolute time window when following up on an existing investigation unless the user requests a new window. Preserve the findings and gaps from a partial report. Do not repeat the full investigation to fill an unavailable observation.",
     "For ordinary travel work, continue using the relevant discovered travel capabilities; interpret words such as service, deployment, log, and incident in the context of the user's task.",
     "For DevOps delegation, use the current discovered capability and input schema as authoritative. The advertised devops_operations contract accepts the complete request in the required string query field and an optional string session_id; use query rather than inventing command or task parameters.",
     "For one-shot DevOps delegation, omit session_id unless a real DevOps session is available. Keep Travel session identifiers separate from DevOps session identifiers.",

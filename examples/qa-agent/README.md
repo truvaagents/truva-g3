@@ -233,7 +233,7 @@ The qa-agent executes a fixed 4-step sequential pipeline for each QA request. Ea
 |------|------|-----------|--------------|
 | **1. Explore** | playwright-tool | `explore_page` | Launches headless Chromium, crawls target URL, extracts selectors, forms, navigation links, detects SPA framework (React, Vue, Angular) |
 | **2. Test** | playwright-tool | `run_tests` | The qa-agent's AI orchestrator generates a Playwright test script from explore data and passes it as a parameter. The playwright-tool saves the script, executes it via `npx playwright test`, and uploads artifacts (screenshots, traces, scripts) to S3 |
-| **3. Report** | jira-tool | `create_issue` | Creates a JIRA ticket in project TRUV with pass/fail summary, per-test details, failure analysis, and S3 artifact links |
+| **3. Report** | jira-tool | `create_issue` | Creates a Jira ticket in project `QA` with test results and any available artifact links |
 | **4. Notify** | slack-tool | `send_message` | Posts to #qa-tests with pass/fail counts, target URL, and JIRA ticket key |
 
 ### Data Flow
@@ -246,7 +246,7 @@ qa-agent
    │                         ├── screenshots/<run-id>/*.png
    │                         └── traces/<run-id>/*.zip
    │
-   ├──► jira-tool ──► JIRA (project TRUV)
+   ├──► jira-tool ──► Jira (project QA)
    │    (create_issue)   ticket with S3 artifact URLs
    │
    └──► slack-tool ──► Slack (#qa-tests)
@@ -269,7 +269,48 @@ qa-agent
 
 ### `POST /query`
 
-Submit a QA testing request. The agent runs the full 4-step workflow and returns a synthesized report.
+Submit a QA request. Check `success` for request handling and `workflow.status`
+for the work the agent confirmed. A run that finds defects can still be
+`completed` when the QA record and its Slack notification are confirmed.
+`partial` means the agent confirmed only some of the work. Check `record_key`
+and `notified` before repeating any action. The other statuses are `failed`,
+`not_run` and `clarification`. See [qaWorkflow](workflow.go).
+
+For direct and scheduled requests, the [reporting check](report_guard.go)
+validates each write before sending it.
+
+1. Each attempted target needs a usable test run. A setup error, missing
+   output or skipped-only suite blocks reporting until a usable run for that
+   target succeeds. A failed assertion counts as a test that ran.
+2. The agent reserves one Jira creation per request in project `QA`, even
+   when two steps run in parallel. If the receipt is missing, check Jira
+   before submitting a new request. The agent cannot edit an existing issue.
+3. A notification to `#qa-tests` must reference the ticket returned by Jira
+   for this run and include its `browse_url` when available. If Jira fails,
+   the agent withholds the notification.
+
+For example, a failed assertion with both reporting actions confirmed gives
+this `workflow` object.
+
+```json
+{"status":"completed","run_id":"run-abc123","passed":0,"failed":1,"skipped":0,"record_key":"QA-11","notified":true}
+```
+
+For a focused check, specify the test count and what the browser should
+verify. The [QA skill](skills/packages/qa/web-application-testing.json)
+distinguishes a page title from a visible heading. A test can check an
+explicit expectation even when exploration omitted it. This request can
+create a real Jira ticket and send a Slack notification.
+
+```json
+{
+  "data": {
+    "query": "Run one Playwright test on https://example.com/ and verify that its page title is Example Domain. Report the result in QA and #qa-tests."
+  }
+}
+```
+
+The following example shows a separate, full-suite request.
 
 **Request:**
 ```json
@@ -284,6 +325,15 @@ Submit a QA testing request. The agent runs the full 4-step workflow and returns
 ```json
 {
   "success": true,
+  "workflow": {
+    "status": "completed",
+    "run_id": "run-123",
+    "passed": 18,
+    "failed": 2,
+    "skipped": 0,
+    "record_key": "QA-11",
+    "notified": true
+  },
   "request_id": "orch-1773551175051973366",
   "request": "Explore and test https://cisco.com...",
   "response": "## QA Report\n\n**Target:** https://cisco.com\n**Result:** 18/20 passed...",
@@ -305,7 +355,7 @@ curl -X POST http://qa-agent.localhost/query \
   -d '{"data": {"query": "Test https://example.com"}}'
 ```
 
-> **Note:** This is a synchronous endpoint — the response is returned after the full workflow completes (typically 2–5 minutes). For long-running production workloads, place an event-driven intake layer in front of the agent so callers do not need to hold the HTTP connection open.
+> **Note:** This synchronous endpoint returns when orchestration finishes. For long-running production workloads, place an event-driven intake layer in front of the agent so callers do not need to hold the HTTP connection open.
 
 ### `GET /health`
 

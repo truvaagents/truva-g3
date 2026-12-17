@@ -236,13 +236,20 @@ func executeKubectl(ctx context.Context, args []string, timeoutSeconds int) *Kub
 
 // validateKubectlArgs checks if the kubectl arguments are allowed.
 // Returns an error if the command is blocked.
-func validateKubectlArgs(args string) error {
-	parts := strings.Fields(args)
+func validateKubectlArgs(parts []string) error {
 	if len(parts) == 0 {
 		return fmt.Errorf("empty kubectl arguments")
 	}
 
+	for _, arg := range parts {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return fmt.Errorf("invalid argument")
+		}
+	}
 	subcommand := strings.ToLower(parts[0])
+	if subcommand == "" || strings.HasPrefix(subcommand, "-") || strings.ContainsAny(subcommand, " \t\n\r") {
+		return fmt.Errorf("put the kubectl subcommand first")
+	}
 	if blockedSubcommands[subcommand] {
 		return fmt.Errorf("kubectl %s is not allowed — delete operations are blocked to prevent data loss", subcommand)
 	}

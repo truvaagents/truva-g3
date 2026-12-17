@@ -6,8 +6,9 @@
   "planning_instructions": [
     "For pod or workload troubleshooting, inspect current workload and pod status plus the resource description before querying recent logs scoped to the target namespace and workload.",
     "Start with the narrowest known correlation identifier and time window, then connect logs to a trace before widening the search.",
+    "Query one network counter family at a time. Separate receive and transmit bytes, errors and drops before comparing values. Preserve the original time window. Do not repeat an unchanged invalid query.",
     "Use the complete trace to locate the failing service or span, then query that service's logs for concrete error context.",
-    "When a trace ID must be chosen from a returned collection, complete discovery in one phase; in the later full-trace phase, pass the prior step's declared top-level collection for semantic parameter resolution instead of constructing a nested array template."
+    "For get_trace, supply one observed hexadecimal trace_id for the target request. Never bind a collection such as streams to trace_id or select the first item blindly. Exclude the current investigation's own trace. If missing or ambiguous, narrow discovery with find_traces or state the gap."
   ],
   "response_instructions": [
     "Distinguish observed evidence from inference and include the relevant request or trace identifiers."
@@ -25,12 +26,12 @@
       "applies_to": ["planning", "continuation", "synthesis"],
       "required_when_selected": false,
       "content_type": "text/markdown",
-      "content": "1. Query logs in the smallest relevant window for the request ID or error; for an orchestration request ID, search across service labels first to recover its trace ID. 2. Extract the trace ID from structured fields. 3. When selection comes from a returned collection, finish discovery in that phase; in the next phase, pass the prior step's declared top-level collection so semantic parameter resolution can select the concrete trace ID. 4. Inspect the complete trace for error or slow spans. 5. Query the implicated service's logs for concrete error context. 6. Use service, operation, duration, and time-window filters to focus on relevant application traffic. 7. Use metrics to determine whether the symptom is isolated or systemic. 8. For broad questions spanning many services or a wide time range, discover the relevant services or time bounds first, then issue narrow per-service or per-window queries in later phases."
+      "content": "1. Query logs in the smallest relevant window for the request ID or error; for an orchestration request ID, search across service labels first to recover its trace ID. 2. Extract the trace ID from structured fields. 3. Match a specific trace to the target service, request and time. Pass one observed hexadecimal string to get_trace. Avoid the investigation itself. If no unique match exists, use a bounded find_traces query or disclose missing correlation. 4. Inspect the complete trace for error or slow spans. 5. Query the implicated service's logs for concrete error context. 6. Use service, operation, duration, and time-window filters to focus on relevant application traffic. 7. Use metrics to determine whether the symptom is isolated or systemic. 8. For broad questions spanning many services or a wide time range, discover the relevant services or time bounds first, then issue narrow per-service or per-window queries in later phases."
     }
   ],
   "activation_examples": {
     "should_activate": ["Investigate request orch-123", "Why is the travel agent slow?", "Find the cause of this trace failure"],
     "should_not_activate": ["List pods", "Scale the deployment"]
   },
-  "change_reason": "Use a phase boundary and valid top-level collection handoff for trace-ID selection"
+  "change_reason": "Select scalar trace IDs and query metric families separately"
 }

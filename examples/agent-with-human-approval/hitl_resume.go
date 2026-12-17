@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/truvaagents/truva-g3/orchestration"
@@ -58,35 +57,16 @@ func writeResumeError(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]interface{}{"error": message, "code": code})
 }
 
-// terminalResumeCallback forwards progress but holds terminal notifications until
-// the coordinator has durably finalized the parent. A saved successor is reloaded
-// by the coordinator, not trusted from the processing callback.
+// Forward live progress, but defer the answer and history until the coordinator
+// finalizes. A transport failure must never release a completed approval.
+// The executor sets complete synchronously before ResumeWithExecutor returns.
 type terminalResumeCallback struct {
 	StreamCallback
-	mu        sync.Mutex
-	requestID string
-	tools     []string
-	duration  int64
+	complete func(context.Context, StreamCallback) error
 }
 
-func (c *terminalResumeCallback) SendDone(requestID string, tools []string, duration int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.requestID, c.tools, c.duration = requestID, append([]string(nil), tools...), duration
-}
 func (*terminalResumeCallback) SendCheckpoint(*orchestration.ExecutionCheckpoint) {}
 func (*terminalResumeCallback) SendError(string, string, bool)                    {}
-func (c *terminalResumeCallback) Err() error {
-	if delivery, ok := c.StreamCallback.(interface{ Err() error }); ok {
-		return delivery.Err()
-	}
-	return nil
-}
-func (c *terminalResumeCallback) complete() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.StreamCallback.SendDone(c.requestID, c.tools, c.duration)
-}
 
 func (t *HITLChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request, checkpointID string, expiryOnly bool) {
 	setCORSHeaders(w)
@@ -174,8 +154,10 @@ func (t *HITLChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request, c
 		callback.SendError(code, message, false)
 		return
 	}
-	if terminal != nil {
-		terminal.complete()
+	if terminal != nil && terminal.complete != nil {
+		// Delivery failures are recorded by complete. The approved execution
+		// is already durable and must never be returned to the coordinator.
+		_ = terminal.complete(r.Context(), callback)
 	}
 }
 

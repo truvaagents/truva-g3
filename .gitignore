@@ -112,6 +112,9 @@ tmp/DEVELOPER_FRIENDLY_UPDATES.md
 # Implementation plans (internal documentation)
 examples/agent-with-telemetry/IMPLEMENTATION_PLAN.md
 
+# Local orchestration investigations and execution plans
+/orchestration/bugs/
+
 # Internal research drafts (not tracked)
 docs/PAPER_DRAFT_3PHASE_PROGRESSIVE_ENHANCEMENT.md
 docs/PAPER_NOVELTY_ASSESSMENT.md

@@ -590,6 +590,35 @@ Lists Prometheus scrape targets with health status and scrape metrics.
 
 ---
 
+### Query failures and retries
+
+The [client](prometheus_client.go) retains Prometheus's HTTP status and
+`errorType`. The [handlers](handlers.go) classify failures for both
+`query_metrics` and `query_range`. Read the HTTP status and `error.retryable`
+before deciding what to do.
+
+| Prometheus response | Tool HTTP status | Retry unchanged input? |
+|---|---|---|
+| 400 `bad_data` or 422 `execution` with a duplicate label set | 400 | No. Correct the query first. |
+| 422 `timeout`, `canceled`, `internal` or `unavailable` | 502 | Eligible within the caller's retry budget |
+| 429 | 429 | Eligible within the caller's retry budget |
+
+For example, if combining network counters produces duplicate label sets,
+query each family separately over the same interval. Send each object as a
+separate `POST /api/capabilities/query_metrics` request.
+
+```json
+{"query":"rate(container_network_receive_bytes_total[5m])"}
+```
+
+```json
+{"query":"rate(container_network_transmit_bytes_total[5m])"}
+```
+
+Use `query_range` with the same `start`, `end` and `step` on both requests
+when comparing historical time series. A valid query can still return no
+samples if the target does not expose that metric.
+
 ## Architecture
 
 ```

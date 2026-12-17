@@ -120,9 +120,7 @@ spec:
         # Telemetry Configuration
         - name: OTEL_EXPORTER_OTLP_ENDPOINT
           value: "http://otel-collector.truvag3-examples:4318"
-        # Timeouts (TRUVAG3_ITERATIVE_PHASE_TIMEOUT, TRUVAG3_ORCHESTRATION_TIMEOUT,
-        # TRUVAG3_HTTP_WRITE_TIMEOUT, TRUVAG3_HTTP_READ_TIMEOUT) and model aliases
-        # are configured via .env and loaded from travel-chat-agent-env-config.
+        # Timeout overrides and model aliases come from .env via travel-chat-agent-env-config.
 
         # Resource limits
         resources:
@@ -130,8 +128,8 @@ spec:
             cpu: "15m"
             memory: "32Mi"
           limits:
-            cpu: "200m"
-            memory: "128Mi"
+            cpu: "400m"
+            memory: "512Mi"
 
         # Liveness probe
         livenessProbe:

@@ -56,9 +56,10 @@ type RolloutRestartRequest struct {
 
 // KubectlCommandRequest represents the input for kubectl_command
 type KubectlCommandRequest struct {
-	Args      string `json:"args"`                // Required: kubectl arguments (e.g. "get nodes -o wide")
-	Timeout   int    `json:"timeout,omitempty"`   // Optional: timeout in seconds (default 30, max 120)
-	Namespace string `json:"namespace,omitempty"` // Optional: override --namespace flag
+	Args      string   `json:"args"`                // Legacy whitespace-separated form
+	Argv      []string `json:"argv,omitempty"`      // Exactly one of args or argv
+	Timeout   int      `json:"timeout,omitempty"`   // Optional: timeout in seconds (default 30, max 120)
+	Namespace string   `json:"namespace,omitempty"` // Optional: override --namespace flag
 }
 
 // --- Response Types ---
@@ -361,24 +362,17 @@ func (d *DevOpsTool) registerCapabilities() {
 	d.RegisterCapability(core.Capability{
 		Name: "kubectl_command",
 		Description: "Executes an arbitrary kubectl command and returns the output. " +
-			"The provided args are passed directly to kubectl, do NOT include 'kubectl' prefix. " +
+			"Provide exactly one of args (simple whitespace-separated string) or argv (string array for templates containing spaces). Omit the kubectl prefix and shell quoting. " +
 			"Examples: 'get nodes -o wide', 'top pods -n truvag3-examples', 'get events --sort-by=.lastTimestamp'.",
 		InputTypes:  []string{"json"},
 		OutputTypes: []string{"json"},
 		Handler:     d.handleKubectlCommand,
 
 		InputSummary: &core.SchemaSummary{
-			RequiredFields: []core.FieldHint{
-				{
-					Name:        "args",
-					Type:        "string",
-					Example:     "get nodes -o wide",
-					Description: "Arguments to pass to kubectl (do NOT include 'kubectl' prefix)",
-				},
-			},
 			OptionalFields: []core.FieldHint{
-				{
-					Name:        "timeout",
+				{Name: "argv", Type: "array", Example: `["get","pods","-o","jsonpath={range .items[*]}{.metadata.name}{end}"]`, Description: "Arguments as separate strings, starting with the subcommand. Use instead of args for templates containing spaces."},
+				{Name: "args", Type: "string", Example: "get nodes -o wide", Description: "Simple whitespace-separated arguments. Omit when using argv."},
+				{Name: "timeout",
 					Type:        "number",
 					Example:     "30",
 					Description: "Execution timeout in seconds (default 30, max 120)",

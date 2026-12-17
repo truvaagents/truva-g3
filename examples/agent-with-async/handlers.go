@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,7 +43,7 @@ func (a *AsyncTravelAgent) HandleQuery(
 	})
 
 	// Report planning phase
-	reporter.Report(&core.TaskProgress{
+	_ = reporter.Report(&core.TaskProgress{
 		CurrentStep: 1,
 		TotalSteps:  3, // Planning, Execution, Synthesis (will update after plan is known)
 		StepName:    "Planning",
@@ -73,9 +74,9 @@ func (a *AsyncTravelAgent) HandleQuery(
 		return fmt.Errorf("orchestrator is not initialized")
 	}
 
-	// Track step results for the final response (includes planning + tools + synthesis)
-	var stepResults []StepResultSummary
-	var stepResultsMu sync.Mutex
+	// Parallel steps may report completion concurrently.
+	var progressMu sync.Mutex
+	var firstStart, lastCompletion time.Time
 
 	// Create orchestrator config with step callback for progress reporting
 	config := orchestration.DefaultConfig()
@@ -86,41 +87,20 @@ func (a *AsyncTravelAgent) HandleQuery(
 	config.ExecutionOptions.StepTimeout = 2 * time.Minute
 	config.EnableTelemetry = true
 
-	// Track when first tool starts (to calculate planning duration)
-	var firstToolStarted bool
-	var toolExecutionStart time.Time
-
 	// Set up step completion callback for per-tool progress
 	config.ExecutionOptions.OnStepComplete = func(stepIndex, totalSteps int, step orchestration.RoutingStep, result orchestration.StepResult) {
-		// On first tool callback, record planning duration
-		if !firstToolStarted {
-			firstToolStarted = true
-			planningDuration := time.Since(planningStart)
-			toolExecutionStart = time.Now()
-
-			// Add planning step to results
-			stepResultsMu.Lock()
-			stepResults = append(stepResults, StepResultSummary{
-				ToolName: "ai_planning",
-				Success:  true,
-				Duration: planningDuration.String(),
-			})
-			stepResultsMu.Unlock()
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		lastCompletion = time.Now()
+		if start := lastCompletion.Add(-result.Duration); firstStart.IsZero() || start.Before(firstStart) {
+			firstStart = start
 		}
-
 		status := "completed"
-		if !result.Success {
+		if result.Skipped {
+			status = "skipped"
+		} else if !result.Success {
 			status = "failed"
 		}
-
-		// Track tool step results (thread-safe)
-		stepResultsMu.Lock()
-		stepResults = append(stepResults, StepResultSummary{
-			ToolName: step.AgentName,
-			Success:  result.Success,
-			Duration: result.Duration.String(),
-		})
-		stepResultsMu.Unlock()
 
 		// Emit per-tool metrics
 		telemetry.Counter("async_orchestration.tool_calls", "tool", step.AgentName, "status", status)
@@ -128,7 +108,7 @@ func (a *AsyncTravelAgent) HandleQuery(
 		// Report progress to task API
 		// Progress: 10% (planning done) + 85% distributed across tools + 5% (synthesis)
 		percentage := 10 + int(float64(stepIndex+1)/float64(totalSteps)*85)
-		reporter.Report(&core.TaskProgress{
+		_ = reporter.Report(&core.TaskProgress{
 			CurrentStep: stepIndex + 2,  // +1 for planning step, +1 for 1-based indexing
 			TotalSteps:  totalSteps + 2, // +2 for planning and synthesis steps
 			StepName:    fmt.Sprintf("%s: %s", status, step.AgentName),
@@ -168,7 +148,7 @@ func (a *AsyncTravelAgent) HandleQuery(
 
 	// Execute orchestration (planning + tool execution happens here)
 	synthesisStart := time.Now()
-	response, err := requestOrch.ProcessRequest(ctx, query, map[string]interface{}{
+	response, execution, err := requestOrch.ProcessRequestWithExecution(ctx, query, map[string]interface{}{
 		"task_id": task.ID,
 		"mode":    "async",
 	})
@@ -177,45 +157,43 @@ func (a *AsyncTravelAgent) HandleQuery(
 		return fmt.Errorf("orchestration failed: %w", err)
 	}
 
-	// Calculate synthesis duration (time after tool execution to response)
-	synthesisDuration := time.Since(synthesisStart)
-	if firstToolStarted {
-		// If tools were executed, synthesis is time after last tool
-		synthesisDuration = time.Since(toolExecutionStart) - func() time.Duration {
-			// Subtract tool execution time
-			var total time.Duration
-			stepResultsMu.Lock()
-			for _, s := range stepResults {
-				if s.ToolName != "ai_planning" {
-					if d, err := time.ParseDuration(s.Duration); err == nil {
-						total += d
-					}
-				}
+	// Callbacks are for progress. Use the final execution for skipped steps,
+	// including dependencies that never produced a callback.
+	progressMu.Lock()
+	planningEnd, synthesisBegin := firstStart, lastCompletion
+	progressMu.Unlock()
+	var stepResults []StepResultSummary
+	if !planningEnd.IsZero() {
+		stepResults = append(stepResults, StepResultSummary{ToolName: "ai_planning", Success: true, Duration: max(0, planningEnd.Sub(planningStart)).String()})
+	} else {
+		synthesisBegin = synthesisStart
+	}
+	var counts ToolStepCounts
+	tools := []string{}
+	if execution != nil {
+		for _, step := range execution.Steps {
+			stepResults = append(stepResults, StepResultSummary{ToolName: step.AgentName, Success: step.Success, Skipped: step.Skipped, Duration: step.Duration.String()})
+			if step.Skipped {
+				counts.Skipped++
+				continue
 			}
-			stepResultsMu.Unlock()
-			return total
-		}()
-		if synthesisDuration < 0 {
-			synthesisDuration = 0
+			if step.Success {
+				counts.Succeeded++
+			} else {
+				counts.Failed++
+			}
+			if step.DispatchCount > 0 && !slices.Contains(tools, step.AgentName) {
+				tools = append(tools, step.AgentName)
+			}
 		}
 	}
-
-	// Add synthesis step to results
-	stepResultsMu.Lock()
-	stepResults = append(stepResults, StepResultSummary{
-		ToolName: "ai_synthesis",
-		Success:  true,
-		Duration: synthesisDuration.String(),
-	})
-	stepResultsMu.Unlock()
-
-	// Report synthesis/completion
-	reporter.Report(&core.TaskProgress{
-		CurrentStep: len(response.AgentsInvolved) + 2,
-		TotalSteps:  len(response.AgentsInvolved) + 2,
-		StepName:    "Complete",
-		Percentage:  100,
-		Message:     fmt.Sprintf("Executed %d tools successfully", len(response.AgentsInvolved)),
+	stepResults = append(stepResults, StepResultSummary{ToolName: "ai_synthesis", Success: true, Duration: time.Since(synthesisBegin).String()})
+	message := fmt.Sprintf("Tool steps: %d succeeded, %d failed, %d skipped", counts.Succeeded, counts.Failed, counts.Skipped)
+	if response.Clarification != nil {
+		message = "Clarification needed. " + message
+	}
+	_ = reporter.Report(&core.TaskProgress{
+		CurrentStep: len(stepResults), TotalSteps: len(stepResults), StepName: "Complete", Percentage: 100, Message: message,
 	})
 
 	// Build result
@@ -223,7 +201,8 @@ func (a *AsyncTravelAgent) HandleQuery(
 	task.Result = &QueryResult{
 		Query:         query,
 		Response:      response.Response,
-		ToolsUsed:     response.AgentsInvolved,
+		ToolsUsed:     tools,
+		ToolSteps:     counts,
 		StepResults:   stepResults,
 		ExecutionTime: duration.String(),
 		Confidence:    response.Confidence,
@@ -237,12 +216,12 @@ func (a *AsyncTravelAgent) HandleQuery(
 	// Emit metrics
 	telemetry.Counter("async_orchestration.tasks", "status", "completed")
 	telemetry.Histogram("async_orchestration.duration_ms", float64(duration.Milliseconds()))
-	telemetry.Histogram("async_orchestration.tools_per_query", float64(len(response.AgentsInvolved)))
+	telemetry.Histogram("async_orchestration.tools_per_query", float64(len(tools)))
 
 	a.Logger.InfoWithContext(ctx, "AI orchestration completed", map[string]interface{}{
 		"task_id":     task.ID,
 		"query":       query,
-		"tools_used":  len(response.AgentsInvolved),
+		"tools_used":  len(tools),
 		"duration_ms": duration.Milliseconds(),
 		"confidence":  response.Confidence,
 	})

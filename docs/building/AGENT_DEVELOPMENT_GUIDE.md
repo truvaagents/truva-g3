@@ -83,10 +83,11 @@ separate API/worker deployments and new test suites are not required for every a
   Distinguish jobs run by the agent from requests sent by the scheduled executor.
 - [ ] **Define capability and result contracts.** List public versus internal
   capabilities, input/output schemas and self-delegation exclusions. Define
-  acceptance, completion and any applicable partial-coverage, clarification or
-  approval outcomes. A synchronous delegated capability must return its completed
-  outcome or an explicit failure; an HTTP 202 task receipt belongs to a separately
-  documented asynchronous submission contract. Do not switch a synchronous call
+  acceptance, completion, clarification and approval outcomes as applicable.
+  Decide which failed checks allow a [partial report](#deliver-a-diagnostic-report-when-some-checks-fail)
+  and which must block dependent actions. A synchronous delegated capability
+  must return its completed outcome or an explicit failure. Reserve HTTP 202
+  task receipts for a documented asynchronous submission contract. Do not switch a synchronous call
   to polling after a short wait. For external writes, define the application's
   authorization policy, retry/idempotency rules and evidence of completion. Decide how to
   reconcile an uncertain result without blindly repeating the action; these
@@ -154,7 +155,7 @@ separate API/worker deployments and new test suites are not required for every a
 | Logging and delivery | Check correlated completion logs for success and failure, with `operation`, `status` and `duration_ms`. Server failures need `ERROR` logs, safe error text and an `error_type` from a limited set of categories. Test write/flush failure separately from completed external actions. Keep credentials and full source/prompt bodies out of ordinary logs and spans. | [Logging checklist](../observability/LOGGING_IMPLEMENTATION_GUIDE.md#logging-checklist-for-new-code) · [SSE delivery](#8-step-5-add-sse-streaming-streaming-agents-only) |
 | Liveness and readiness | Prove `/live` avoids dependency I/O. Check only dependencies required by the process role in `/ready`. Stall a dependency and verify the response respects its deadline, including clients that ignore command-context cancellation. | [Handlers and probes](#7-step-4-implement-handlers); [Core shutdown limits](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management) |
 | Skills, when used | Verify Git package/publication agreement, effective binding, pinned version/hash and phase-appropriate projection. Test the activation and resource selection modes you use, required-content failures, and version pinning after worker recovery or human approval. Keep skill instruction bodies out of stored lifecycle evidence. | [Skills guide](../orchestration/AGENT_SKILLS_GUIDE.md) · [Worker recovery](../orchestration/AGENT_SKILLS_GUIDE.md#application-managed-recovery-without-a-human-approval) |
-| Capability outcomes and external effects | Check schemas, self-call exclusions and the distinction between task acceptance and completion. Pass valid and unusable results through the caller's parser; verify the reported outcome against the capability contract. For writes, test retries and uncertain outcomes. Test approval and resume when enabled. | [Capabilities](#6-step-3-register-capabilities) · [Async responsibilities](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#48-framework-vs-developer-responsibilities) · [HITL](#15-adding-human-in-the-loop-hitl-approval) |
+| Capability outcomes and external effects | Check schemas, self-call exclusions and task acceptance versus completion. Pass valid and unusable results through the caller's parser and verify the reported outcome. For partial reports, check that the caller shows gaps and blocks actions with unmet prerequisites. Test retries and uncertain writes, plus approval and resume when enabled. | [Capabilities](#6-step-3-register-capabilities) · [Async responsibilities](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md#48-framework-vs-developer-responsibilities) · [HITL](#15-adding-human-in-the-loop-hitl-approval) |
 | Configuration and deployment | Check effective precedence, invalid explicit values, selected backend roles, service identity and probe/drain budgets. Validate the setup paths being changed; use the documented skills-specific precedence and publication rules. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
 
 Use focused fixtures and existing framework/helper checks.
@@ -1057,6 +1058,58 @@ catalog using `config.ExcludedCapabilities` (for example, `"research_topic"`).
 This exclusion does not alter registration, so other agents can still discover
 the capability. It is a capability-name filter, not an authenticated caller or
 service-identity check.
+
+### Deliver a diagnostic report when some checks fail
+
+A diagnostic answer can be useful when a log lookup fails. A later step that
+changes a deployment still needs verified prerequisites. Give these callers
+separate contracts. A successful HTTP response can release dependent steps.
+
+The [DevOps agent](../../examples/devops-chat-agent/investigation.go) registers
+a separate report handler. This registration excerpt uses the existing
+`github.com/truvaagents/truva-g3/core` import and the application's
+`*DevOpsChatAgent` receiver. See `registerInvestigation` for the field hints.
+
+```go
+t.RegisterCapability(core.Capability{
+    Name:        "devops_investigation_report",
+    Endpoint:    "/query/report",
+    Type:        core.CapabilityOrchestrator,
+    Internal:    true,
+    Description: "Stateless read-only investigation. Report coverage never authorizes an action.",
+    InputTypes:  []string{"json"},
+    OutputTypes: []string{"json"},
+    Handler:     t.handleInvestigation,
+})
+```
+
+1. Enforce the allowed reads on the server. `Internal` controls planner
+   visibility. The [required planning hook](../orchestration/PIPELINE_HOOKS_GUIDE.md)
+   can reject a mixed plan before execution. Check resolved arguments and
+   enforce restrictions again in each tool.
+2. Evaluate the actual results. The [DevOps evaluator](../../examples/devops-chat-agent/investigation_outcome.go)
+   calls `orchestration.SuccessfulToolData` and checks the typed payload.
+   It keeps nonzero command exits and missing evidence visible. A failed run,
+   interrupted approval or incomplete stream cannot become a successful report.
+3. Limit consumption to a standalone turn. The [Travel hook](../../examples/travel-chat-agent/investigation.go)
+   checks the delegation and validates the child response. The streaming
+   adapter waits for the accepted text before publishing it. No dependent
+   action can run on the strength of that response.
+
+With DevOps and the Prometheus query tool deployed, try a constant expression
+that reads no application metrics.
+
+```bash
+curl -sS http://devops-chat-agent.localhost/query/report \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"Run only query_metrics with vector(7). Report the synthetic value."}' \
+  | jq '{request_id, outcome, coverage, response}'
+```
+
+For one successful read, expect `complete` and a value of 7. See the
+[report examples](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/README.md#read-only-investigations)
+for a partial response, clarification and errors. These outcomes belong to the
+example. The framework retains the original execution and step results.
 
 ### Writing Effective Capability Descriptions
 

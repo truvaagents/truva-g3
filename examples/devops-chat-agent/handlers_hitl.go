@@ -12,6 +12,10 @@ import (
 	"github.com/truvaagents/truva-g3/orchestration"
 )
 
+// A saved plan bypasses required planning hooks. Never resume a report
+// through the general-purpose operations path.
+var errInvestigationResume = errors.New("start a new read-only investigation instead of resuming a report")
+
 func sessionIDFromCheckpoint(metadata map[string]interface{}) string {
 	if conversationID, ok := metadata[orchestration.MetadataConversationID].(string); ok &&
 		core.ValidateConversationID(conversationID) == core.ConversationIDValidationNone {
@@ -37,6 +41,9 @@ func (t *DevOpsChatAgent) executeApprovedCheckpoint(ctx context.Context, checkpo
 }
 
 func (t *DevOpsChatAgent) executeApprovedCheckpointResponse(ctx context.Context, checkpoint *orchestration.ExecutionCheckpoint) (*orchestration.OrchestratorResponse, *orchestration.ExecutionResult, error) {
+	if checkpoint.UserContext[investigationKey] == true {
+		return nil, nil, errInvestigationResume
+	}
 	t.mu.RLock()
 	orch := t.orchestrator
 	t.mu.RUnlock()
@@ -211,6 +218,9 @@ func (t *DevOpsChatAgent) serveResumeSSE(w http.ResponseWriter, r *http.Request,
 	}
 	_, err := hitl.Resumer.ResumeWithExecutor(requestCtx, checkpointID,
 		orchestration.ResumeExecutorFunc(func(ctx context.Context, checkpoint *orchestration.ExecutionCheckpoint) (*orchestration.ExecutionResult, error) {
+			if checkpoint.UserContext[investigationKey] == true {
+				return nil, errInvestigationResume
+			}
 			if err := startStream(); err != nil {
 				return nil, err
 			}

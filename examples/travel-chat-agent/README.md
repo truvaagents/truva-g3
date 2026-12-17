@@ -232,10 +232,39 @@ available. If that capability is absent, the guidance asks the planner to report
 unavailable delegation and incomplete work. Ordinary travel requests keep their
 travel workflow.
 
-This is planner guidance, not enforced routing, a permission grant, or a network
-restriction. Downstream approval requests, failures, and unverified outcomes
-remain visible. Existing request and step deadlines still apply; the skill
-cannot guarantee that nested human approval finishes before them.
+For a standalone read-only investigation, the skill can suggest a report in
+browser chat. Try this with both agents and the DevOps tool running.
+
+```bash
+curl -N http://travel-chat-agent.localhost/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Investigate pod readiness for travel-chat-agent and describe deployment no-such-demo-workload in truvag3-examples. Read only. Report gaps."}'
+```
+
+The [skill](skills/packages/travel/devops-delegation.json) suggests
+`metadata.investigation_report: true` on the DevOps **step**. This is planner
+metadata. The browser sends only the message. The [Travel hook](investigation.go)
+requires a single independent delegation with a literal query. It selects the
+[DevOps report endpoint](../devops-chat-agent/README.md#read-only-investigations)
+through discovery and ends the turn after that step. A mixed plan with this
+hint or a missing report capability stops before dispatch.
+
+When the pod check succeeds and the description fails, expect **Partial
+investigation** and the missing check in the answer. Use the `session` event's
+ID to inspect the saved answer and its `metadata.child_request_id`.
+
+```bash
+# Replace SESSION_ID with the ID from this stream.
+curl -sS http://travel-chat-agent.localhost/chat/session/SESSION_ID/history | jq .
+```
+
+Look up that child ID in Registry Viewer → Execution DAG. Travel can deliver
+the report successfully while DevOps still records failed steps. Keep the
+original time interval for a follow-up. A clarification needs a new user turn.
+
+Without the suggestion, ordinary routing applies. Travel's agent-to-agent
+`/query` path also keeps the ordinary DevOps contract. For actions, check
+prerequisites and approvals independently. Existing deadlines still apply.
 
 ### Related Agents
 
@@ -440,6 +469,30 @@ List available tools discovered by the orchestrator.
 | `TRUVAG3_REDIS_NAMESPACE` | Deployment namespace shared by all versioned Redis/Valkey subspaces | `default` | No |
 
 For the hosted providers listed above, set at least one provider key.
+
+### Timeouts and container limits
+
+Travel uses the framework's [execution limits](../../docs/reference/LIMITS_CHEATSHEET.md#execution-limits)
+when the timeout settings in [`.env.example`](.env.example) stay commented.
+If a delegated investigation needs more time, check which deadline expired.
+For example, these optional overrides in `.env` allow up to 25 minutes for
+a delegated call with the default five-minute approval allowance.
+
+```dotenv
+TRUVAG3_EXECUTION_STEP_TIMEOUT=20m
+TRUVAG3_ITERATIVE_PHASE_TIMEOUT=30m
+```
+
+The phase also includes planning. An earlier caller deadline can still end
+the request. `TRUVAG3_ORCHESTRATION_TIMEOUT` sets the base outbound HTTP
+timeout. For a model request timeout, check `TRUVAG3_AI_TIMEOUT` instead.
+The server's read and write limits are `TRUVAG3_HTTP_READ_TIMEOUT` and
+`TRUVAG3_HTTP_WRITE_TIMEOUT`.
+
+After editing `.env`, run `./setup.sh rollout`. Check `step_timeout`,
+`phase_timeout` and `outbound_http_timeout` in the [agent's startup log](chat_agent.go)
+for `operation=initialize_orchestrator`. The [deployment](k8-deployment.yaml)
+limits each Travel container to `400m` CPU and `512Mi` memory.
 
 ### Agent Skills
 

@@ -6,7 +6,8 @@
   "planning_instructions": [
     "Inspect the current page structure and discover reusable tests for the target hostname in parallel before authoring a new test suite.",
     "Run a reusable test by its returned name when it matches the target and remains usable; otherwise author a fresh suite from current exploration evidence. Give a fresh reusable script a concise base name without a file extension.",
-    "For a fresh suite, create 15 to 25 focused tests that combine structural checks such as visibility, landmarks, accessible names, and console errors with functional interactions supported by the explored page.",
+    "Honor an explicit test count and scope. For a general fresh suite, create 15 to 25 focused tests combining structural checks with functional interactions supported by the explored page.",
+    "If the user gives an explicit expectation, test it in the browser even when the exploration summary omits that detail. For a requested heading, assert its accessible role and name. A page title alone cannot establish that a heading exists. Report the actual test result.",
     "Use exact text and selector evidence returned by page exploration. Prefer role-and-name locators for navigation elements, because a reported destination URL may differ from the element's DOM attribute.",
     "When exploration identifies a single-page application, wait for hydration with page.waitForLoadState('networkidle') after navigation. Include keyboard and accessible-name checks when the discovered markup supports them.",
     "Make every test navigate to its target independently, use soft assertions for non-critical checks, and treat cross-origin font-loading noise as non-actionable unless the request specifically covers it.",
@@ -19,8 +20,8 @@
     "Report the target, passed and failed counts, concrete failure details, tracking-record result, notification result, and artifact location when available. Distinguish an executed action from an intended or unsuccessful action."
   ],
   "tool_hints": [
-    "Select capabilities that inspect current page structure and discover reusable tests before selecting browser-test execution.",
-    "After test results are available, select work-tracking and team-notification capabilities that can return concrete completion evidence."
+    "Select playwright-tool/explore_page and playwright-tool/lookup_scripts for discovery. Include playwright-tool/run_tests for test execution.",
+    "For requested reporting include jira-tool/create_issue and slack-tool/send_message in capability selection. Dispatch only after the run has evidence and send only after the issue is confirmed."
   ],
   "activation_examples": {
     "should_activate": [
@@ -33,5 +34,5 @@
       "Convert 100 USD to EUR"
     ]
   },
-  "change_reason": "Move reusable browser QA procedures out of the dedicated agent prompt"
+  "change_reason": "Identify testing and reporting capabilities together and distinguish explicit assertions from observations"
 }

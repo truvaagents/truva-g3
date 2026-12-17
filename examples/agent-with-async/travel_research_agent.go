@@ -65,18 +65,27 @@ type QueryInput struct {
 // QueryResult contains the result of an AI-orchestrated query.
 // This replaces the old hardcoded TravelResearchResult.
 type QueryResult struct {
-	Query         string                 `json:"query"`          // Original query
-	Response      string                 `json:"response"`       // AI-synthesized answer
-	ToolsUsed     []string               `json:"tools_used"`     // Tools called during execution
+	Query         string                 `json:"query"`      // Original query
+	Response      string                 `json:"response"`   // AI-synthesized answer
+	ToolsUsed     []string               `json:"tools_used"` // Tools called during execution
+	ToolSteps     ToolStepCounts         `json:"tool_steps"`
 	StepResults   []StepResultSummary    `json:"step_results"`   // Per-tool execution details
 	ExecutionTime string                 `json:"execution_time"` // Total execution duration
 	Confidence    float64                `json:"confidence"`     // Response confidence (0.0-1.0)
 	Metadata      map[string]interface{} `json:"metadata"`       // Additional metadata
 }
 
+// ToolStepCounts excludes synthetic planning and synthesis entries.
+type ToolStepCounts struct {
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"`
+	Skipped   int `json:"skipped"`
+}
+
 // StepResultSummary provides a summary of each tool execution step.
 // Used for progress tracking and debugging.
 type StepResultSummary struct {
+	Skipped  bool   `json:"skipped,omitempty"`
 	ToolName string `json:"tool_name"` // Name of the tool that was called
 	Success  bool   `json:"success"`   // Whether the tool call succeeded
 	Duration string `json:"duration"`  // How long the tool call took

@@ -505,7 +505,22 @@ Performs a rolling restart of a deployment. Requires `deployment_name`.
 
 **Endpoint:** `POST /api/capabilities/kubectl_command`
 
-Executes an arbitrary kubectl command. Requires `args`. Blocked commands return `FORBIDDEN_COMMAND`.
+Supply exactly one argument form. Put the subcommand first and omit the
+`kubectl` executable. The [handler](handlers.go) splits `args` on whitespace.
+Use `argv` when one argument contains spaces, such as a JSONPath or Go template.
+Each array element goes directly to the executable. No shell interprets quotes.
+
+```json
+{
+  "argv": ["get", "pods", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"],
+  "namespace": "truvag3-examples"
+}
+```
+
+Expect one pod name per line when the namespace contains pods. Inspect
+`data.exit_code` before using `data.stdout`. HTTP 200 can carry a nonzero
+exit code. Missing arguments, an empty array or both forms produce HTTP 400.
+The [argument validator](kubectl_executor.go) rejects blocked commands with HTTP 403.
 
 **Request:**
 ```json
@@ -646,13 +661,20 @@ curl -s -X POST http://localhost:8347/api/capabilities/scale_deployment \
 
 ### Blocked Commands
 
-The `kubectl_command` capability blocks only destructive commands that could cause data loss. All other kubectl subcommands are allowed, with RBAC providing the underlying access control:
+The `kubectl_command` capability requires the subcommand first. It rejects
+leading flags and blocks the following subcommand.
 
 | Blocked Subcommand | Reason |
 |--------------------|--------|
 | `delete` | Could cause data loss |
 
-All other commands (including `apply`, `create`, `exec`, `scale`, `rollout`, etc.) are permitted. The tool's RBAC ServiceAccount limits what can actually succeed — for example, write operations will only work on resources the ServiceAccount has permission to modify.
+The capability can still perform writes such as `scale`. Kubernetes role-based
+access control (RBAC) determines the service account's permissions. The
+[DevOps report route](../devops-chat-agent/README.md#read-only-investigations)
+excludes this capability. It uses `get_pods`, `describe_resource` and
+`get_pod_logs` instead. These handlers reject flags in resource names.
+For `get_pods`, an empty body or `{}` lists all namespaces. Malformed JSON
+and unknown fields return HTTP 400.
 
 ---
 
@@ -782,11 +804,9 @@ Check if the pod is running and port forwarding is active:
 
 **4. "FORBIDDEN_COMMAND" error**
 
-Only `delete` is blocked via `kubectl_command`. If you see this error, use a different approach:
-```bash
-# delete is blocked — use kubectl directly if you truly need it:
-kubectl delete pod some-pod -n truvag3-examples
-```
+Check that the first argument is a permitted subcommand. Move namespace
+flags after it, for example `{"argv":["get","pods","-n","truvag3-examples"]}`.
+The `delete` subcommand is blocked.
 
 **5. kubectl permissions error**
 

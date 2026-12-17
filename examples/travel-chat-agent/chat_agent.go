@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +24,6 @@ type TravelChatAgent struct {
 	*core.BaseAgent
 	orchestrator   *orchestration.AIOrchestrator
 	sessionStore   *SessionStore
-	httpClient     *http.Client              // Traced HTTP client
 	userMemBackend *memory.UserMemoryBackend // User memory lifecycle (nil if not configured)
 	userMemCloser  io.Closer                 // Drains in-flight async extractions at shutdown
 	mu             sync.RWMutex
@@ -37,20 +35,18 @@ func NewTravelChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 
 	// Create AI client with provider chain for failover.
 	// Auto-detect mode: discovers available providers from API keys and orders by priority.
-	// Timeout: 240s for reasoning models (GPT-5, o1, o3, o4) that need longer for chain-of-thought.
+	// Both the chain and the single-provider fallback honor TRUVAG3_AI_TIMEOUT.
 	//
 	// To explicitly control the chain order instead of auto-detecting, use WithProviderChain:
 	//   ai.NewChainClient(
 	//       ai.WithProviderChain("openai", "anthropic"),  // explicit order, no auto-detection
 	//       ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
 	//       ai.WithChainLogger(agent.Logger),
-	//       ai.WithChainTimeout(240*time.Second),
 	//   )
 	chainClient, err := ai.NewChainClient(
 		ai.WithChainTelemetry(telemetry.GetTelemetryProvider()),
 		ai.WithChainLogger(agent.Logger),
 		ai.WithChainCircuitBreakerFactory(travelAICircuitBreakerFactory(agent.Logger)),
-		ai.WithChainTimeout(240*time.Second), // Extended timeout for reasoning models
 	)
 	if err != nil {
 		agent.Logger.Warn("Failed to create AI chain client, trying single provider", map[string]interface{}{
@@ -66,7 +62,6 @@ func NewTravelChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 			return nil, fmt.Errorf("create single-provider AI circuit breaker: %w", breakerErr)
 		}
 		singleClient, err := ai.NewClient(
-			ai.WithTimeout(240*time.Second),                    // Extended timeout for reasoning models
 			ai.WithTelemetry(telemetry.GetTelemetryProvider()), // AI span visibility in Jaeger
 			ai.WithCircuitBreaker(breaker),
 		)
@@ -113,17 +108,6 @@ func NewTravelChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 		},
 	})
 
-	// Create traced HTTP client with production settings
-	// Increased timeout for complex multi-tool orchestration
-	tracedClient := telemetry.NewTracedHTTPClientWithTransport(&http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
-		DisableKeepAlives:   false,
-		ForceAttemptHTTP2:   true,
-	})
-	tracedClient.Timeout = 300 * time.Second // Increased for complex orchestration
-
 	// Session data shares DB 0 and is isolated by the versioned deployment keyspace.
 	sessionStore, err := NewSessionStore(connection, keyspace, 48*time.Hour, 50, agent.Logger)
 	if err != nil {
@@ -133,7 +117,6 @@ func NewTravelChatAgent(connection core.RedisConnectionConfig, keyspace core.Red
 	chatAgent := &TravelChatAgent{
 		BaseAgent:    agent,
 		sessionStore: sessionStore,
-		httpClient:   tracedClient,
 	}
 
 	// Register capabilities
@@ -196,10 +179,6 @@ func (t *TravelChatAgent) InitializeOrchestrator(
 		config.SynthesisAIOptions = &orchestration.AIOptionsOverride{}
 	}
 	config.SynthesisAIOptions.Temperature = orchestration.Float32Ptr(0.7)
-
-	// Increase timeouts for complex multi-tool orchestration scenarios
-	config.ExecutionOptions.TotalTimeout = 5 * time.Minute  // Overall orchestration timeout
-	config.ExecutionOptions.StepTimeout = 120 * time.Second // Per-step timeout for AI planning
 
 	// Configure prompt builder for travel domain
 	config.PromptConfig = orchestration.PromptConfig{
@@ -296,7 +275,7 @@ Be conversational and helpful while providing accurate, real-time information.`,
 		Logger:                      t.Logger,
 		Telemetry:                   telemetry.GetTelemetryProvider(),
 		EnableErrorAnalyzer:         true,
-		PipelineHooks:               userHooks,
+		PipelineHooks:               append(userHooks, investigationHook{}),
 		ConversationHistoryPreparer: conversationHistoryPreparer,
 	}
 
@@ -323,9 +302,13 @@ Be conversational and helpful while providing accurate, real-time information.`,
 	t.mu.Unlock()
 
 	t.Logger.Info("Orchestrator initialized successfully", map[string]interface{}{
-		"routing_mode":       config.RoutingMode,
-		"synthesis_strategy": config.SynthesisStrategy,
-		"skill_bindings":     len(config.Skills.Bindings),
+		"operation":             "initialize_orchestrator",
+		"routing_mode":          config.RoutingMode,
+		"synthesis_strategy":    config.SynthesisStrategy,
+		"skill_bindings":        len(config.Skills.Bindings),
+		"outbound_http_timeout": config.ExecutionOptions.TotalTimeout.String(),
+		"step_timeout":          config.ExecutionOptions.StepTimeout.String(),
+		"phase_timeout":         config.IterativePlanning.PhaseTimeout.String(),
 	})
 
 	return nil
@@ -457,7 +440,18 @@ func (t *TravelChatAgent) ProcessWithStreaming(ctx context.Context, sessionID, q
 		return ctx.Err()
 	}
 	// Pass raw query + metadata (history auto-promoted to enrichments by orchestrator)
-	result, err := orch.ProcessRequestStreaming(ctx, query, metadata, func(chunk core.StreamChunk) error {
+	turn := &investigationTurn{}
+	reportStatus := "failure"
+	defer func() {
+		if turn.id != "" {
+			telemetry.Counter("travel.investigation.total", "module", "travel-chat-agent", "status", reportStatus)
+		}
+	}()
+	ctx = context.WithValue(ctx, investigationContextKey{}, turn)
+	result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata, func(chunk core.StreamChunk) error {
+		if turn.id != "" {
+			chunk.Content = ""
+		}
 		return forwardStreamChunk(ctx, callback, chunk)
 	})
 	if err != nil {
@@ -476,6 +470,9 @@ func (t *TravelChatAgent) ProcessWithStreaming(ctx context.Context, sessionID, q
 	// error. Preserve that content without publishing terminal success or retrying
 	// tool effects that may already have completed.
 	if deliveryErr := deliveryError(); deliveryErr != nil || result.PartialContent || !result.StreamCompleted || len(result.Errors) > 0 {
+		if turn.id != "" {
+			return fmt.Errorf("incomplete investigation stream: %w", errors.Join(core.ErrStreamPartiallyCompleted, deliveryErr))
+		}
 		metadata := map[string]interface{}{
 			"request_id": result.RequestID, "tools_used": result.AgentsInvolved,
 			"confidence": result.Confidence, "duration_ms": time.Since(startTime).Milliseconds(),
@@ -500,6 +497,23 @@ func (t *TravelChatAgent) ProcessWithStreaming(ctx context.Context, sessionID, q
 		return incompleteErr
 	}
 
+	status := "success"
+	if turn.id != "" {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if turn.report == nil || execution == nil || !execution.Success || result.RequestID == turn.report.RequestID || result.Response != turn.report.Response {
+			return errInvalidReport
+		}
+		if err := forwardStreamChunk(ctx, callback, core.StreamChunk{Content: turn.report.Response}); err != nil {
+			return fmt.Errorf("deliver investigation: %w", errors.Join(core.ErrStreamPartiallyCompleted, err))
+		}
+		status = turn.report.Outcome
+		if status == "" {
+			status = "clarification"
+		}
+		telemetry.SetSpanAttributes(ctx, attribute.String("investigation.outcome", status), attribute.String("investigation.request_id", turn.report.RequestID))
+	}
 	response := result.Response
 	requestID := result.RequestID
 	agentsInvolved := result.AgentsInvolved
@@ -544,50 +558,58 @@ func (t *TravelChatAgent) ProcessWithStreaming(ctx context.Context, sessionID, q
 	// Send completion
 	callback.SendDone(requestID, agentsInvolved, time.Since(startTime).Milliseconds())
 
-	// Store assistant message in session
-	t.sessionStore.AddMessage(sessionID, Message{
-		Role:      "assistant",
-		Content:   response,
-		Timestamp: time.Now(),
-		Metadata: map[string]interface{}{
-			"request_id":  requestID,
-			"tools_used":  agentsInvolved,
-			"confidence":  confidence,
-			"duration_ms": time.Since(startTime).Milliseconds(),
-			"prompt_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.PromptTokens
-				}
-				return 0
-			}(),
-			"completion_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.CompletionTokens
-				}
-				return 0
-			}(),
-			"total_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.TotalTokens
-				}
-				return 0
-			}(),
-			"usage_by_phase": result.UsageByPhase,
-		},
-	})
-
+	// Store only the accepted answer for a report turn.
+	assistantMetadata := map[string]interface{}{
+		"request_id":  requestID,
+		"tools_used":  agentsInvolved,
+		"confidence":  confidence,
+		"duration_ms": time.Since(startTime).Milliseconds(),
+		"prompt_tokens": func() int {
+			if result.Usage != nil {
+				return result.Usage.PromptTokens
+			}
+			return 0
+		}(),
+		"completion_tokens": func() int {
+			if result.Usage != nil {
+				return result.Usage.CompletionTokens
+			}
+			return 0
+		}(),
+		"total_tokens": func() int {
+			if result.Usage != nil {
+				return result.Usage.TotalTokens
+			}
+			return 0
+		}(),
+		"usage_by_phase": result.UsageByPhase,
+	}
+	if report := turn.report; report != nil {
+		assistantMetadata["child_request_id"] = report.RequestID
+		if report.Coverage != nil {
+			assistantMetadata["outcome"], assistantMetadata["coverage"] = report.Outcome, report.Coverage
+		}
+		if report.Clarification != nil {
+			assistantMetadata["clarification"] = report.Clarification
+		}
+		if deliveryError() != nil {
+			assistantMetadata["delivery_status"] = "failed"
+		}
+	}
+	t.sessionStore.AddMessage(sessionID, Message{Role: "assistant", Content: response, Timestamp: time.Now(), Metadata: assistantMetadata})
 	if err := deliveryError(); err != nil {
 		deliveryErr := fmt.Errorf("deliver final streamed response: %w", errors.Join(core.ErrStreamPartiallyCompleted, err))
 		telemetry.RecordSpanError(ctx, deliveryErr)
 		return deliveryErr
 	}
+	reportStatus = status
 	t.Logger.InfoWithContext(ctx, "Chat request completed", map[string]interface{}{
 		"operation":   "process_chat",
 		"session_id":  sessionID,
 		"request_id":  requestID,
 		"tools_used":  len(agentsInvolved),
 		"duration_ms": time.Since(startTime).Milliseconds(),
-		"status":      "success",
+		"status":      status,
 	})
 
 	return nil

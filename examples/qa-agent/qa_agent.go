@@ -155,7 +155,7 @@ You are an autonomous QA testing agent that explores websites, generates Playwri
 1. Phase 1 gathers current page evidence and checks for reusable tests in parallel.
 2. Phase 2 executes a matching reusable test or a newly authored test suite.
 3. Phase 3 records the completed run in project "QA" with labels "qa-automated,playwright", then notifies "#qa-tests" using the returned record reference and artifact location when available.
-4. Continue planning after test execution until the current execution contains successful tracking-record and notification results. Set terminal to true only after both results exist.
+4. If no tests ran, report the blocker without creating a completion ticket or notification. Otherwise continue planning after test execution until the current execution contains successful tracking-record and notification results. Set terminal to true only after both results exist.
 5. Treat planned, attempted, remembered, and failed follow-up actions as incomplete.
 </qa_workflow_contract>
 
@@ -210,13 +210,15 @@ Explore and reusable-test discovery complete in phase 1; browser tests complete 
 		},
 	}
 
+	guard := newReportGuard(config.ResultTrim, q.Logger)
 	deps := orchestration.OrchestratorDependencies{
 		Discovery:           discovery,
 		AIClient:            q.AI,
 		Logger:              q.Logger,
 		Telemetry:           telemetry.GetTelemetryProvider(),
 		EnableErrorAnalyzer: true,
-		PipelineHooks:       memoryHooks,
+		PipelineHooks:       append(memoryHooks, guard),
+		AgentInputProcessor: guard,
 		ActivityCoordinator: activityCoordinator,
 	}
 
@@ -254,6 +256,11 @@ Explore and reusable-test discovery complete in phase 1; browser tests complete 
 
 // ProcessQuery handles a non-streaming query through the orchestrator.
 func (q *QAAgent) ProcessQuery(ctx context.Context, query string) (*orchestration.OrchestratorResponse, error) {
+	result, _, err := q.processQuery(ctx, query)
+	return result, err
+}
+
+func (q *QAAgent) processQuery(ctx context.Context, query string) (*orchestration.OrchestratorResponse, *orchestration.ExecutionResult, error) {
 	startTime := time.Now()
 
 	q.mu.RLock()
@@ -261,7 +268,7 @@ func (q *QAAgent) ProcessQuery(ctx context.Context, query string) (*orchestratio
 	q.mu.RUnlock()
 
 	if orch == nil {
-		return nil, fmt.Errorf("orchestrator not initialized")
+		return nil, nil, fmt.Errorf("orchestrator not initialized")
 	}
 
 	q.Logger.InfoWithContext(ctx, "Processing QA query", map[string]interface{}{
@@ -273,7 +280,7 @@ func (q *QAAgent) ProcessQuery(ctx context.Context, query string) (*orchestratio
 		nil...,
 	)
 
-	result, err := orch.ProcessRequest(ctx, query, nil)
+	result, execution, err := orch.ProcessRequestWithExecution(withRunEvidence(ctx), query, nil)
 	if err != nil {
 		q.Logger.ErrorWithContext(ctx, "QA orchestration failed", map[string]interface{}{
 			"operation":   "process_query",
@@ -281,7 +288,7 @@ func (q *QAAgent) ProcessQuery(ctx context.Context, query string) (*orchestratio
 			"duration_ms": time.Since(startTime).Milliseconds(),
 		})
 		telemetry.RecordSpanError(ctx, err)
-		return nil, fmt.Errorf("orchestration failed: %w", err)
+		return nil, execution, fmt.Errorf("orchestration failed: %w", err)
 	}
 
 	q.Logger.InfoWithContext(ctx, "QA query completed", map[string]interface{}{
@@ -292,7 +299,7 @@ func (q *QAAgent) ProcessQuery(ctx context.Context, query string) (*orchestratio
 		"duration_ms": time.Since(startTime).Milliseconds(),
 	})
 
-	return result, nil
+	return result, execution, nil
 }
 
 // registerCapabilities registers the agent's HTTP endpoints.
@@ -322,6 +329,7 @@ func (q *QAAgent) registerCapabilities() {
 		OutputSummary: &core.SchemaSummary{
 			RequiredFields: []core.FieldHint{
 				{Name: "success", Type: "boolean", Description: "Whether the request completed successfully"},
+				{Name: "workflow", Type: "object", Description: "QA workflow status (completed, partial, failed, clarification or not_run), run ID, test counts, record key and notification confirmation. Check this before claiming follow-up succeeded."},
 				{Name: "request_id", Type: "string", Description: "Unique identifier for this orchestration request"},
 				{Name: "request", Type: "string", Description: "The original query that was submitted"},
 				{Name: "response", Type: "string", Description: "AI-synthesized QA report with test results and artifact links"},

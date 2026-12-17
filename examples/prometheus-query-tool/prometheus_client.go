@@ -154,6 +154,29 @@ func parseSampleValue(raw json.RawMessage) (float64, float64, error) {
 	return ts, val, nil
 }
 
+// Keep the upstream status with the Prometheus error envelope. Query
+// execution errors and server timeouts can both arrive as HTTP 422.
+type queryError struct {
+	status  int
+	kind    string
+	message string
+}
+
+func (e *queryError) Error() string {
+	return fmt.Sprintf("Prometheus status %d (%s): %s", e.status, e.kind, e.message)
+}
+
+func decodeQueryResponse(status int, body []byte) (PrometheusResponse, error) {
+	var envelope PrometheusResponse
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return envelope, fmt.Errorf("prometheus status %d: failed to decode response: %w", status, err)
+	}
+	if status != http.StatusOK || envelope.Status == "error" {
+		return envelope, &queryError{status: status, kind: envelope.ErrorType, message: envelope.Error}
+	}
+	return envelope, nil
+}
+
 // QueryInstant executes an instant PromQL query via /api/v1/query
 func (c *PrometheusClient) QueryInstant(ctx context.Context, query string, evalTime string) (*PrometheusQueryData, []string, error) {
 	endpoint := fmt.Sprintf("%s/api/v1/query", c.baseURL)
@@ -182,19 +205,9 @@ func (c *PrometheusClient) QueryInstant(ctx context.Context, query string, evalT
 		return nil, nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	var promResp PrometheusResponse
-	if err := json.Unmarshal(body, &promResp); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	// Check Prometheus-level status
-	if promResp.Status == "error" {
-		return nil, nil, fmt.Errorf("prometheus error (%s): %s", promResp.ErrorType, promResp.Error)
-	}
-
-	// Also check HTTP status (Prometheus returns 200 for most errors via envelope, but 400/422 for bad queries)
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+	promResp, err := decodeQueryResponse(resp.StatusCode, body)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var queryData PrometheusQueryData
@@ -233,17 +246,9 @@ func (c *PrometheusClient) QueryRange(ctx context.Context, query, start, end, st
 		return nil, nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	var promResp PrometheusResponse
-	if err := json.Unmarshal(body, &promResp); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	if promResp.Status == "error" {
-		return nil, nil, fmt.Errorf("prometheus error (%s): %s", promResp.ErrorType, promResp.Error)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+	promResp, err := decodeQueryResponse(resp.StatusCode, body)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var queryData PrometheusQueryData

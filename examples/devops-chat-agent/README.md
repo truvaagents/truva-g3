@@ -343,7 +343,82 @@ Non-streaming agent-as-tool endpoint (`devops_operations` capability). Other age
 }
 ```
 
-**Response:** Full `OrchestratorResponse` — `request_id`, `response`, `tools_used`, `confidence`, `execution_time`, `steps`, `usage`, `usage_by_phase`.
+A successful response includes `request_id`, `request`, `response`, `tools_used`,
+`confidence`, `execution_time` and `metadata`. Steps and usage details are
+conditional. A failed execution still fails the operation. Use the separate
+report endpoint when an answer with gaps would be useful.
+
+### Read-only investigations
+
+Use `POST /query/report` for a standalone diagnostic question. The endpoint
+accepts exactly one nonblank `query`, either directly or inside `data`. It has
+no session or resume controls. With the agent and the [DevOps tool](../devops-tool/README.md)
+running, try a pod check and a deliberately missing deployment.
+
+```bash
+curl -sS http://devops-chat-agent.localhost/query/report \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"In truvag3-examples, list travel-chat-agent pods and describe the deployment no-such-demo-workload. Report each result."}' | jq .
+```
+
+Example response if the pod read succeeds and the description returns a
+nonzero exit code. The request ID and answer are illustrative. Usage fields
+are omitted here.
+
+```json
+{
+  "request_id": "orch-123",
+  "outcome": "partial",
+  "response": "**Partial investigation** — 1 read returned evidence. Incomplete checks: describe_resource.\n\nA Travel pod was running. The deployment description was unavailable.",
+  "coverage": {
+    "summary": "1 read returned evidence. Incomplete checks: describe_resource.",
+    "total_steps": 2,
+    "successful_steps": 2,
+    "failed_steps": 0,
+    "dependency_skipped_steps": 0,
+    "satisfied_skipped_steps": 0,
+    "nonzero_command_exits": 1,
+    "gaps": ["describe_resource"]
+  }
+}
+```
+
+| Result | What the caller can do |
+|---|---|
+| HTTP 200, `complete` | Show the observations for the checks run. A later identical read can cover an earlier failure. |
+| HTTP 200, `partial` | Show the answer **with** the gaps. In this example both tool calls returned successfully, but only one command provided evidence. |
+| HTTP 200, `clarification` with no `outcome` | Ask the question in `response`. Supply the missing context in a new query. |
+| Non-2xx | Stop. Examples include invalid input (400), approval required (409) and no usable evidence (500). AI provider 4xx errors retain their HTTP status, including 429 for rate limits. Do not retry as an ordinary operation. |
+
+The four step counts add up to `total_steps`. Nonzero command exits are a
+subset of successful steps. An empty result or a clock lookup alone cannot
+support a finding. For a time-based investigation, specify absolute timestamps.
+When successful range reads share a verified interval, `coverage.window_start`
+and `coverage.window_end` record it in UTC. Reuse it for follow-ups.
+For Prometheus ranges, [the coverage check](investigation_outcome.go)
+accepts RFC3339 timestamps and Unix seconds. For example, `1700000000.125`
+and `2023-11-14T22:13:20.125Z` describe the same instant. For relative
+inputs the check uses the absolute bounds returned by the tool.
+
+For direct streaming, opt in explicitly on `POST /chat/stream`.
+
+```bash
+curl -N http://devops-chat-agent.localhost/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"List travel-chat-agent pods in truvag3-examples.","options":{"investigation_report":true}}'
+```
+
+Progress events continue while the agent holds the answer for validation.
+For a report, `done` includes `outcome` and `coverage`. Look up the child
+`request_id` in Registry Viewer → Execution DAG to inspect individual failures.
+
+The [report handler and required planning hook](investigation.go) allow typed
+Kubernetes reads, log, trace and metric queries, and time helpers. They reject
+generic commands, writes and other delegations. The internal capability
+`devops_investigation_report` is hidden from planner suggestions. Protect the
+HTTP route like other diagnostics. A report never authorizes a change.
+If approval interrupts a report, the general resume handler refuses that saved
+plan. Ordinary operations retain their existing approval flow.
 
 ### HITL Endpoints
 
@@ -475,6 +550,11 @@ successfully` startup log (`operation=initialize_orchestrator`) for the resolved
 `hitl_default_timeout` before retrying long work. Size the child agent's limits
 and any ingress/client deadlines alongside these values; a timeout is not proof
 that the downstream service is unhealthy.
+
+If the connection closes unexpectedly, check whether the container restarted.
+The [deployment](k8-deployment.yaml) limits each DevOps Chat container to
+`400m` CPU and `512Mi` memory. Increasing a timeout cannot prevent a restart
+caused by exceeding the memory limit.
 
 ### Agent Skills
 

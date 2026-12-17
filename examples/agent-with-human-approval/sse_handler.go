@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -394,7 +395,8 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = orchestration.WithRequestMode(ctx, orchestration.RequestModeStreaming)
 
 	// Process with streaming - may return ErrInterrupted for HITL
-	if err := h.agent.ProcessWithStreaming(ctx, sessionID, req.Message, callback); err != nil {
+	execution, err := h.agent.processWithStreamingExecution(ctx, sessionID, req.Message, callback)
+	if err != nil {
 		// Check if this is a HITL interrupt (NOT an error)
 		if orchestration.IsInterrupted(err) {
 			// The checkpoint has already been sent via SendCheckpoint in ProcessWithStreaming
@@ -415,7 +417,7 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"error":       err.Error(),
 			"duration_ms": time.Since(startTime).Milliseconds(),
 		})
-		callback.SendError("processing_failed", err.Error(), true)
+		callback.SendError("processing_failed", err.Error(), chatRetryable(execution, err))
 		return
 	}
 
@@ -431,4 +433,20 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"duration_ms": time.Since(startTime).Milliseconds(),
 		"status":      "success",
 	})
+}
+
+// A synthesis failure can precede the first token but follow external writes.
+// No capability in a dynamic plan can be assumed safe to replay by default.
+func chatRetryable(execution *orchestration.ExecutionResult, err error) bool {
+	if errors.Is(err, errChatExecution) || errors.Is(err, core.ErrStreamPartiallyCompleted) {
+		return false
+	}
+	if execution != nil {
+		for _, step := range execution.Steps {
+			if step.DispatchCount > 0 || len(step.Dispatches) > 0 || (!step.Skipped && step.Success) {
+				return false
+			}
+		}
+	}
+	return true
 }

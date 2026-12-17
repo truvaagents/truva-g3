@@ -250,9 +250,15 @@ approval timeout and checkpoint storage TTL. Renewal does not extend retention.
 Use `./setup.sh rollout` for configuration changes and `./setup.sh rebuild`
 for source changes.
 
-Streaming resume uses a request-local executor. Progress remains live, but
-`done` and checkpoint events wait for durable finalization. A 200 SSE
-handshake or a `finish` event is not completion. Before streaming starts,
+During [streaming resume](hitl_resume.go), progress stays live. The answer,
+usage, finish and done events wait for checkpoint completion. A new approval
+request waits for the coordinator to save the continuation. If the connection
+fails during final delivery, the checkpoint stays completed. Check the session
+history for the answer and `metadata.delivery_status` on the assistant message.
+A value of `failed` means the stream write failed. Repeating the resume returns
+HTTP 409 without running the approved tools again.
+
+A 200 SSE handshake or a `finish` event alone cannot confirm delivery. Before streaming starts,
 errors use coded JSON; afterward they are error events with
 `retryable: false`. HTTP/SSE disconnects cancel active work; bounded cleanup
 can still save the outcome after execution settles.
@@ -359,7 +365,18 @@ curl -X POST http://localhost:8352/chat \
 
 #### POST /chat/stream (SSE Streaming)
 
-Send a chat request and receive Server-Sent Events stream.
+Send a chat request and receive Server-Sent Events (SSE). Step and approval
+events arrive during execution. The agent sends the answer in one `chunk`
+after execution and synthesis succeed. Wait for `done` before treating the
+answer as complete. An `error` with `retryable: false` can follow tool actions.
+Check their results before submitting the request again. Even when synthesis
+fails before the first answer token, a [dispatched step](sse_handler.go)
+can already have created a ticket or sent a message.
+
+```text
+event: error
+data: {"code":"processing_failed","message":"streaming orchestration failed: synthesis streaming failed: fixture model unavailable before first token","retryable":false}
+```
 
 **Request:**
 ```bash
