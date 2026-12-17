@@ -18,6 +18,17 @@ chromium.use(StealthPlugin());
 // Parse CLI arguments
 function parseArgs() {
   const args = process.argv.slice(2);
+  if (args[0] === '--stdin') {
+    const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    return {
+      url: input.url,
+      depth: input.depth > 0 ? input.depth : 1,
+      followLinks: Boolean(input.follow_links),
+      viewport: input.viewport || '1280x720',
+      spa: input.wait_for_spa !== false,
+      spaTimeout: input.spa_timeout_ms || 15000,
+    };
+  }
   const opts = {
     url: '',
     depth: 1,

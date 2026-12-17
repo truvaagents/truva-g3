@@ -80,14 +80,13 @@ RUN chmod -R o+rX /opt/playwright-browsers
 # Copy binary from builder stage
 COPY --from=builder /app/playwright-tool .
 
-# Copy explore.js script
+# Install the fixed browser entry points
 COPY scripts/ /app/scripts/
 
-RUN chown -R appuser:appgroup /app && \
-    chmod +x /app/playwright-tool
+RUN chmod +x /app/playwright-tool
 
 # Create working directories for browser runs
-RUN mkdir -p /tmp/playwright-runs && chown appuser:appgroup /tmp/playwright-runs
+RUN mkdir -m 0700 -p /tmp/playwright-runs && chown appuser:appgroup /tmp/playwright-runs
 
 USER appuser
 

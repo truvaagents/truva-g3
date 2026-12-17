@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -18,12 +19,35 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
-// --- Error helpers (canonical pattern from TOOL_DEVELOPMENT_GUIDE) ---
+// Delivery can fail after headers are committed. Record it once and never
+// write a second response or retry a completed browser action.
+func (t *PlaywrightTool) writeResponse(ctx context.Context, requestID string, w http.ResponseWriter, status int, response core.ToolResponse) bool {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		telemetry.RecordSpanError(ctx, errors.New("response write failed"))
+		if t.Logger != nil {
+			t.Logger.ErrorWithContext(ctx, "Tool response delivery failed", map[string]any{
+				"operation": "write_response", "request_id": requestID, "status": "failure", "error_type": "response_write", "error": "response write failed",
+			})
+		}
+		return false
+	}
+	return true
+}
 
-func (t *PlaywrightTool) sendError(rw http.ResponseWriter, message string, status int, code string) {
-	rw.Header().Set("Content-Type", "application/json")
-	rw.WriteHeader(status)
-	json.NewEncoder(rw).Encode(core.ToolResponse{
+// A missing artifact or index entry cannot undo a completed test run.
+func (t *PlaywrightTool) warnRun(ctx context.Context, requestID, runID, operation string) {
+	telemetry.AddSpanEvent(ctx, "run_tests_warning", attribute.String("operation", operation))
+	if t.Logger != nil {
+		t.Logger.WarnWithContext(ctx, "Test run follow-up failed", map[string]any{
+			"operation": operation, "request_id": requestID, "run_id": runID, "error_type": operation, "error": "test run follow-up failed",
+		})
+	}
+}
+
+func (t *PlaywrightTool) sendError(ctx context.Context, requestID string, rw http.ResponseWriter, message string, status int, code string) {
+	t.writeResponse(ctx, requestID, rw, status, core.ToolResponse{
 		Success: false,
 		Error: &core.ToolError{
 			Code:      code,
@@ -33,10 +57,8 @@ func (t *PlaywrightTool) sendError(rw http.ResponseWriter, message string, statu
 	})
 }
 
-func (t *PlaywrightTool) sendUpstreamError(rw http.ResponseWriter, message string, info core.UpstreamErrorInfo) {
-	rw.Header().Set("Content-Type", "application/json")
-	rw.WriteHeader(info.HTTPStatus)
-	json.NewEncoder(rw).Encode(core.ToolResponse{
+func (t *PlaywrightTool) sendUpstreamError(ctx context.Context, requestID string, rw http.ResponseWriter, message string, info core.UpstreamErrorInfo) {
+	t.writeResponse(ctx, requestID, rw, info.HTTPStatus, core.ToolResponse{
 		Success: false,
 		Error: &core.ToolError{
 			Code:      info.Code,
@@ -100,7 +122,7 @@ func (t *PlaywrightTool) handleExplorePage(rw http.ResponseWriter, r *http.Reque
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
@@ -108,12 +130,12 @@ func (t *PlaywrightTool) handleExplorePage(rw http.ResponseWriter, r *http.Reque
 	req.URL = strings.TrimSpace(req.URL)
 	if req.URL == "" {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("url is required"))
-		t.sendError(rw, "url is required", http.StatusBadRequest, "MISSING_URL")
+		t.sendError(ctx, requestID, rw, "url is required", http.StatusBadRequest, "MISSING_URL")
 		return
 	}
 	if !strings.HasPrefix(req.URL, "http://") && !strings.HasPrefix(req.URL, "https://") {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("url must start with http:// or https://"))
-		t.sendError(rw, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
+		t.sendError(ctx, requestID, rw, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
 		return
 	}
 
@@ -162,12 +184,15 @@ func (t *PlaywrightTool) handleExplorePage(rw http.ResponseWriter, r *http.Reque
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendUpstreamError(rw, fmt.Sprintf("Page exploration failed: %v", err),
+		t.sendUpstreamError(ctx, requestID, rw, fmt.Sprintf("Page exploration failed: %v", err),
 			core.ClassifyUpstreamError(err))
 		return
 	}
 
-	// 11. Record success metrics
+	// Record success only after the response write.
+	if !t.writeResponse(ctx, requestID, rw, http.StatusOK, core.ToolResponse{Success: true, Data: result}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.RecordToolCall("playwright-tool", "explore_page", float64(duration.Milliseconds()), "success")
 	telemetry.AddSpanEvent(ctx, "explore_completed",
@@ -191,10 +216,6 @@ func (t *PlaywrightTool) handleExplorePage(rw http.ResponseWriter, r *http.Reque
 			"duration_ms":  duration.Milliseconds(),
 		})
 	}
-
-	// 12. Send response
-	rw.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: result})
 }
 
 // --- Handler: run_tests ---
@@ -245,7 +266,7 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
@@ -256,7 +277,7 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 
 	if req.TargetURL == "" {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("target_url is required"))
-		t.sendError(rw, "target_url is required", http.StatusBadRequest, "MISSING_TARGET_URL")
+		t.sendError(ctx, requestID, rw, "target_url is required", http.StatusBadRequest, "MISSING_TARGET_URL")
 		return
 	}
 
@@ -268,7 +289,8 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 	}
 
 	// Resolve script: inline script takes precedence, then reuse from S3
-	if req.Script == "" && req.ReuseScriptName != "" {
+	reused := req.Script == "" && req.ReuseScriptName != ""
+	if reused {
 		site := extractSite(req.TargetURL)
 		resolved, err := t.resolveReusableScript(ctx, site, req.ReuseScriptName)
 		if err != nil {
@@ -282,7 +304,7 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 				})
 			}
 			telemetry.RecordSpanError(ctx, err)
-			t.sendError(rw, fmt.Sprintf("Reusable script '%s' not found for %s: %v", req.ReuseScriptName, site, err),
+			t.sendError(ctx, requestID, rw, fmt.Sprintf("Reusable script '%s' not found for %s: %v", req.ReuseScriptName, site, err),
 				http.StatusBadRequest, "SCRIPT_NOT_FOUND")
 			return
 		}
@@ -310,7 +332,7 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 
 	if req.Script == "" {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("either script or reuse_script_name is required"))
-		t.sendError(rw, "Either 'script' (inline) or 'reuse_script_name' (fetch from S3) is required",
+		t.sendError(ctx, requestID, rw, "Either 'script' (inline) or 'reuse_script_name' (fetch from S3) is required",
 			http.StatusBadRequest, "MISSING_SCRIPT")
 		return
 	}
@@ -349,7 +371,24 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendUpstreamError(rw, fmt.Sprintf("Test execution failed: %v", err),
+		if errors.Is(err, errInvalidScriptName) {
+			t.sendError(ctx, requestID, rw, errInvalidScriptName.Error(), http.StatusBadRequest, "INVALID_SCRIPT_NAME")
+			return
+		}
+		if errors.Is(err, errNoTests) {
+			t.sendUpstreamError(ctx, requestID, rw, err.Error(), core.UpstreamErrorInfo{
+				HTTPStatus: http.StatusUnprocessableEntity, Code: "NO_TESTS_RUN", Category: core.CategoryInputError, Retryable: false,
+			})
+			return
+		}
+		// A missing report does not prove that the browser performed no actions.
+		if errors.Is(err, errInvalidReport) || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			t.sendUpstreamError(ctx, requestID, rw, err.Error(), core.UpstreamErrorInfo{
+				HTTPStatus: http.StatusBadGateway, Code: "RUN_UNCONFIRMED", Category: core.CategoryServiceError, Retryable: false,
+			})
+			return
+		}
+		t.sendUpstreamError(ctx, requestID, rw, fmt.Sprintf("Test execution failed: %v", err),
 			core.ClassifyUpstreamError(err))
 		return
 	}
@@ -361,24 +400,32 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 		t.uploadAndIndex(ctx, result, req.Script, site, requestID)
 	}
 
-	// Update script run status in Redis (for lookup_scripts metadata)
-	if store != nil && result.ScriptName != "" {
+	// SaveScriptRef already records the latest status. If the reusable copy
+	// could not be uploaded, update only the script we actually loaded.
+	if store != nil && result.ScriptSaved == nil && reused && result.ScriptName == req.ReuseScriptName {
 		runStatus := "passed"
 		if result.Summary.Failed > 0 && result.Summary.Passed > 0 {
 			runStatus = "mixed"
 		} else if result.Summary.Failed > 0 {
 			runStatus = "failed"
 		}
-		store.UpdateScriptRunStatus(ctx, site, result.ScriptName, runStatus,
-			time.Now().UTC().Format("2006-01-02"))
+		if err := store.UpdateScriptRunStatus(ctx, site, result.ScriptName, runStatus,
+			time.Now().UTC().Format("2006-01-02")); err != nil {
+			t.warnRun(ctx, requestID, result.RunID, "update_script_status")
+		}
 	}
 
 	// Clean up run directory after S3 upload is complete
 	if result.artifactDir != "" {
-		os.RemoveAll(result.artifactDir)
+		if err := os.RemoveAll(result.artifactDir); err != nil {
+			t.warnRun(ctx, requestID, result.RunID, "cleanup_run")
+		}
 	}
 
 	// Record success
+	if !t.writeResponse(ctx, requestID, rw, http.StatusOK, core.ToolResponse{Success: true, Data: result}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.RecordToolCall("playwright-tool", "run_tests", float64(duration.Milliseconds()), "success")
 	telemetry.AddSpanEvent(ctx, "run_tests_completed",
@@ -402,9 +449,6 @@ func (t *PlaywrightTool) handleRunTests(rw http.ResponseWriter, r *http.Request)
 			"duration_ms": duration.Milliseconds(),
 		})
 	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: result})
 }
 
 // uploadAndIndex handles S3 upload and Redis indexing for test results
@@ -496,7 +540,9 @@ func (t *PlaywrightTool) uploadAndIndex(ctx context.Context, result *TestRunResu
 	// Save script to S3 (reusable copy under {hostname}/scripts/)
 	if result.ScriptName != "" {
 		scriptKey := fmt.Sprintf("%s/scripts/%s.spec.ts", site, result.ScriptName)
-		if err := t.s3.UploadContent(ctx, scriptKey, script, "text/typescript"); err == nil {
+		if err := t.s3.UploadContent(ctx, scriptKey, script, "text/typescript"); err != nil {
+			t.warnRun(ctx, requestID, result.RunID, "upload_script")
+		} else {
 			// Get version from Redis
 			version := 1
 			var existingTestNames []string
@@ -520,7 +566,7 @@ func (t *PlaywrightTool) uploadAndIndex(ctx context.Context, result *TestRunResu
 					runStatus = "failed"
 				}
 
-				store.SaveScriptRef(ctx, site, ScriptMetadata{
+				if err := store.SaveScriptRef(ctx, site, ScriptMetadata{
 					Name:          result.ScriptName,
 					S3Path:        scriptKey,
 					Version:       version,
@@ -528,7 +574,9 @@ func (t *PlaywrightTool) uploadAndIndex(ctx context.Context, result *TestRunResu
 					TestCount:     len(testNames),
 					LastRunStatus: runStatus,
 					LastRunDate:   time.Now().UTC().Format("2006-01-02"),
-				})
+				}); err != nil {
+					t.warnRun(ctx, requestID, result.RunID, "save_script_reference")
+				}
 			}
 			result.ScriptSaved = &ScriptRef{
 				S3Path:  fmt.Sprintf("s3://%s/%s", t.s3.bucket, scriptKey),
@@ -546,7 +594,7 @@ func (t *PlaywrightTool) uploadAndIndex(ctx context.Context, result *TestRunResu
 			status = "failed"
 		}
 
-		store.IndexRun(ctx, RunMetadata{
+		if err := store.IndexRun(ctx, RunMetadata{
 			RunID:      result.RunID,
 			TargetURL:  result.TargetURL,
 			Site:       site,
@@ -555,7 +603,9 @@ func (t *PlaywrightTool) uploadAndIndex(ctx context.Context, result *TestRunResu
 			Summary:    result.Summary,
 			Status:     status,
 			S3Prefix:   s3Prefix,
-		})
+		}); err != nil {
+			t.warnRun(ctx, requestID, result.RunID, "index_run")
+		}
 	}
 }
 
@@ -606,12 +656,12 @@ func (t *PlaywrightTool) handleGetResults(rw http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
 	if store == nil {
-		t.sendError(rw, "Test result store not available (Redis not configured)", http.StatusServiceUnavailable, "STORE_UNAVAILABLE")
+		t.sendError(ctx, requestID, rw, "Test result store not available (Redis not configured)", http.StatusServiceUnavailable, "STORE_UNAVAILABLE")
 		return
 	}
 
@@ -639,7 +689,7 @@ func (t *PlaywrightTool) handleGetResults(rw http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendUpstreamError(rw, fmt.Sprintf("Failed to query results: %v", err),
+		t.sendUpstreamError(ctx, requestID, rw, fmt.Sprintf("Failed to query results: %v", err),
 			core.ClassifyUpstreamError(err))
 		return
 	}
@@ -661,6 +711,9 @@ func (t *PlaywrightTool) handleGetResults(rw http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	if !t.writeResponse(ctx, requestID, rw, http.StatusOK, core.ToolResponse{Success: true, Data: results}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.RecordToolCall("playwright-tool", "get_results", float64(duration.Milliseconds()), "success")
 	telemetry.AddSpanEvent(ctx, "get_results_completed",
@@ -677,9 +730,6 @@ func (t *PlaywrightTool) handleGetResults(rw http.ResponseWriter, r *http.Reques
 			"duration_ms":  duration.Milliseconds(),
 		})
 	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: results})
 }
 
 // --- Handler: get_artifacts ---
@@ -729,19 +779,19 @@ func (t *PlaywrightTool) handleGetArtifacts(rw http.ResponseWriter, r *http.Requ
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
 	req.RunID = strings.TrimSpace(req.RunID)
 	if req.RunID == "" {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("run_id is required"))
-		t.sendError(rw, "run_id is required", http.StatusBadRequest, "MISSING_RUN_ID")
+		t.sendError(ctx, requestID, rw, "run_id is required", http.StatusBadRequest, "MISSING_RUN_ID")
 		return
 	}
 
 	if !t.s3Ready {
-		t.sendError(rw, "S3 storage not available", http.StatusServiceUnavailable, "S3_UNAVAILABLE")
+		t.sendError(ctx, requestID, rw, "S3 storage not available", http.StatusServiceUnavailable, "S3_UNAVAILABLE")
 		return
 	}
 
@@ -787,7 +837,7 @@ func (t *PlaywrightTool) handleGetArtifacts(rw http.ResponseWriter, r *http.Requ
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendUpstreamError(rw, fmt.Sprintf("Failed to list artifacts: %v", err),
+		t.sendUpstreamError(ctx, requestID, rw, fmt.Sprintf("Failed to list artifacts: %v", err),
 			core.ClassifyUpstreamError(err))
 		return
 	}
@@ -807,6 +857,9 @@ func (t *PlaywrightTool) handleGetArtifacts(rw http.ResponseWriter, r *http.Requ
 		URLsExpireAt: time.Now().Add(expiry).UTC().Format(time.RFC3339),
 	}
 
+	if !t.writeResponse(ctx, requestID, rw, http.StatusOK, core.ToolResponse{Success: true, Data: response}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.RecordToolCall("playwright-tool", "get_artifacts", float64(duration.Milliseconds()), "success")
 	telemetry.AddSpanEvent(ctx, "get_artifacts_completed",
@@ -826,9 +879,6 @@ func (t *PlaywrightTool) handleGetArtifacts(rw http.ResponseWriter, r *http.Requ
 			"duration_ms":    duration.Milliseconds(),
 		})
 	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: response})
 }
 
 // --- Handler: lookup_scripts ---
@@ -868,19 +918,19 @@ func (t *PlaywrightTool) handleLookupScripts(rw http.ResponseWriter, r *http.Req
 	var req LookupScriptsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		telemetry.RecordSpanError(ctx, err)
-		t.sendError(rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, rw, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
 	req.Hostname = strings.TrimSpace(req.Hostname)
 	if req.Hostname == "" {
 		telemetry.RecordSpanError(ctx, fmt.Errorf("hostname is required"))
-		t.sendError(rw, "hostname is required", http.StatusBadRequest, "MISSING_HOSTNAME")
+		t.sendError(ctx, requestID, rw, "hostname is required", http.StatusBadRequest, "MISSING_HOSTNAME")
 		return
 	}
 
 	if store == nil {
-		t.sendError(rw, "Script store not available (Redis not configured)", http.StatusServiceUnavailable, "STORE_UNAVAILABLE")
+		t.sendError(ctx, requestID, rw, "Script store not available (Redis not configured)", http.StatusServiceUnavailable, "STORE_UNAVAILABLE")
 		return
 	}
 
@@ -899,7 +949,7 @@ func (t *PlaywrightTool) handleLookupScripts(rw http.ResponseWriter, r *http.Req
 				"request_id": requestID,
 			})
 		}
-		t.sendUpstreamError(rw, fmt.Sprintf("Failed to list scripts: %v", err),
+		t.sendUpstreamError(ctx, requestID, rw, fmt.Sprintf("Failed to list scripts: %v", err),
 			core.ClassifyUpstreamError(err))
 		return
 	}
@@ -913,6 +963,9 @@ func (t *PlaywrightTool) handleLookupScripts(rw http.ResponseWriter, r *http.Req
 		Scripts:  scripts,
 	}
 
+	if !t.writeResponse(ctx, requestID, rw, http.StatusOK, core.ToolResponse{Success: true, Data: response}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.RecordToolCall("playwright-tool", "lookup_scripts", float64(duration.Milliseconds()), "success")
 	telemetry.AddSpanEvent(ctx, "lookup_scripts_completed",
@@ -931,9 +984,6 @@ func (t *PlaywrightTool) handleLookupScripts(rw http.ResponseWriter, r *http.Req
 			"duration_ms":  duration.Milliseconds(),
 		})
 	}
-
-	rw.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(rw).Encode(core.ToolResponse{Success: true, Data: response})
 }
 
 // --- Handler: stealth_browser ---
@@ -989,7 +1039,7 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, w, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
@@ -1011,12 +1061,12 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "url is required", http.StatusBadRequest, "MISSING_URL")
+		t.sendError(ctx, requestID, w, "url is required", http.StatusBadRequest, "MISSING_URL")
 		return
 	}
 
 	if !strings.HasPrefix(req.URL, "http://") && !strings.HasPrefix(req.URL, "https://") {
-		t.sendError(w, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
+		t.sendError(ctx, requestID, w, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
 		return
 	}
 
@@ -1060,19 +1110,26 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 		attribute.Int("timeout_seconds", timeout),
 	)
 
-	script := buildPlaywrightScript(req.URL, req.WaitFor, extractContent, req.Screenshot, timeout, req.JavaScript, req.UserAgent)
-
+	req.Timeout, req.ExtractContent = timeout, extractContent
 	execTimeout := time.Duration(timeout+15) * time.Second
 	execCtx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(execCtx, "node", "-e", script)
+	cmd := exec.CommandContext(execCtx, "node", "./browser.js", "stealth_browser")
+	cmd.Dir = t.browser.scriptDir
+	input, err := json.Marshal(req)
+	if err != nil {
+		telemetry.RecordSpanError(ctx, err)
+		t.sendError(ctx, requestID, w, "Could not encode browser request", http.StatusInternalServerError, "ENCODE_ERROR")
+		return
+	}
+	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	cmdStartTime := time.Now()
-	err := cmd.Run()
+	err = cmd.Run()
 	cmdDuration := time.Since(cmdStartTime)
 
 	if err != nil {
@@ -1104,7 +1161,7 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 			})
 		}
 
-		t.sendError(w, fmt.Sprintf("Browser execution failed: %s", errMsg), http.StatusInternalServerError, "BROWSER_ERROR")
+		t.sendError(ctx, requestID, w, fmt.Sprintf("Browser execution failed: %s", errMsg), http.StatusInternalServerError, "BROWSER_ERROR")
 		return
 	}
 
@@ -1128,12 +1185,15 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "Failed to parse browser output", http.StatusInternalServerError, "PARSE_ERROR")
+		t.sendError(ctx, requestID, w, "Failed to parse browser output", http.StatusInternalServerError, "PARSE_ERROR")
 		return
 	}
 
 	result.DurationMs = cmdDuration.Milliseconds()
 
+	if !t.writeResponse(ctx, requestID, w, http.StatusOK, core.ToolResponse{Success: true, Data: result}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.Histogram("playwright_tool.browser.duration_ms",
 		float64(cmdDuration.Milliseconds()),
@@ -1167,12 +1227,6 @@ func (t *PlaywrightTool) handleStealthBrowser(w http.ResponseWriter, r *http.Req
 			"request_id":      requestID,
 		})
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(core.ToolResponse{
-		Success: true,
-		Data:    result,
-	})
 }
 
 // --- Handler: browser_test ---
@@ -1228,7 +1282,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
+		t.sendError(ctx, requestID, w, "Invalid request format", http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
 
@@ -1250,7 +1304,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "url is required", http.StatusBadRequest, "MISSING_URL")
+		t.sendError(ctx, requestID, w, "url is required", http.StatusBadRequest, "MISSING_URL")
 		return
 	}
 
@@ -1262,7 +1316,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 			"capability", "browser_test",
 			"error_type", "validation_error",
 		)
-		t.sendError(w, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
+		t.sendError(ctx, requestID, w, "url must start with http:// or https://", http.StatusBadRequest, "INVALID_URL")
 		return
 	}
 
@@ -1283,7 +1337,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "actions array is required and must not be empty", http.StatusBadRequest, "MISSING_ACTIONS")
+		t.sendError(ctx, requestID, w, "actions array is required and must not be empty", http.StatusBadRequest, "MISSING_ACTIONS")
 		return
 	}
 
@@ -1307,7 +1361,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 				"duration_ms":  time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, fmt.Sprintf("actions array exceeds maximum of %d steps", maxActions), http.StatusBadRequest, "TOO_MANY_ACTIONS")
+		t.sendError(ctx, requestID, w, fmt.Sprintf("actions array exceeds maximum of %d steps", maxActions), http.StatusBadRequest, "TOO_MANY_ACTIONS")
 		return
 	}
 
@@ -1355,19 +1409,27 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 		attribute.Int("timeout_seconds", timeout),
 	)
 
-	script := buildPlaywrightTestScript(req.URL, req.Actions, timeout, viewportWidth, viewportHeight)
-
+	req.Timeout = timeout
+	req.Viewport = &Viewport{Width: viewportWidth, Height: viewportHeight}
 	execTimeout := time.Duration(timeout+15) * time.Second
 	execCtx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(execCtx, "node", "-e", script)
+	cmd := exec.CommandContext(execCtx, "node", "./browser.js", "browser_test")
+	cmd.Dir = t.browser.scriptDir
+	input, err := json.Marshal(req)
+	if err != nil {
+		telemetry.RecordSpanError(ctx, err)
+		t.sendError(ctx, requestID, w, "Could not encode browser request", http.StatusInternalServerError, "ENCODE_ERROR")
+		return
+	}
+	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	cmdStartTime := time.Now()
-	err := cmd.Run()
+	err = cmd.Run()
 	cmdDuration := time.Since(cmdStartTime)
 
 	if err != nil {
@@ -1399,7 +1461,7 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 			})
 		}
 
-		t.sendError(w, fmt.Sprintf("Browser test execution failed: %s", errMsg), http.StatusInternalServerError, "BROWSER_ERROR")
+		t.sendError(ctx, requestID, w, fmt.Sprintf("Browser test execution failed: %s", errMsg), http.StatusInternalServerError, "BROWSER_ERROR")
 		return
 	}
 
@@ -1423,12 +1485,15 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 				"duration_ms": time.Since(startTime).Milliseconds(),
 			})
 		}
-		t.sendError(w, "Failed to parse browser test output", http.StatusInternalServerError, "PARSE_ERROR")
+		t.sendError(ctx, requestID, w, "Failed to parse browser test output", http.StatusInternalServerError, "PARSE_ERROR")
 		return
 	}
 
 	result.DurationMs = cmdDuration.Milliseconds()
 
+	if !t.writeResponse(ctx, requestID, w, http.StatusOK, core.ToolResponse{Success: true, Data: result}) {
+		return
+	}
 	duration := time.Since(startTime)
 	telemetry.Histogram("playwright_tool.browser.duration_ms",
 		float64(cmdDuration.Milliseconds()),
@@ -1464,12 +1529,6 @@ func (t *PlaywrightTool) handleBrowserTest(w http.ResponseWriter, r *http.Reques
 			"request_id":      requestID,
 		})
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(core.ToolResponse{
-		Success: true,
-		Data:    result,
-	})
 }
 
 // --- Helpers ---
@@ -1532,272 +1591,4 @@ func extractSite(rawURL string) string {
 		return rawURL
 	}
 	return u.Hostname()
-}
-
-// buildPlaywrightScript generates a Node.js script that uses playwright-extra
-// with the stealth plugin to navigate a URL and extract content.
-func buildPlaywrightScript(url, waitFor, extractContent string, screenshot bool, timeout int, javascript, userAgent string) string {
-	timeoutMs := timeout * 1000
-
-	escapeJS := func(s string) string {
-		s = strings.ReplaceAll(s, `\`, `\\`)
-		s = strings.ReplaceAll(s, `'`, `\'`)
-		s = strings.ReplaceAll(s, "\n", `\n`)
-		s = strings.ReplaceAll(s, "\r", `\r`)
-		return s
-	}
-
-	var waitForBlock string
-	if waitFor != "" {
-		waitForBlock = fmt.Sprintf(`
-    await page.waitForSelector('%s', { timeout: %d });`, escapeJS(waitFor), timeoutMs)
-	}
-
-	var contextOptions string
-	if userAgent != "" {
-		contextOptions = fmt.Sprintf(`{ userAgent: '%s' }`, escapeJS(userAgent))
-	} else {
-		contextOptions = `{}`
-	}
-
-	var extractBlock string
-	switch extractContent {
-	case "html":
-		extractBlock = `
-    result.html_content = await page.content();`
-	case "both":
-		extractBlock = `
-    result.text_content = await page.evaluate(() => document.body.innerText);
-    result.html_content = await page.content();`
-	default: // "text"
-		extractBlock = `
-    result.text_content = await page.evaluate(() => document.body.innerText);`
-	}
-
-	var screenshotBlock string
-	if screenshot {
-		screenshotBlock = `
-    const screenshotBuf = await page.screenshot({ fullPage: true });
-    result.screenshot_base64 = screenshotBuf.toString('base64');`
-	}
-
-	var jsBlock string
-	if javascript != "" {
-		jsBlock = fmt.Sprintf(`
-    try {
-      const jsResult = await page.evaluate(async () => { %s });
-      result.js_result = String(jsResult);
-    } catch (jsErr) {
-      result.js_result = 'JS_ERROR: ' + jsErr.message;
-    }`, javascript)
-	}
-
-	script := fmt.Sprintf(`
-const { chromium } = require('playwright-extra');
-const stealth = require('puppeteer-extra-plugin-stealth');
-chromium.use(stealth());
-
-(async () => {
-  let browser;
-  try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-    });
-    const context = await browser.newContext(%s);
-    const page = await context.newPage();
-    const response = await page.goto('%s', {
-      waitUntil: 'domcontentloaded',
-      timeout: %d
-    });
-    %s
-    const result = {
-      url: page.url(),
-      title: await page.title(),
-      status_code: response ? response.status() : 0
-    };
-    %s%s%s
-    console.log(JSON.stringify(result));
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
-  } finally {
-    if (browser) await browser.close();
-  }
-})();
-`, contextOptions, escapeJS(url), timeoutMs, waitForBlock, extractBlock, screenshotBlock, jsBlock)
-
-	return script
-}
-
-// buildPlaywrightTestScript generates a Node.js script that uses playwright-extra
-// with the stealth plugin to execute an ordered sequence of browser test actions.
-// Each action maps 1:1 to a Playwright API call and produces a per-step result.
-func buildPlaywrightTestScript(startURL string, actions []BrowserAction, timeoutSec, viewportWidth, viewportHeight int) string {
-	overallTimeoutMs := timeoutSec * 1000
-
-	escapeJS := func(s string) string {
-		s = strings.ReplaceAll(s, `\`, `\\`)
-		s = strings.ReplaceAll(s, `'`, `\'`)
-		s = strings.ReplaceAll(s, "\n", `\n`)
-		s = strings.ReplaceAll(s, "\r", `\r`)
-		return s
-	}
-
-	var actionBlocks strings.Builder
-	for i, action := range actions {
-		stepTimeout := action.Timeout
-		if stepTimeout <= 0 {
-			stepTimeout = 10000
-		}
-
-		selector := escapeJS(action.Selector)
-		value := escapeJS(action.Value)
-		expected := escapeJS(action.Expected)
-
-		var jsCode string
-
-		switch action.Action {
-		case "click":
-			jsCode = fmt.Sprintf(`await page.click('%s', { timeout: %d });`, selector, stepTimeout)
-		case "fill":
-			jsCode = fmt.Sprintf(`await page.fill('%s', '%s', { timeout: %d });`, selector, value, stepTimeout)
-		case "select":
-			jsCode = fmt.Sprintf(`await page.selectOption('%s', '%s', { timeout: %d });`, selector, value, stepTimeout)
-		case "check":
-			jsCode = fmt.Sprintf(`await page.check('%s', { timeout: %d });`, selector, stepTimeout)
-		case "uncheck":
-			jsCode = fmt.Sprintf(`await page.uncheck('%s', { timeout: %d });`, selector, stepTimeout)
-		case "hover":
-			jsCode = fmt.Sprintf(`await page.hover('%s', { timeout: %d });`, selector, stepTimeout)
-		case "press":
-			jsCode = fmt.Sprintf(`await page.press('%s', '%s', { timeout: %d });`, selector, value, stepTimeout)
-		case "navigate":
-			jsCode = fmt.Sprintf(`await page.goto('%s', { waitUntil: 'domcontentloaded', timeout: %d });`, value, stepTimeout)
-		case "wait_for_selector":
-			jsCode = fmt.Sprintf(`await page.waitForSelector('%s', { state: 'visible', timeout: %d });`, selector, stepTimeout)
-		case "wait_for_url":
-			jsCode = fmt.Sprintf(`await page.waitForURL('%s', { timeout: %d });`, value, stepTimeout)
-		case "wait_for_network_idle":
-			jsCode = `await page.waitForLoadState('networkidle');`
-		case "screenshot":
-			jsCode = fmt.Sprintf(`screenshots['%d'] = (await page.screenshot({ fullPage: true })).toString('base64');`, i)
-		case "assert":
-			jsCode = buildAssertionJS(action.Assertion, selector, expected, stepTimeout)
-		default:
-			actionBlocks.WriteString(fmt.Sprintf(`
-  // Step %d: unknown action '%s'
-  results.push({ step: %d, action: '%s', selector: '%s', passed: false, error: 'Unknown action type: %s', duration_ms: 0 });
-`, i, escapeJS(action.Action), i, escapeJS(action.Action), selector, escapeJS(action.Action)))
-			continue
-		}
-
-		if action.Action == "assert" {
-			actionBlocks.WriteString(fmt.Sprintf(`
-  // Step %d: assert %s
-  { const start_%d = Date.now();
-    try {
-      let passed = false;
-      %s
-      results.push({ step: %d, action: 'assert', selector: '%s', passed: passed, duration_ms: Date.now() - start_%d });
-    } catch(e) {
-      results.push({ step: %d, action: 'assert', selector: '%s', passed: false, error: e.message, duration_ms: Date.now() - start_%d });
-    }
-  }
-`, i, escapeJS(action.Assertion), i, jsCode, i, selector, i, i, selector, i))
-		} else {
-			actionBlocks.WriteString(fmt.Sprintf(`
-  // Step %d: %s
-  { const start_%d = Date.now();
-    try {
-      %s
-      results.push({ step: %d, action: '%s', selector: '%s', passed: true, duration_ms: Date.now() - start_%d });
-    } catch(e) {
-      results.push({ step: %d, action: '%s', selector: '%s', passed: false, error: e.message, duration_ms: Date.now() - start_%d });
-    }
-  }
-`, i, escapeJS(action.Action), i, jsCode, i, escapeJS(action.Action), selector, i, i, escapeJS(action.Action), selector, i))
-		}
-	}
-
-	script := fmt.Sprintf(`
-const { chromium } = require('playwright-extra');
-const stealth = require('puppeteer-extra-plugin-stealth');
-chromium.use(stealth());
-
-(async () => {
-  let browser;
-  try {
-    browser = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
-    });
-    const context = await browser.newContext({ viewport: { width: %d, height: %d } });
-    const page = await context.newPage();
-    const results = [];
-    const screenshots = {};
-    const consoleLog = [];
-
-    page.on('console', msg => consoleLog.push('[' + msg.type() + '] ' + msg.text()));
-
-    await page.goto('%s', { waitUntil: 'domcontentloaded', timeout: %d });
-%s
-    const passed = results.every(r => r.passed);
-    console.log(JSON.stringify({
-      url: page.url(),
-      passed: passed,
-      total_steps: results.length,
-      passed_steps: results.filter(r => r.passed).length,
-      failed_steps: results.filter(r => !r.passed).length,
-      steps: results,
-      screenshots: screenshots,
-      console_log: consoleLog
-    }));
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
-  } finally {
-    if (browser) await browser.close();
-  }
-})();
-`, viewportWidth, viewportHeight, escapeJS(startURL), overallTimeoutMs, actionBlocks.String())
-
-	return script
-}
-
-// buildAssertionJS generates the JavaScript code for an assertion action.
-// It sets a 'passed' boolean variable that the caller wraps in try/catch.
-func buildAssertionJS(assertion, selector, expected string, timeoutMs int) string {
-	switch assertion {
-	case "visible":
-		return fmt.Sprintf(`await page.locator('%s').waitFor({ state: 'visible', timeout: %d }); passed = true;`, selector, timeoutMs)
-	case "hidden":
-		return fmt.Sprintf(`await page.locator('%s').waitFor({ state: 'hidden', timeout: %d }); passed = true;`, selector, timeoutMs)
-	case "text_contains":
-		return fmt.Sprintf(`const txt = await page.locator('%s').textContent({ timeout: %d }); passed = txt !== null && txt.includes('%s');`, selector, timeoutMs, expected)
-	case "text_equals":
-		return fmt.Sprintf(`const txt = await page.locator('%s').textContent({ timeout: %d }); passed = txt !== null && txt.trim() === '%s';`, selector, timeoutMs, expected)
-	case "url_contains":
-		return fmt.Sprintf(`passed = page.url().includes('%s');`, expected)
-	case "url_equals":
-		return fmt.Sprintf(`passed = page.url() === '%s';`, expected)
-	case "count_equals":
-		return fmt.Sprintf(`passed = (await page.locator('%s').count()) === parseInt('%s');`, selector, expected)
-	case "has_attribute":
-		// Expected format: "attr=value"
-		return fmt.Sprintf(`{
-      const parts = '%s'.split('=');
-      const attrName = parts[0];
-      const attrVal = parts.slice(1).join('=');
-      const actual = await page.locator('%s').getAttribute(attrName, { timeout: %d });
-      passed = actual === attrVal;
-    }`, expected, selector, timeoutMs)
-	case "has_class":
-		return fmt.Sprintf(`{
-      const cls = await page.locator('%s').getAttribute('class', { timeout: %d });
-      passed = cls !== null && cls.includes('%s');
-    }`, selector, timeoutMs, expected)
-	default:
-		return fmt.Sprintf(`passed = false; /* unknown assertion type: %s */`, assertion)
-	}
 }

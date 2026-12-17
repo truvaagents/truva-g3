@@ -28,15 +28,15 @@ func run() error {
 	}
 	// Validate configuration first
 	if err := validateConfig(); err != nil {
-		return fmt.Errorf("Configuration error: %w", err)
+		return fmt.Errorf("configuration error: %w", err)
 	}
 	redisResolution, err := core.ResolveRedisConnectionConfig(nil, os.LookupEnv)
 	if err != nil {
-		return fmt.Errorf("Redis configuration error: %w", err)
+		return fmt.Errorf("redis configuration error: %w", err)
 	}
 	redisKeyspace, err := core.NewRedisKeyspace(os.Getenv("TRUVAG3_REDIS_NAMESPACE"))
 	if err != nil {
-		return fmt.Errorf("Redis namespace error: %w", err)
+		return fmt.Errorf("redis namespace error: %w", err)
 	}
 
 	// Create playwright tool FIRST so component type is set for telemetry
@@ -116,7 +116,7 @@ func run() error {
 		)),
 	)
 	if err != nil {
-		return fmt.Errorf("Failed to create framework: %w", err)
+		return fmt.Errorf("create framework: %w", err)
 	}
 	runtime.logger = tool.Logger
 	runtime.interval = tool.Config.Discovery.RetryInterval
