@@ -441,7 +441,7 @@ func (t *PlaywrightTool) registerCapabilities() {
 				{Name: "reuse_script_name", Type: "string", Example: "homepage-nav",
 					Description: "Name of a stored script to fetch from S3 and execute. Use lookup_scripts to discover available scripts. If both script and reuse_script_name are provided, the inline script takes precedence."},
 				{Name: "script_name", Type: "string", Example: "login-flow",
-					Description: "Name for the test script (used for S3 storage and regression re-runs)"},
+					Description: "Single filename without a directory for S3 storage and regression re-runs. The .spec.ts suffix is optional."},
 				{Name: "timeout_ms", Type: "integer", Example: "60000",
 					Description: "Overall test timeout in milliseconds (default 60000, max 300000)"},
 				{Name: "browser", Type: "string", Example: "chromium",

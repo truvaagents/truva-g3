@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,18 +16,15 @@ import (
 )
 
 // BrowserClient manages Playwright browser execution via Node.js scripts.
-// It follows the same pattern as system-utilities-tool: Go generates/invokes
-// Node.js scripts and parses JSON output from stdout.
+// Fixed entry points read JSON requests and return JSON on stdout.
 type BrowserClient struct {
 	workDir   string // /tmp/playwright-runs
-	nodePath  string // node binary path
-	scriptDir string // /app/scripts (embedded explore.js)
+	scriptDir string // /app/scripts
 }
 
 // NewBrowserClient creates a new browser client
 func NewBrowserClient() *BrowserClient {
 	workDir := "/tmp/playwright-runs"
-	os.MkdirAll(workDir, 0755)
 
 	scriptDir := os.Getenv("PLAYWRIGHT_SCRIPT_DIR")
 	if scriptDir == "" {
@@ -35,52 +33,35 @@ func NewBrowserClient() *BrowserClient {
 
 	return &BrowserClient{
 		workDir:   workDir,
-		nodePath:  "node",
 		scriptDir: scriptDir,
 	}
 }
 
 // checkRuntime checks the image's browser installation without starting a browser.
 func (c *BrowserClient) checkRuntime(ctx context.Context) error {
-	if _, err := os.Stat(filepath.Join(c.scriptDir, "explore.js")); err != nil {
+	if err := os.MkdirAll(c.workDir, 0700); err != nil {
 		return err
 	}
-	return exec.CommandContext(ctx, c.nodePath, "-e",
+	for _, name := range []string{"explore.js", "browser.js"} {
+		info, err := os.Stat(filepath.Join(c.scriptDir, name))
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid browser script %s", name)
+		}
+	}
+	return exec.CommandContext(ctx, "node", "-e",
 		"require('fs').accessSync(require('playwright').chromium.executablePath(), require('fs').constants.X_OK)").Run()
 }
 
 // ExplorePage runs the explore.js Node.js script against a URL and returns structured page analysis
 func (c *BrowserClient) ExplorePage(ctx context.Context, req ExplorePageRequest) (*PageAnalysis, error) {
-	// Build arguments for explore.js
-	args := []string{
-		filepath.Join(c.scriptDir, "explore.js"),
-		"--url", req.URL,
-	}
-
-	if req.Depth > 0 {
-		args = append(args, "--depth", fmt.Sprintf("%d", req.Depth))
-	}
-	if req.FollowLinks {
-		args = append(args, "--follow-links")
-	}
-	if req.Viewport != "" {
-		args = append(args, "--viewport", req.Viewport)
-	}
-
-	waitForSPA := true
-	if req.WaitForSPA != nil {
-		waitForSPA = *req.WaitForSPA
-	}
-	if !waitForSPA {
-		args = append(args, "--no-spa")
-	}
-
 	spaTimeout := req.SPATimeoutMs
 	if spaTimeout <= 0 {
 		spaTimeout = 15000
 	}
-	args = append(args, "--spa-timeout", fmt.Sprintf("%d", spaTimeout))
-
+	req.SPATimeoutMs = spaTimeout
 	// Execute with timeout buffer (exploration timeout + 30s for Chromium startup/shutdown)
 	execTimeout := time.Duration(spaTimeout+30000) * time.Millisecond
 	if req.Depth > 1 {
@@ -90,13 +71,19 @@ func (c *BrowserClient) ExplorePage(ctx context.Context, req ExplorePageRequest)
 	execCtx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(execCtx, c.nodePath, args...)
+	cmd := exec.CommandContext(execCtx, "node", "./explore.js", "--stdin")
+	cmd.Dir = c.scriptDir
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	startTime := time.Now()
-	err := cmd.Run()
+	err = cmd.Run()
 	duration := time.Since(startTime)
 
 	if err != nil {
@@ -119,27 +106,40 @@ func (c *BrowserClient) ExplorePage(ctx context.Context, req ExplorePageRequest)
 	return &result, nil
 }
 
-// RunTests writes a Playwright test script to a temp dir, runs it, and returns results
-func (c *BrowserClient) RunTests(ctx context.Context, req RunTestsRequest) (*TestRunResult, error) {
+var errInvalidScriptName = errors.New("script name must be a single filename without a directory")
+
+func scriptBase(name string) (string, error) {
+	if name == "" {
+		return "test-" + uuid.New().String()[:6], nil
+	}
+	name = strings.TrimSuffix(strings.TrimSuffix(name, ".spec.ts"), ".ts")
+	if !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\\x00") || name == "." || strings.TrimSpace(name) == "" {
+		return "", errInvalidScriptName
+	}
+	return name, nil
+}
+
+// RunTests owns the private directory until it returns a result for upload.
+func (c *BrowserClient) RunTests(ctx context.Context, req RunTestsRequest) (run *TestRunResult, runError error) {
+	scriptName, err := scriptBase(req.ScriptName)
+	if err != nil {
+		return nil, err
+	}
 	runID := "run-" + uuid.New().String()[:8]
-	runDir := filepath.Join(c.workDir, runID)
-
-	if err := os.MkdirAll(runDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create run directory: %w", err)
+	runDir, err := os.MkdirTemp(c.workDir, "run-")
+	if err != nil {
+		return nil, fmt.Errorf("create run directory: %w", err)
 	}
-	// NOTE: caller is responsible for cleaning up runDir after S3 upload via result.artifactDir
-
-	// Determine script name — strip file extensions if the AI included them
-	scriptName := req.ScriptName
-	if scriptName == "" {
-		scriptName = "test-" + uuid.New().String()[:6]
-	}
-	scriptName = strings.TrimSuffix(scriptName, ".spec.ts")
-	scriptName = strings.TrimSuffix(scriptName, ".ts")
-
+	defer func() {
+		if run == nil {
+			if err := os.RemoveAll(runDir); err != nil {
+				runError = errors.Join(runError, errors.New("failed to clean up test directory"))
+			}
+		}
+	}()
 	// Write the test script
 	scriptFile := filepath.Join(runDir, scriptName+".spec.ts")
-	if err := os.WriteFile(scriptFile, []byte(req.Script), 0644); err != nil {
+	if err := os.WriteFile(scriptFile, []byte(req.Script), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write test script: %w", err)
 	}
 
@@ -167,7 +167,7 @@ func (c *BrowserClient) RunTests(ctx context.Context, req RunTestsRequest) (*Tes
 	// Write playwright.config.ts
 	configContent := buildPlaywrightConfig(req.TargetURL, timeoutMs, viewportWidth, viewportHeight)
 	configFile := filepath.Join(runDir, "playwright.config.ts")
-	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
+	if err := os.WriteFile(configFile, []byte(configContent), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write playwright config: %w", err)
 	}
 
@@ -177,49 +177,30 @@ func (c *BrowserClient) RunTests(ctx context.Context, req RunTestsRequest) (*Tes
 	defer cancel()
 
 	cmd := exec.CommandContext(execCtx, "npx", "playwright", "test",
-		"--config", configFile,
+		"--config", "playwright.config.ts",
 		"--reporter", "json",
 	)
 	cmd.Dir = runDir
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
 	startTime := time.Now()
-	// Playwright returns non-zero exit code when tests fail — that's expected
-	cmd.Run()
+	// Assertion failures also exit nonzero. Use the reporter to distinguish
+	// those failures from a launch error or an unusable report.
+	runErr := cmd.Run()
 	duration := time.Since(startTime)
-
-	// Parse JSON reporter output from stdout
 	result, err := parsePlaywrightJSON(stdout.Bytes(), runID, req.TargetURL, scriptName)
-	if err != nil {
-		// If JSON parsing fails, create a minimal result with diagnostic info
-		errDetail := fmt.Sprintf("Parse error: %v", err)
-		if stderrStr := stderr.String(); stderrStr != "" {
-			errDetail += fmt.Sprintf(". Stderr: %s", truncate(stderrStr, 500))
+	// A nonzero exit needs an actual failing test to explain it.
+	if err == nil && runErr != nil && result.Summary.Failed == 0 {
+		err = errInvalidReport
+	}
+	if err != nil || execCtx.Err() != nil {
+		if execCtx.Err() != nil {
+			return nil, execCtx.Err()
 		}
-		if stdout.Len() > 0 {
-			errDetail += fmt.Sprintf(". Stdout preview: %s", truncate(stdout.String(), 300))
+		if runErr != nil && !errors.Is(err, errNoTests) {
+			return nil, fmt.Errorf("%w: %v", errInvalidReport, runErr)
 		}
-		result = &TestRunResult{
-			RunID:      runID,
-			TargetURL:  req.TargetURL,
-			ScriptName: scriptName,
-			Timestamp:  time.Now().UTC().Format(time.RFC3339),
-			Summary: TestSummary{
-				Total:      0,
-				Failed:     1,
-				DurationMs: duration.Milliseconds(),
-			},
-			Results: []TestCaseResult{
-				{
-					Test:       "Playwright execution",
-					Status:     "failed",
-					Error:      errDetail,
-					DurationMs: duration.Milliseconds(),
-				},
-			},
-		}
+		return nil, err
 	}
 
 	result.Summary.DurationMs = duration.Milliseconds()
@@ -277,11 +258,16 @@ type playwrightSuite struct {
 	} `json:"specs"`
 }
 
+var (
+	errNoTests       = errors.New("no test cases in the Playwright report")
+	errInvalidReport = errors.New("missing or invalid Playwright report")
+)
+
 // parsePlaywrightJSON parses Playwright's JSON reporter output into our result type.
 // Handles recursive suite nesting (test.describe blocks) and float duration values.
 func parsePlaywrightJSON(data []byte, runID, targetURL, scriptName string) (*TestRunResult, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("empty playwright output")
+		return nil, errInvalidReport
 	}
 
 	var report struct {
@@ -295,7 +281,7 @@ func parsePlaywrightJSON(data []byte, runID, targetURL, scriptName string) (*Tes
 	}
 
 	if err := json.Unmarshal(data, &report); err != nil {
-		return nil, fmt.Errorf("invalid playwright JSON: %w", err)
+		return nil, fmt.Errorf("%w: %v", errInvalidReport, err)
 	}
 
 	result := &TestRunResult{
@@ -360,18 +346,16 @@ func parsePlaywrightJSON(data []byte, runID, targetURL, scriptName string) (*Tes
 
 	walkSuites(report.Suites)
 
-	// If there are top-level errors (e.g. syntax errors preventing any tests from running)
-	if len(report.Errors) > 0 && result.Summary.Total == 0 {
-		result.Summary.Total = 1
-		result.Summary.Failed = 1
-		errMsg := report.Errors[0].Message
-		result.Results = append(result.Results, TestCaseResult{
-			Test:   "Playwright setup",
-			Status: "failed",
-			Error:  errMsg,
-		})
+	if result.Summary.Total == 0 {
+		if len(report.Errors) > 0 {
+			return nil, fmt.Errorf("%w: %s", errNoTests, truncate(report.Errors[0].Message, 500))
+		}
+		return nil, errNoTests
 	}
-
+	// Worker and global teardown errors are outside individual test results.
+	if len(report.Errors) > 0 {
+		return nil, fmt.Errorf("%w: runner reported errors", errInvalidReport)
+	}
 	return result, nil
 }
 

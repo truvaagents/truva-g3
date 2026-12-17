@@ -2,6 +2,11 @@
 
 A TruvaG3 tool that provides headless Chromium browser automation for QA testing, ad-hoc web scraping, and SPA UI verification. Built on [Playwright](https://playwright.dev/) with the [puppeteer-extra-plugin-stealth](https://github.com/berstend/puppeteer-extra/tree/master/packages/puppeteer-extra-plugin-stealth) anti-detection plugin, it can execute test suites, explore pages, run multi-step UI flows, and scrape JavaScript-rendered content. Test artifacts (screenshots, traces, scripts) are optionally persisted to S3-compatible storage with pre-signed URLs for retrieval.
 
+> **Use trusted callers and test scripts.** `run_tests` executes TypeScript
+> with the tool process's permissions, including access to its environment.
+> Keep the endpoint private and use a dedicated test environment with limited
+> credentials. The `javascript` field on `stealth_browser` runs in the page.
+
 ## Table of Contents
 
 - [How to Run This Example](#how-to-run-this-example)
@@ -616,7 +621,7 @@ Executes Playwright test scripts against a target URL in real Chromium. Uploads 
 | `target_url` | string | Yes | Website URL being tested (used for S3 path organization) |
 | `script` | string | Conditional | Inline Playwright TypeScript test code (required unless `reuse_script_name` is provided) |
 | `reuse_script_name` | string | Conditional | Fetch a stored script from S3 by name |
-| `script_name` | string | No | Name for the test script (used for S3 storage and regression re-runs) |
+| `script_name` | string | No | Single filename for S3 storage and reuse, such as `homepage-title`. The `.spec.ts` suffix is optional. Directory paths return HTTP 400 with `INVALID_SCRIPT_NAME`. |
 | `timeout_ms` | integer | No | Overall test timeout in ms (default 60000, max 300000) |
 | `browser` | string | No | Browser engine: `chromium`, `firefox`, `webkit` (default `chromium`) |
 | `viewport` | object | No | Viewport dimensions (default `{width: 1280, height: 720}`) |
@@ -634,6 +639,17 @@ Executes Playwright test scripts against a target URL in real Chromium. Uploads 
     "artifacts": {"base_path": "s3://bucket/runs/run-abc123/", "screenshot_count": 1, "trace_count": 1, "urls_expire_at": "2026-05-23T03:00:00Z"}
   }
 }
+```
+
+A failed assertion counts as a test that ran. If the report contains no test
+cases, [run_tests](handlers.go) returns HTTP 422. A missing or invalid report,
+a runner error alongside test results, or a nonzero exit without a failing
+test returns HTTP 502 with `RUN_UNCONFIRMED`. For example, a worker can fail
+during cleanup after all assertions pass. Check for browser actions before
+running the script again.
+
+```json
+{"success":false,"error":{"code":"NO_TESTS_RUN","message":"no test cases in the Playwright report","category":"INPUT_ERROR","retryable":false}}
 ```
 
 ### 3. Get Results (`get_results`)
@@ -957,6 +973,11 @@ s3://<bucket>/
 
 **Pre-signed URLs:** Returned in `run_tests` responses (24h expiry) and refreshable via `get_artifacts` (configurable expiry up to 168h / 7 days).
 
+[Artifact upload](s3_client.go) reads regular files inside the run directory.
+It skips symbolic links and special files. A storage or indexing failure can
+leave a completed run without retrievable artifacts. Check the logs and
+`lookup_scripts` before running the test again.
+
 **Script reuse:** When `run_tests` is called with `script_name`, the inline script is also uploaded under `<hostname>/scripts/<script-name>.spec.ts`. The S3 key is overwritten on each save; the version counter is stored in Redis (see `lookup_scripts` response). Subsequent runs can pass `reuse_script_name` instead of `script` to re-execute the latest stored version.
 
 **Result indexing:** Each run's metadata (target URL, status, duration, artifact URLs) is indexed in the shared Redis/Valkey DB 0 under the versioned deployment keyspace, keyed by hostname and date for fast querying via `get_results`. Script reuse metadata (name, version, test names, last run status) lives in the same isolated subspace — `lookup_scripts` reads from this store.
@@ -973,7 +994,7 @@ playwright-tool/
 ├── browser_client.go       # Node.js subprocess management for Chromium automation
 ├── s3_client.go            # S3 client (AWS SDK v2) for artifact upload + pre-signed URLs
 ├── store.go                # Redis-backed test result indexing
-├── scripts/                # Built-in Playwright scripts (explore.js, etc.)
+├── scripts/                # Fixed browser entry points (explore.js and browser.js)
 ├── go.mod                  # Go module definition
 ├── .env.example            # Environment variable documentation
 ├── Dockerfile              # Standalone container (Debian Bookworm + Node.js + Playwright + Chromium)
@@ -1132,7 +1153,22 @@ export PORT=8349
 npm install -g playwright @playwright/test playwright-extra puppeteer-extra-plugin-stealth
 npx playwright install chromium
 
-# Run the tool
+# From examples/playwright-tool, point Node and Go to the installed modules and scripts.
+export NODE_PATH="$(npm root -g)"
+export PLAYWRIGHT_SCRIPT_DIR="$PWD/scripts"
+export GOWORK=off
+
+# Test the four browser capabilities against a local fixture in Chromium.
+go test -tags playwright -count=1 -v -run '^TestBrowserHandlersOffline$' .
+```
+
+The [offline test](browser_integration_test.go) starts a local HTTP server.
+Expect `explore`, `extract`, `actions` and `suite` to pass. The test does
+not require Redis or S3.
+
+To start the tool with the settings above, run the following in the same shell.
+
+```bash
 go run .
 ```
 
@@ -1141,7 +1177,7 @@ go run .
 1. Add request/response types in `playwright_tool.go`
 2. Register capability in `registerCapabilities()`
 3. Implement handler in `handlers.go`
-4. For Node.js-based capabilities, add script builder helpers (see `buildPlaywrightScript`, `buildPlaywrightTestScript`)
+4. For Node.js capabilities, pass JSON on standard input to a fixed script. See [the browser handlers](handlers.go) and [browser.js](scripts/browser.js).
 
 ---
 
