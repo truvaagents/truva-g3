@@ -59,6 +59,12 @@ func (client *phase8FingerprintClient) RequestFingerprint(context.Context, *core
 	return client.fingerprint, client.stable
 }
 
+type streamFingerprintClient struct{ *phase8FingerprintClient }
+
+func (client *streamFingerprintClient) StreamRequestFingerprint(context.Context, *core.AIRequest) (string, bool) {
+	return "stream-" + client.fingerprint, client.stable
+}
+
 func (client *phase5RequestClient) GenerateResponse(
 	context.Context,
 	string,
@@ -122,14 +128,14 @@ func TestChainRequestFingerprintRequiresEveryOrderedEntry(t *testing.T) {
 
 func TestChainRequestFingerprintMatchesSuccessfulExecutionReport(t *testing.T) {
 	firstErr := errors.New("primary unavailable")
-	first := &phase8FingerprintClient{fingerprint: "first-v1", stable: true}
+	first := &streamFingerprintClient{&phase8FingerprintClient{fingerprint: "first-v1", stable: true}}
 	first.generate = func(context.Context, *core.AIRequest) (*core.AIResult, error) {
 		return nil, firstErr
 	}
 	first.stream = func(context.Context, *core.AIRequest, core.StreamCallback) (*core.AIResult, error) {
 		return nil, firstErr
 	}
-	second := &phase8FingerprintClient{fingerprint: "second-v1", stable: true}
+	second := &streamFingerprintClient{&phase8FingerprintClient{fingerprint: "second-v1", stable: true}}
 	second.generate = func(context.Context, *core.AIRequest) (*core.AIResult, error) {
 		return &core.AIResult{
 			Response: &core.AIResponse{Content: "backup"},
@@ -145,7 +151,7 @@ func TestChainRequestFingerprintMatchesSuccessfulExecutionReport(t *testing.T) {
 		return &core.AIResult{
 			Response: &core.AIResponse{Content: "backup"},
 			RequestReport: &core.AIRequestReport{
-				Provider: "backup", Fingerprint: "second-v1", Stable: true,
+				Provider: "backup", Fingerprint: "stream-second-v1", Stable: true,
 			},
 		}, nil
 	}
@@ -167,13 +173,27 @@ func TestChainRequestFingerprintMatchesSuccessfulExecutionReport(t *testing.T) {
 		t.Fatalf("generate report = %#v, want chain fingerprint %q", result.RequestReport, want)
 	}
 
+	streamWant, stable := chain.StreamRequestFingerprint(t.Context(), request)
+	if !stable || streamWant == "" || streamWant == want {
+		t.Fatalf("stream preflight = %q, stable = %t, buffered = %q", streamWant, stable, want)
+	}
 	result, err = chain.Stream(t.Context(), request, func(core.StreamChunk) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.RequestReport == nil || !result.RequestReport.Stable || result.RequestReport.Fingerprint != want {
-		t.Fatalf("stream report = %#v, want chain fingerprint %q", result.RequestReport, want)
+	if result.RequestReport == nil || !result.RequestReport.Stable || result.RequestReport.Fingerprint != streamWant {
+		t.Fatalf("stream report = %#v, want chain fingerprint %q", result.RequestReport, streamWant)
 	}
+
+	second.fingerprint = "second-v2"
+	result, err = chain.Stream(t.Context(), request, func(core.StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequestReport == nil || result.RequestReport.Stable || result.RequestReport.Fingerprint != "" {
+		t.Fatalf("drifted stream report must make the chain unstable: %#v", result.RequestReport)
+	}
+	second.fingerprint = "second-v1"
 
 	second.generate = func(context.Context, *core.AIRequest) (*core.AIResult, error) {
 		return &core.AIResult{
@@ -187,6 +207,47 @@ func TestChainRequestFingerprintMatchesSuccessfulExecutionReport(t *testing.T) {
 	}
 	if result.RequestReport == nil || result.RequestReport.Stable || result.RequestReport.Fingerprint != "" {
 		t.Fatalf("drifted provider report must make the chain unstable: %#v", result.RequestReport)
+	}
+}
+
+func TestChainStreamRequiresEveryEntryToSupportStreamPreflight(t *testing.T) {
+	primary := &streamFingerprintClient{&phase8FingerprintClient{fingerprint: "primary", stable: true}}
+	primary.stream = func(context.Context, *core.AIRequest, core.StreamCallback) (*core.AIResult, error) {
+		return &core.AIResult{
+			Response:      &core.AIResponse{Content: "ok"},
+			RequestReport: &core.AIRequestReport{Fingerprint: "stream-primary", Stable: true},
+		}, nil
+	}
+	request := core.NewAIRequest("hello", "synthesis")
+	breaker := &recordingCircuitBreaker{}
+	wrapped, err := NewCircuitBreakerClient(NewInstrumentedClient(primary, nil), breaker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := NewChain(ClientEntry("primary", wrapped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp, stable := inner.StreamRequestFingerprint(t.Context(), request); !stable || fp == "" || breaker.executions != 0 {
+		t.Fatalf("wrapped stream preflight = %q, stable=%t, executions=%d", fp, stable, breaker.executions)
+	}
+	backup := &phase8FingerprintClient{fingerprint: "buffered-only", stable: true}
+	chain, err := NewChain(ClientEntry("inner", inner), ClientEntry("backup", NewInstrumentedClient(backup, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stable := chain.RequestFingerprint(t.Context(), request); !stable {
+		t.Fatal("buffered preflight unexpectedly unstable")
+	}
+	if fp, stable := chain.StreamRequestFingerprint(t.Context(), request); stable || fp != "" {
+		t.Fatalf("missing stream capability allowed reuse: %q, stable=%t", fp, stable)
+	}
+	result, err := chain.Stream(t.Context(), request, func(core.StreamChunk) error { return nil })
+	if err != nil || result.Response.Content != "ok" || breaker.executions != 1 || backup.streamCalls.Load() != 0 {
+		t.Fatalf("stream result = %v, error = %v, breaker executions = %d", result, err, breaker.executions)
+	}
+	if result.RequestReport.Stable || result.RequestReport.Fingerprint != "" {
+		t.Fatalf("unverified fallback must disable reuse: %#v", result.RequestReport)
 	}
 }
 

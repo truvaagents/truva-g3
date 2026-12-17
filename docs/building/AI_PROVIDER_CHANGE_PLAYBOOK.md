@@ -212,25 +212,44 @@ it as a typed option; provider-specific fields stay as rules or `Extra`.
 **Situation:** You want traffic on a newly released model, or the model you
 adopted last week has quality issues and you need yesterday's model back.
 
-**Day-0 response:** no code at all. Model aliases are resolved through
-environment variables, so a rollout or rollback is a config change and a
-rolling restart:
+**Day-0 response.** Check that the deployed adapter supports the new model.
+Save your current model and tier settings, then change the alias your
+application uses and restart it. Changing an alias alone cannot add support
+for a new request format or remove a provider restriction.
+
+For example, to try [GPT-6.3 Astra](AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing)
+on calls that request the native OpenAI `smart` alias, set these variables
+before starting your application.
 
 ```bash
-# Call sites ask for a portable alias ("smart", "fast", "default"); these
-# variables decide which concrete model each alias resolves to, per provider.
+export TRUVAG3_OPENAI_MODEL_SMART=gpt-6.3-astra
+export TRUVAG3_OPENAI_SERVICE_TIER=default
+```
 
-# Adopt the new model
-export TRUVAG3_OPENAI_MODEL_SMART=gpt-6.2-sol
+This leaves the built-in `default` model at `gpt-6.1-sol`. The service tier
+applies to all native OpenAI aliases. Use Standard (`default`) or Fast
+(`fast`) for GPT-6.3 Astra and leave sampling controls unset. To roll back,
+restore the previous settings and restart. Unset any variable you added.
 
-# Roll back after issues
-export TRUVAG3_OPENAI_MODEL_SMART=o3
+Other providers with model catalogs use the same pattern. For example, these
+independent overrides change Anthropic's `smart` alias and Groq's `default`.
 
-# Catalog-backed direct providers and OpenAI-compatible aliases use this
-# pattern (strip the "openai." prefix for OpenAI-compatible sub-providers).
+```bash
 export TRUVAG3_ANTHROPIC_MODEL_SMART=claude-opus-5-5
 export TRUVAG3_GROQ_MODEL_DEFAULT=llama-3.1-8b-instant
 ```
+
+For [OpenRouter](AI_PROVIDERS_SETUP_GUIDE.md#openrouter-configuration), the
+built-in `default` is `deepseek/deepseek-v4.1-flash-1214`. Remove an existing
+`TRUVAG3_OPENROUTER_MODEL_DEFAULT` override to follow the catalog. To roll
+back to the earlier Flash model, set
+`TRUVAG3_OPENROUTER_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash`.
+The direct DeepSeek provider has separate aliases.
+
+The [travel agent](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/chat_agent.go) builds a
+failover chain in `NewTravelChatAgent`. For a controlled test, follow its
+[provider settings](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/README.md#ai-provider-settings)
+to isolate one provider and verify the actual model used for each phase.
 
 This shortcut is not universal. Bedrock has no portable model-alias catalog.
 Azure OpenAI resolves semantic models through the built-in OpenAI catalog and
@@ -551,11 +570,20 @@ If a client cannot produce a stable fingerprint (for example, unversioned
 middleware), the caches bypass reads *and* writes — safe, but you lose cache
 hits until the behavior is versioned.
 
-**Durable fix:** none needed — this is the steady-state mechanism. Treat
-versionless behavior changes as the bug.
+**Durable fix.** Test the fingerprint in each successful request report
+against the value computed before the call. Use `RequestFingerprint` for
+`Generate` and `StreamRequestFingerprint` for `Stream`. The operation can
+change the policy or route.
+
+The three caches above use buffered generation. They do not store streamed
+synthesis answers. A streaming chain still needs a stable fingerprint from
+every entry, including unused fallbacks, to report a stable identity. Check the
+[`ai.request.prepared` event](../observability/DISTRIBUTED_TRACING_GUIDE.md#17-ai-module-distributed-tracing)
+for the final chain result.
 
 **Canonical reference:**
-[AI-Output Caches](CUSTOM_AI_PROVIDER_GUIDE.md#ai-output-caches).
+[AI-Output Caches](CUSTOM_AI_PROVIDER_GUIDE.md#ai-output-caches) and
+[Implement Semantic Fingerprinting](CUSTOM_AI_PROVIDER_GUIDE.md#implement-semantic-fingerprinting).
 
 ---
 

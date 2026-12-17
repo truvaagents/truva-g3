@@ -85,21 +85,30 @@ func chainObservationFallback(err error, fallback string) string {
 	return fallback
 }
 
-// RequestFingerprint combines the ordered semantic identities of every chain
+// RequestFingerprint combines the buffered semantic identities of every chain
 // entry. A cache entry is safe only when every possible failover target can
 // provide a stable fingerprint for the same request. Chain entries are assumed
 // to be semantically interchangeable: a cache hit may return output originally
 // produced by any entry, even when a different entry would currently succeed.
 func (c *ChainClient) RequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
-	if request == nil {
-		return "", false
-	}
-	entries := c.runtimeEntries()
-	if len(entries) == 0 {
-		return "", false
-	}
-	snapshot := chainRequestFingerprint(ctx, request, entries)
+	snapshot := chainRequestFingerprint(ctx, request, c.runtimeEntries(), false)
 	return snapshot.fingerprint, snapshot.stable
+}
+
+// StreamRequestFingerprint covers the streaming policies and routes of all
+// entries, including any fallback that might be selected before the first chunk.
+func (c *ChainClient) StreamRequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
+	snapshot := chainRequestFingerprint(ctx, request, c.runtimeEntries(), true)
+	return snapshot.fingerprint, snapshot.stable
+}
+
+func streamRequestFingerprint(ctx context.Context, client core.AIClient, request *core.AIRequest) (string, bool) {
+	// A buffered identity cannot attest to stream-only rules or routes.
+	fingerprinter, ok := client.(StreamRequestFingerprinter)
+	if !ok {
+		return "", false
+	}
+	return fingerprinter.StreamRequestFingerprint(ctx, request)
 }
 
 type chainFingerprintSnapshot struct {
@@ -112,22 +121,30 @@ func chainRequestFingerprint(
 	ctx context.Context,
 	request *core.AIRequest,
 	entries []ChainEntry,
+	stream bool,
 ) chainFingerprintSnapshot {
 	if request == nil || len(entries) == 0 {
 		return chainFingerprintSnapshot{}
 	}
-	components := make([]string, 0, len(entries))
+	components := make([]string, 0, len(entries)+1)
+	if stream {
+		// Keep the buffered namespace unchanged even for clients that use
+		// the same identity for both operations.
+		components = append(components, "stream")
+	}
 	entryFingerprints := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		fingerprinter, ok := entry.client.(core.AIRequestFingerprinter)
-		if !ok {
-			return chainFingerprintSnapshot{}
-		}
 		entryRequest, err := core.CloneAIRequest(request)
 		if err != nil {
 			return chainFingerprintSnapshot{}
 		}
-		fingerprint, stable := fingerprinter.RequestFingerprint(ctx, entryRequest)
+		var fingerprint string
+		var stable bool
+		if stream {
+			fingerprint, stable = streamRequestFingerprint(ctx, entry.client, entryRequest)
+		} else if fingerprinter, ok := entry.client.(core.AIRequestFingerprinter); ok {
+			fingerprint, stable = fingerprinter.RequestFingerprint(ctx, entryRequest)
+		}
 		if !stable || fingerprint == "" {
 			return chainFingerprintSnapshot{}
 		}
@@ -169,7 +186,7 @@ func (c *ChainClient) Generate(ctx context.Context, request *core.AIRequest) (*c
 	if len(entries) == 0 {
 		return nil, errors.New("AI chain has no entries")
 	}
-	fingerprint := chainRequestFingerprint(ctx, request, entries)
+	fingerprint := chainRequestFingerprint(ctx, request, entries, false)
 
 	started := time.Now()
 	ctx, span := c.startRequestSpan(ctx, "ai.chain.generate")
@@ -373,7 +390,7 @@ func (c *ChainClient) Stream(
 	if len(entries) == 0 {
 		return nil, errors.New("AI chain has no entries")
 	}
-	fingerprint := chainRequestFingerprint(ctx, request, entries)
+	fingerprint := chainRequestFingerprint(ctx, request, entries, true)
 
 	started := time.Now()
 	ctx, span := c.startRequestSpan(ctx, "ai.chain.stream")

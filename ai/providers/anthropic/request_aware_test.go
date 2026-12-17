@@ -315,6 +315,7 @@ func TestClientStream_ReturnsRequestReport(t *testing.T) {
 	}
 	request := core.NewAIRequest("hello", "stream-test")
 	request.Generation.Model = "claude-sonnet-4-6"
+	want, stable := client.StreamRequestFingerprint(t.Context(), request)
 	var content string
 	result, err := client.Stream(t.Context(), request, func(chunk core.StreamChunk) error {
 		content += chunk.Content
@@ -328,6 +329,9 @@ func TestClientStream_ReturnsRequestReport(t *testing.T) {
 	}
 	if result.RequestReport == nil || result.RequestReport.Operation != "stream" || result.RequestReport.Purpose != "stream-test" || !result.RequestReport.Stable {
 		t.Fatalf("stream request report = %#v", result.RequestReport)
+	}
+	if !stable || want == "" || result.RequestReport.Fingerprint != want {
+		t.Fatalf("stream preflight = %q, stable=%t, report=%#v", want, stable, result.RequestReport)
 	}
 	if _, err := client.Stream(t.Context(), request, nil); err == nil {
 		t.Fatal("nil stream callback unexpectedly accepted")

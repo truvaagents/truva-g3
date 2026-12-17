@@ -2166,9 +2166,19 @@ type AIRequestFingerprinter interface {
 
 Reports contain only sanitized preparation facts. They must not contain prompt
 text, credentials, raw bodies, complete secret-bearing endpoints, or secret
-field values. `AIRequestFingerprinter` optionally exposes the same stable,
-secret-free semantic identity before execution; AI-output caches must bypass
-reads and writes when it reports `stable=false`.
+field values. To check the policy and route before a call, use the optional
+interface for that operation.
+
+| Operation | Interface | Method |
+|---|---|---|
+| `Generate` | `core.AIRequestFingerprinter` | `RequestFingerprint` |
+| `Stream` | `ai.StreamRequestFingerprinter` | `StreamRequestFingerprint` |
+
+Both methods accept `context.Context` and `*core.AIRequest` and return
+`(fingerprint string, stable bool)`. A chain requires a stable fingerprint
+from every entry for the requested operation. Bypass cache reads and writes
+when the capability is absent or reports `stable=false`. See
+[Implement Semantic Fingerprinting](../building/CUSTOM_AI_PROVIDER_GUIDE.md#implement-semantic-fingerprinting).
 
 `EffectiveTemperature` and `EffectiveMaxTokens` describe the final provider
 body after built-ins, application rules, middleware, per-request patches, and
@@ -2578,7 +2588,8 @@ adjustment. It emits no degraded-translation event or warning metric.
 
 Native OpenAI's GPT-6 family uses `low`, `medium`, `high`, `xhigh` or `max`.
 Original GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra also allow `none`. GPT-6
-Astra, GPT-6.1 Sol, and GPT-6.2 Sol/Astra use active reasoning.
+Astra, GPT-6.1 Sol, GPT-6.2 Sol/Astra and GPT-6.3 Astra use active reasoning.
+GPT-6.3 Astra supports Standard and Fast. The adapter rejects Flex and Ultrafast.
 Leaving effort unset inherits the client/chain default, if any.
 Explicit `OmitAIParameter[string]()` suppresses
 that inheritance and the wire effort field; the provider chooses its default.
@@ -2593,9 +2604,11 @@ application policy. Tool lifecycles on Responses require an application-owned
 integration. Compatible endpoints use their own contracts.
 [OpenAI processing controls](../building/AI_PROVIDERS_SETUP_GUIDE.md#openai-fast-and-ultrafast-processing)
 
-Exact OpenRouter `deepseek/deepseek-v4.1-flash`, `z-ai/glm-5.3-flash` and
-`z-ai/glm-5.3` rows
-declare JSON object support. Exact `openai/gpt-5.6-luna`, `openai/gpt-6-luna`
+On OpenRouter, the adapter supports JSON objects for the exact model IDs
+`deepseek/deepseek-v4.1-flash-1214`, `deepseek/deepseek-v4.1-flash`,
+`z-ai/glm-5.3-flash`, and `z-ai/glm-5.3`. It declares no JSON schema or
+portable reasoning support for those four models.
+The exact IDs `openai/gpt-5.6-luna`, `openai/gpt-6-luna`
 and `openai/gpt-6.1-sol` add JSON schema and OpenAI-style reasoning. GPT-6 Luna
 and GPT-6.1 Sol each have a scoped built-in temperature-removal rule:
 Compatible mode reports adaptation; Strict mode
@@ -2622,14 +2635,10 @@ The shared codec still validates before policy: an explicit sampling setting
 with active effort can fail before a removal rule runs. Use explicit temperature
 omission on the presence-aware API when appropriate. Native tool restrictions
 are not copied to this routed guard; OpenRouter owns its upstream translation.
-Supported OpenRouter portable effort now activates the configured reasoning
-multiplier, as native scaling profiles do. Reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6
-Luna/GPT-6 Luna/GPT-6.1 Sol
-have a 128000-token output ceiling. Added headroom for a valid base is bounded
-before policy; over-cap base budgets retain Compatible/Strict handling. The
-GPT-5.6 capacity entries add no default-reasoning inference. Unknown model/route
-capacity is not inferred.
+Supported OpenRouter reasoning efforts activate the configured token
+multiplier. See [WithReasoningTokenMultiplier](#withreasoningtokenmultiplier)
+for the exact model IDs with a 128,000-token output ceiling and how the
+adapter handles a budget that exceeds it.
 
 #### Provider factory extension contracts
 
@@ -2863,8 +2872,8 @@ the encoded numeric representation remains unchanged. Strings, fractions,
 non-finite values and out-of-range integers fail before dispatch.
 
 `IsReasoningModel`, `BuildDraft` and `BuildRequestBody` recognize `gpt-6` and
-`gpt-6-*`, plus `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-sol` and
-`gpt-6.2-astra` and their hyphen-suffixed variants. Recognition is
+`gpt-6-*`, plus `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-sol`,
+`gpt-6.2-astra`, `gpt-6.3-astra` and their hyphen-suffixed variants. Recognition is
 case-insensitive and does not include unrelated `gpt-6.1-*`, `gpt-6.10-*`,
 `gpt-60` or vendor-prefixed names. The compatibility helpers select reasoning
 token/budget and sampling wire handling; they do not independently provide every native adapter model-contract
@@ -3158,11 +3167,11 @@ variables use `TRUVAG3_OPENROUTER_MODEL_{ALIAS}`. Per-call selection wins over
 override before the built-in catalog.
 
 Built-in OpenRouter `default` (including an unspecified model) resolves to
-`deepseek/deepseek-v4.1-flash`; `smart` resolves to `z-ai/glm-5.3`. `fast` remains
-`openai/gpt-6-luna`, and `code` remains `openrouter/pareto-code`. Exact router
-IDs such as `openrouter/auto` still pass through. Alias selection does not infer
-capabilities: the independently reviewed exact `z-ai/glm-5.3` row declares
-JSON-object support only, not JSON-schema or portable reasoning support.
+`deepseek/deepseek-v4.1-flash-1214`. The `smart` alias selects `z-ai/glm-5.3`,
+`fast` selects `openai/gpt-6-luna`, and `code` selects `openrouter/pareto-code`.
+Exact router IDs such as `openrouter/auto` still pass through. The adapter
+looks up capabilities using the resolved model ID. Both the built-in
+`default` and `smart` models support JSON objects through this adapter.
 Existing request budgets and protected routing/privacy rules are unchanged.
 
 **Configuration priority:**
@@ -3420,11 +3429,9 @@ Configure the token multiplier for OpenAI reasoning profiles (including GPT-5,
 GPT-6, o1, o3 and o4). Reasoning consumes the completion budget even when it is
 not returned as visible answer text. The multiplier applies when a scaling
 wire profile has an effective nonempty effort other than `none`. This includes
-effort inherited from `WithReasoningEffort` or `WithChainReasoningEffort`, even
-when the call supplies no effort. Some exact models also receive headroom
-for their default reasoning effort. These are native GPT-6 Astra, Sol, and
-Luna, GPT-6.1 Sol and Terra, GPT-6.2 Sol and Astra, and OpenRouter's GPT-6
-Luna and GPT-6.1 Sol. The adapter leaves the effort field unset in this case.
+effort inherited from `WithReasoningEffort` or `WithChainReasoningEffort`.
+Some models also receive extra tokens when the caller leaves effort unset.
+In that case the adapter leaves the effort field out of the request.
 An unknown default (including Azure), explicit omission, `none`, or effort
 supplied only through native extras preserves the original budget.
 
@@ -3449,15 +3456,21 @@ including preflight requests without a token count. Inferred defaults also carry
 `model-default-reasoning-v1` and a `model-default-reasoning-headroom-v1` report
 adjustment when scaling occurs. Unknown-default effort, `none`,
 explicit reasoning omission and non-scaling profiles do not gain that identity.
-The OpenAI-compatible adapter bounds reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6
-Luna/GPT-6 Luna/GPT-6.1 Sol
-IDs to 128000. GPT-5.6 entries add capacity only. For a valid base, headroom is
-bounded in both modes (50000 × 3 → 128000), with a wire-profile cap adjustment.
-For an over-cap caller base, Compatible reports a built-in clamp; Strict rejects
-an unacknowledged explicit change. Final validation still checks patches. Unknown
-models/variants have no inferred ceiling. Remaining input-context capacity is
-not calculated, and request-specific routing can still reject a budget.
+
+The adapter enforces a 128,000-token output ceiling for the exact IDs below.
+
+| Provider | Extra tokens when effort is unset | Ceiling only |
+|---|---|---|
+| Native OpenAI | `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` | `gpt-5.6-sol` |
+| OpenRouter | `openai/gpt-6-luna`, `openai/gpt-6.1-sol` | `openai/gpt-5.6-luna` |
+
+Both policy modes cap the extra allowance. For example, a base of 50,000
+tokens with a multiplier of 3 yields 128,000 tokens. If the base itself
+exceeds the ceiling, Compatible mode reduces it and reports the adjustment.
+Strict mode rejects an unacknowledged change to an explicit value. Final
+validation checks application patches. The adapter does not infer a ceiling
+for other variants or calculate the remaining context. A route can still
+reject the budget.
 Reasoning visibility does not change the allowance or create retries.
 
 **Example:**

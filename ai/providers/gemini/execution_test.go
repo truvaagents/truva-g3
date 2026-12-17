@@ -193,6 +193,7 @@ func TestRequestAwareStreamSendsOneFinalChunkAndUsesTerminalUsageSnapshot(t *tes
 	})}
 	request := core.NewAIRequest("hello", "")
 	request.Generation.Model = "gemini-2.5-flash"
+	want, stable := client.StreamRequestFingerprint(t.Context(), request)
 	var chunks []core.StreamChunk
 	result, err := client.Stream(t.Context(), request, func(chunk core.StreamChunk) error {
 		chunks = append(chunks, chunk)
@@ -204,6 +205,9 @@ func TestRequestAwareStreamSendsOneFinalChunkAndUsesTerminalUsageSnapshot(t *tes
 	if len(chunks) != 3 || !chunks[0].Delta || !chunks[1].Delta || chunks[2].Delta ||
 		chunks[2].FinishReason != "STOP" || chunks[2].Usage == nil {
 		t.Fatalf("chunks = %#v", chunks)
+	}
+	if !stable || want == "" || result.RequestReport == nil || !result.RequestReport.Stable || result.RequestReport.Fingerprint != want {
+		t.Fatalf("stream preflight = %q, stable=%t, report=%#v", want, stable, result.RequestReport)
 	}
 	if result.Response.Content != "onetwo" || result.Response.Usage.PromptTokens != 5 ||
 		result.Response.Usage.CompletionTokens != 3 || result.Response.Usage.TotalTokens != 9 ||

@@ -85,7 +85,7 @@ func TestOpenRouterPortableExplicitOmitOverridesLegacyValues(t *testing.T) {
 
 func TestOpenRouterVerifiedJSONModelsPreserveExpandedBudgets(t *testing.T) {
 	client := NewClient("key", "", openRouterProviderAlias, &core.NoOpLogger{})
-	for _, model := range []string{"deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flash", "z-ai/glm-5.3"} {
+	for _, model := range []string{"deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.3-flash", "z-ai/glm-5.3"} {
 		for _, budget := range []int{1024, 10000, 30000} {
 			request := core.NewAIRequestFromLegacy("Return a JSON object", "planning", &core.AIOptions{Model: model, MaxTokens: budget})
 			request.Generation.ResponseFormat = core.SetAIParameter("json")

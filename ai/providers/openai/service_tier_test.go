@@ -18,6 +18,7 @@ func TestNativeOpenAIServiceTiers(t *testing.T) {
 	for _, tc := range []struct {
 		model, tier, path, limit, surface string
 	}{
+		{"gpt-6.3-astra", "fast", "/v1/chat/completions", "max_completion_tokens", chatCompletionsSurface},
 		{"gpt-6.2-sol", "fast", "/v1/chat/completions", "max_completion_tokens", chatCompletionsSurface},
 		{"gpt-6.2-astra", "ultrafast", "/v1/responses", "max_output_tokens", responsesSurface},
 		{"gpt-6.1-terra", "default", "/v1/chat/completions", "max_completion_tokens", chatCompletionsSurface},
@@ -102,9 +103,13 @@ func TestNativeOpenAIRejectsInvalidTierOrReasoning(t *testing.T) {
 	}{
 		{"gpt-6.1-terra", "ultrafast", "low"},
 		{"gpt-6.2-sol", "flex", "low"},
+		{"gpt-6.3-astra", "flex", "low"},
+		{"gpt-6.3-astra-snapshot", "flex", "low"},
+		{"gpt-6.3-astra", "ultrafast", "low"},
+		{"gpt-6.3-astra", "default", "none"},
 		{"gpt-6.2-astra", "ultrafast", "none"},
 	} {
-		t.Run(tc.model, func(t *testing.T) {
+		t.Run(tc.model+"/"+tc.tier, func(t *testing.T) {
 			client, err := ai.NewRequestClient(ai.WithProviderAlias("openai"), ai.WithModel(tc.model),
 				ai.WithAPIKey("synthetic-key"), ai.WithExtra("service_tier", tc.tier),
 				ai.WithHTTPClient(&http.Client{Transport: gpt6Transport(func(*http.Request) (*http.Response, error) {

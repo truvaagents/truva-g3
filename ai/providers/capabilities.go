@@ -27,6 +27,7 @@ var modelCapabilities = []ModelCapabilities{
 	{ProviderAlias: "openai", ModelPrefix: "gpt-6.1-terra", MatchFamilyBoundary: true, ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai", ModelPrefix: "gpt-6.2-sol", MatchFamilyBoundary: true, ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai", ModelPrefix: "gpt-6.2-astra", MatchFamilyBoundary: true, ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
+	{ProviderAlias: "openai", ModelPrefix: "gpt-6.3-astra", MatchFamilyBoundary: true, ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai", ModelPrefix: "o1", ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai", ModelPrefix: "o3", ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai", ModelPrefix: "o4", ReasoningStyle: "openai", SupportsJSONMode: true, SupportsJSONSchema: true, SupportsHeaderPassthrough: true},
@@ -38,6 +39,7 @@ var modelCapabilities = []ModelCapabilities{
 	// JSON-object support verified on required-parameter, ZDR routes; this
 	// does not declare schema support or a model-family reasoning wire format.
 	{ProviderAlias: "openai.openrouter", ModelPrefix: "deepseek/deepseek-v4.1-flash", ExactModel: true, SupportsJSONMode: true, SupportsHeaderPassthrough: true},
+	{ProviderAlias: "openai.openrouter", ModelPrefix: "deepseek/deepseek-v4.1-flash-1214", ExactModel: true, SupportsJSONMode: true, SupportsHeaderPassthrough: true},
 	{ProviderAlias: "openai.openrouter", ModelPrefix: "z-ai/glm-5.3-flash", ExactModel: true, SupportsJSONMode: true, SupportsHeaderPassthrough: true},
 	// Exact non-Flash GLM 5.3 endpoint metadata reviewed 2026-10-17. JSON-object
 	// routing requires supporting endpoints; schema/reasoning contracts stay unknown.

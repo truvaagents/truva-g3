@@ -11,7 +11,7 @@ func TestOpenRouterDefaultAndSmartAliasesPreserveWireContract(t *testing.T) {
 	for _, tc := range []struct {
 		alias, model, env string
 	}{
-		{"default", "deepseek/deepseek-v4.1-flash", "TRUVAG3_OPENROUTER_MODEL_DEFAULT"},
+		{"default", "deepseek/deepseek-v4.1-flash-1214", "TRUVAG3_OPENROUTER_MODEL_DEFAULT"},
 		{"smart", "z-ai/glm-5.3", "TRUVAG3_OPENROUTER_MODEL_SMART"},
 	} {
 		t.Run(tc.alias, func(t *testing.T) {

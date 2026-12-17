@@ -285,13 +285,14 @@ model access. [Gemini API keys](https://aistudio.google.com/docs/api-key) ·
 [Flash-Lite model](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
 
 The travel agent's `.env.example` pins the OpenAI `default`, `smart`, and
-`fast` aliases. To try GPT-6.2, replace the three assignments in your
-`.env` using the example in the travel guide. If you enable Ultrafast, also
-check any phase-specific model overrides. Claude uses Sonnet 5 by default and Opus 5.5 for
-`smart`, `code`, and `vision`. [Travel agent provider settings](examples/travel-chat-agent/README.md#ai-provider-settings)
+`fast` aliases. To try GPT-6.3 Astra on Standard or Fast, replace the three
+assignments in `.env` as shown in the [travel agent provider settings](examples/travel-chat-agent/README.md#ai-provider-settings).
+The guide also shows how to use GPT-6.2 Sol on Ultrafast.
+
+Claude uses Sonnet 5 by default and Opus 5.5 for `smart`, `code`, and `vision`.
 
 OpenRouter auto-detects immediately after Anthropic. Its built-in `default` is
-`deepseek/deepseek-v4.1-flash`, and `smart` is `z-ai/glm-5.3`. Set
+`deepseek/deepseek-v4.1-flash-1214`, and `smart` is `z-ai/glm-5.3`. Set
 `TRUVAG3_OPENROUTER_MODEL_DEFAULT=openai/gpt-5.6-sol` to override the default
 with that concrete model. Exact router IDs such as `openrouter/auto` remain
 available through explicit model selection or an alias override.

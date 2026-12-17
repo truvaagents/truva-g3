@@ -227,7 +227,8 @@ provider to discover the contract.
 | Fail over between independently configured providers | `ai.NewChain` | [Heterogeneous Failover](#6-scenario-3-build-a-heterogeneous-failover-chain) |
 | Add an OpenAI-compatible service with its own provider identity | `RequestProviderFactory` plus `openaiwire.Codec` | [Reuse the OpenAI-Compatible Codec](#reuse-the-openai-compatible-codec) |
 | Add a provider with native SDK request types | `RequestProviderFactory` plus a `requestpolicy.Draft` | [Adapt an SDK-Native Provider](#adapt-an-sdk-native-provider) |
-| Make AI-output caches policy-aware | `AIRequestFingerprinter` | [Semantic Fingerprinting](#implement-semantic-fingerprinting) |
+| Check policy identity before buffered generation | `core.AIRequestFingerprinter` | [Semantic Fingerprinting](#implement-semantic-fingerprinting) |
+| Check policy identity before streaming through a chain | `ai.StreamRequestFingerprinter` | [Semantic Fingerprinting](#implement-semantic-fingerprinting) |
 
 ### What This API Does Not Cover
 
@@ -329,9 +330,9 @@ For the Acme example, the OpenAI adapter still owns model and JSON behavior.
 Acme's rule changes the logical draft, its resolver selects US or EU, and its
 credential source adds a token only when the HTTP attempt is ready to run.
 
-Sync and streaming calls use the same preparation policy. The wire execution
-differs, but model resolution, field protection, routing, credential handling,
-and request reporting do not.
+Buffered and streaming calls share the same preparation steps. A rule or
+endpoint resolver can select different behavior for `generate` and `stream`.
+The built-in adapters include the operation in the policy fingerprint.
 
 ### Presence-Aware Parameters
 
@@ -2980,9 +2981,15 @@ deadlines retain precedence even when wrapped by a marked route error.
 
 ### Implement Semantic Fingerprinting
 
-The policy engine creates the base fingerprint when the draft supplies a
-versioned `PolicyFingerprintIdentity`. If endpoint routing can change output,
-fold only the stable `RouteIdentity` into that fingerprint:
+A fingerprint identifies the policy and route that can affect an answer.
+Computing it before sending a request is called preflight. The policy engine
+creates the base fingerprint when the draft supplies a versioned
+`PolicyFingerprintIdentity`. If routing can change the answer, include
+only the stable `RouteIdentity` from the route.
+
+This fragment extends the example provider's `Client` and `prepare` method.
+It uses `context`, `crypto/sha256`, `encoding/hex`, and
+`github.com/truvaagents/truva-g3/core`.
 
 ```go
 func bindRouteFingerprint(report *core.AIRequestReport, routeIdentity string) {
@@ -2999,8 +3006,23 @@ func (client *Client) RequestFingerprint(
     ctx context.Context,
     request *core.AIRequest,
 ) (string, bool) {
-    prepared, err := client.prepare(ctx, request, false)
-    if err != nil || prepared.report == nil {
+    return client.requestFingerprint(ctx, request, false)
+}
+
+func (client *Client) StreamRequestFingerprint(
+    ctx context.Context,
+    request *core.AIRequest,
+) (string, bool) {
+    return client.requestFingerprint(ctx, request, true)
+}
+
+func (client *Client) requestFingerprint(
+    ctx context.Context,
+    request *core.AIRequest,
+    stream bool,
+) (string, bool) {
+    prepared, err := client.prepare(ctx, request, stream)
+    if err != nil || prepared == nil || prepared.report == nil {
         return "", false
     }
     return prepared.report.Fingerprint,
@@ -3017,8 +3039,18 @@ It must not perform network I/O, acquire credentials, consume rate limits, or
 mutate application state. Middleware makes a fingerprint unstable unless it
 implements `StableRequestMiddleware` and returns true.
 
-If the client does not implement `AIRequestFingerprinter`, or cannot produce a
-stable identity, framework AI-output caches safely bypass reads and writes.
+Use `core.AIRequestFingerprinter` for buffered generation. Implement the optional
+`ai.StreamRequestFingerprinter` for streaming chains. A rule or route can apply
+only to streams, so pass the same stream flag as the corresponding execution
+method. Wrappers should forward each method separately. If any entry lacks the
+matching method or returns an unstable identity, the chain can still run and
+AI-output caches must bypass reads and writes. A successful entry whose report
+differs from preflight also makes the chain result ineligible for reuse.
+
+The [OpenAI adapter](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/openai/client.go)
+implements both methods. The [chain test](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/stream_fingerprint_test.go)
+shows how to check that a stream-only rule changes only the stream identity
+and that preflight sends no HTTP requests.
 
 ### Test the Provider Contract
 
@@ -3036,7 +3068,7 @@ At minimum, cover these cases:
 | Wire profiles | Semantic and route-owned wire models stay distinct; surface spelling does not classify an ordinary model as reasoning |
 | Presence | `Set` preserves explicit zero; `Omit` removes inherited values; unsupported values return `AIRequestFeatureError` |
 | Protected state | Model, messages, stream flags, content type, and credentials cannot be changed by patches |
-| Sync/stream parity | The same semantic request produces the same model, policy edits, headers, and report identity |
+| Buffered and streaming calls | For each operation, check the expected model, policy edits and headers. Compare each successful stable report with preflight for that operation. Verify that a stream-only rule leaves buffered generation unchanged. |
 | Retry | Every attempt receives identical body bytes and a newly acquired credential |
 | Routing | Resolver inputs are sanitized; route identity affects fingerprint; query and credential scope do not appear in reports |
 | Errors | Nil input, malformed response, empty choices/events, HTTP failure, SDK failure, callback abort, and partial stream failure |
@@ -3117,15 +3149,16 @@ that routinely changes presence, such as Anthropic adaptive-thinking sampling
 rules. A request-aware provider must not leave a field at `Inherit` merely
 because policy changed the caller's requested value.
 
-The fingerprint represents the semantic provider surface, resolved model,
-policy rules and versions, deterministic middleware, and route identity. It is
-an invalidation identity, not an audit log of secret request data.
+The fingerprint identifies the provider API, operation, resolved model,
+policy rules and versions, deterministic middleware, and route. It helps a
+cache detect when a change could affect the answer.
 
 Think of it as a version label for "how this AI request would be prepared." For
 example:
 
 ```text
 openai chat-completions
++ operation generate
 + resolved model gpt-...
 + json-for-extraction rule version 1
 + route identity acme-us-v2
@@ -3214,9 +3247,12 @@ Both adapters validate the effective format after request policy runs.
 
 ### AI-Output Caches
 
-Clients may implement `core.AIRequestFingerprinter` so an AI-output cache can
-obtain the semantic identity before lookup. Fingerprinting must not perform
-network I/O or acquire credentials.
+The three framework caches below use buffered generation. They request a
+fingerprint through `core.AIRequestFingerprinter` when available. They do
+not store streamed synthesis answers. For streaming chains, use
+[`ai.StreamRequestFingerprinter`](#implement-semantic-fingerprinting) to check
+the streaming policy and route. Neither method may perform network I/O or
+acquire credentials.
 
 If an identity cannot be guaranteed stable, return `stable=false`. Callers must
 bypass both reads and writes; serving an answer under an uncertain identity is
@@ -3432,8 +3468,10 @@ provider adjustment is acceptable.
 
 ### Issue 6: The Endpoint Resolver Runs Twice
 
-**Cause:** A cache asks for a fingerprint before lookup, then the actual call
-resolves the endpoint again after a miss.
+**Cause:** A cache can request a fingerprint before lookup, then resolve the
+endpoint again on a miss. A chain also checks each entry before dispatch,
+even when streaming. The selected provider resolves the endpoint again when
+it prepares the actual request.
 
 **Fix:** Keep resolvers deterministic, local, and side-effect-free. Move token
 acquisition and remote discovery out of the resolver.
@@ -3548,7 +3586,7 @@ Before registering or shipping a provider:
 - make HTTP request bodies replayable before using the retry helper
 - document every supported patch path and its expected JSON value type
 - reject integration hooks that the provider transport cannot honor
-- test sync/stream parity and caller isolation
+- test each operation against its own preflight and verify caller isolation
 - test protected fields, selector boundaries, and validation failures
 - test credential rotation, rejection observation, and route identity
 - contract-test every hosted endpoint's exact body, authentication header,

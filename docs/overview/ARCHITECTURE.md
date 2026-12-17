@@ -481,17 +481,21 @@ Benefits of This Architecture:
 
 The current provider boundary has two additive capability levels. Legacy
 clients implement `core.AIClient`; request-aware clients also implement
-`core.AIRequestClient` and optionally `core.StreamingAIRequestClient` and
-`core.AIRequestFingerprinter`. High-level modules dispatch through
+`core.AIRequestClient` and optionally `core.StreamingAIRequestClient`.
+The optional fingerprint interfaces are `core.AIRequestFingerprinter` for
+buffered generation and [`ai.StreamRequestFingerprinter`](../building/CUSTOM_AI_PROVIDER_GUIDE.md#implement-semantic-fingerprinting)
+for streaming chains. High-level modules dispatch through
 `core.GenerateAI` and `core.StreamAI`, so they never need to import provider
 packages and never silently discard presence-aware intent.
 
-Below that boundary, the shared request-policy engine applies provider
-compatibility rules, application rules, middleware, and per-request patches to
-a provider-local logical draft. Dynamic credentials and endpoint routing are
-attached after semantic policy, at the transport boundary, and excluded from
-reports, fingerprints, logs, and traces. OpenAI-compatible adapters can reuse
-the `openaiwire` codec; SDK-native providers use their own draft translation.
+The adapter resolves the model and route for the requested operation. The
+shared request-policy engine then applies provider compatibility rules,
+application rules, middleware, and per-request patches to the provider's
+draft. A stable, non-secret route identifier can contribute to the fingerprint.
+Credentials and sensitive endpoint details stay out of reports, fingerprints,
+logs, and traces. The transport obtains dynamic credentials for each attempt.
+OpenAI-compatible adapters can reuse the `openaiwire` codec. SDK-native
+providers translate their own drafts.
 
 `ai.NewChain` composes independently configured provider entries and
 caller-owned clients for heterogeneous failover. Stable, secret-free policy and

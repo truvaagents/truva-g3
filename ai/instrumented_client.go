@@ -248,7 +248,6 @@ func (c *InstrumentedAIClient) Stream(
 	}()
 
 	result, err = core.StreamAI(ctx, c.wrapped, request, callback)
-	c.attachLegacyFingerprint(ctx, request, result)
 	c.recordResult(ctx, started, request, result, err)
 	return result, err
 }
@@ -276,6 +275,11 @@ func (c *InstrumentedAIClient) RequestFingerprint(
 		return legacyClientRequestFingerprint(c.wrapped, request)
 	}
 	return fingerprinter.RequestFingerprint(ctx, request)
+}
+
+// StreamRequestFingerprint delegates without recording a logical call.
+func (c *InstrumentedAIClient) StreamRequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
+	return streamRequestFingerprint(ctx, c.wrapped, request)
 }
 
 func legacyClientRequestFingerprint(

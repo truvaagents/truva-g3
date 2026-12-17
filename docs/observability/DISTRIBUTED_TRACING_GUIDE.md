@@ -2830,6 +2830,19 @@ When properly configured, the AI module emits these spans:
 | `ai.request.rejected` (event) | AI dispatch rejected before a provider call | `request_id` first, purpose, and bounded rejection reason such as `prompt_assembly`; prompt bodies and raw error text are excluded |
 | `ai.http_attempt` | Each wire attempt; decode-aware adapters include response consumption | `ai.attempt`, `ai.max_retries`, `ai.is_retry`, `ai.attempt_status`, `ai.attempt_duration_ms`, real `http.status_code`; decode-aware failures add `ai.semantic_status_code`, `ai.retryable`, `ai.error_type`. Available usage is `ai.attempt_usage_available` and `ai.attempt_{prompt,completion,total}_tokens`, not additional logical token counters |
 
+For a successful streaming chain, find the `ai.request.prepared` event
+with `ai.request.operation=stream`. When `ai.request.policy_stable=true`,
+the event includes `ai.request.policy_fingerprint` for the entire ordered
+chain. The provider's `ai.stream` span describes a single entry, so its
+fingerprint can differ even in a one-entry chain.
+
+If the provider span reports a stable fingerprint but the event shows
+`ai.request.policy_stable=false`, check that every entry and wrapper supports
+[streaming preflight](../building/CUSTOM_AI_PROVIDER_GUIDE.md#implement-semantic-fingerprinting)
+and returns a stable identity. Also check whether the selected entry's route
+or policy changed between preflight and execution. Stability alone does not
+indicate a cache hit.
+
 For decoded attempts, `ai.attempt_duration_ms` includes response consumption and
 body closure. On success it matches the successful attempt's `duration_ms` in
 the `ai_http_success` Debug log or `ai_request_recovery` Info log; it does not

@@ -367,10 +367,15 @@ overrides are:
 
 | Framework selection | Built-in OpenRouter model | Environment override |
 |---|---|---|
-| `default` or an unspecified model | `deepseek/deepseek-v4.1-flash` | `TRUVAG3_OPENROUTER_MODEL_DEFAULT` |
+| `default` or an unspecified model | `deepseek/deepseek-v4.1-flash-1214` | `TRUVAG3_OPENROUTER_MODEL_DEFAULT` |
 | `smart` | `z-ai/glm-5.3` | `TRUVAG3_OPENROUTER_MODEL_SMART` |
 | `fast` | `openai/gpt-6-luna` | `TRUVAG3_OPENROUTER_MODEL_FAST` |
 | `code` | `openrouter/pareto-code` | `TRUVAG3_OPENROUTER_MODEL_CODE` |
+
+Leave `TRUVAG3_OPENROUTER_MODEL_DEFAULT` unset to use the framework default,
+[DeepSeek V4.1 Flash 1214](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214).
+To keep the previous model, set
+`TRUVAG3_OPENROUTER_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash`.
 
 Set only the aliases you want to change. For example, this `.env` pins GPT as
 the application default, uses Kimi K3 for `smart` and `code`, and uses Gemini
@@ -460,6 +465,7 @@ portable options. The current exact OpenRouter rows are:
 
 | Exact model ID | JSON object | JSON schema | Portable reasoning |
 |---|---|---|---|
+| `deepseek/deepseek-v4.1-flash-1214` | Yes | Not declared | Not declared |
 | `deepseek/deepseek-v4.1-flash` | Yes | Not declared | Not declared |
 | `z-ai/glm-5.3-flash` | Yes | Not declared | Not declared |
 | `z-ai/glm-5.3` | Yes | Not declared | Not declared |
@@ -560,7 +566,7 @@ No code changes needed. The proxy gets all Groq traffic for logging/monitoring.
 
 Every AI provider has different model names:
 
-- OpenAI: `gpt-6.1-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`
+- OpenAI: `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`
 - Anthropic: `claude-sonnet-5`, `claude-opus-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`
 - Gemini: `gemini-4-neon`, `gemini-3.5-flash-lite`, `gemini-3.1-pro-preview`
 - Groq: `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`
@@ -624,7 +630,7 @@ client, _ := ai.NewClient(
 
 | Alias | Purpose | OpenAI | Anthropic | OpenRouter | Gemini | Groq | DeepSeek | Together |
 |-------|---------|--------|-----------|------------|--------|------|----------|----------|
-| `default` | General catalog choice | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-4-neon` | `openai/gpt-oss-120b` | `deepseek-chat` | `deepseek-ai/DeepSeek-V4-Flash-0731` |
+| `default` | General catalog choice | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash-1214` | `gemini-4-neon` | `openai/gpt-oss-120b` | `deepseek-chat` | `deepseek-ai/DeepSeek-V4-Flash-0731` |
 | `fast` | Latency-oriented catalog choice | `gpt-6-luna` | `claude-haiku-5-5` | `openai/gpt-6-luna` | `gemini-3.5-flash-lite` | `llama-3.1-8b-instant` | `deepseek-chat` | `google/gemma-4-31B-it` |
 | `smart` | Reasoning-oriented catalog choice | `gpt-5.6-sol` | `claude-opus-5-5` | `z-ai/glm-5.3` | `gemini-3.1-pro-preview` | `openai/gpt-oss-120b` | `deepseek-reasoner` | `moonshotai/Kimi-K3` |
 | `premium` | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5-2` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ |
@@ -1685,19 +1691,37 @@ codecs, retry-body requirements, and semantic cache fingerprints.
 | Project default | Unset or `auto` | Chat Completions |
 | Standard | `default` | Chat Completions |
 | Fast | `fast` or `priority` | Chat Completions on supported models |
-| Flex | `flex` | Chat Completions on supported models. GPT-6.2 rejects Flex. |
+| Flex | `flex` | Chat Completions on supported models. The adapter rejects Flex for GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra. |
 | Scale | `scale` | Passed through to Chat Completions. Availability depends on the OpenAI project. |
 | Ultrafast | `ultrafast` | HTTP Responses on GPT-6.2 Sol/Astra, GPT-6.1 Sol, and GPT-6 Astra |
 
-Set a deployment default in `.env`, then recreate the client or roll out the
-agent to apply it.
+Choose one of the following configurations for `.env`. Recreate the client or
+roll out the agent after changing the settings.
+
+**GPT-6.3 Astra on Standard or Fast**
+
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+uses Chat Completions. Leave sampling controls unset. If you are switching
+from Ultrafast, change the tier and the model together.
+
+```dotenv
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.3-astra
+TRUVAG3_OPENAI_SERVICE_TIER=default
+```
+
+For Fast processing, change the tier to `fast`. This setting applies to
+all native OpenAI calls. The `fast` model alias selects a model independently.
+
+**GPT-6.2 Sol on Ultrafast**
 
 ```dotenv
 TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.2-sol
 TRUVAG3_OPENAI_REASONING_EFFORT=low
-TRUVAG3_OPENAI_SERVICE_TIER=default
-# To request Fast or Ultrafast, replace the tier above with fast or ultrafast.
+TRUVAG3_OPENAI_SERVICE_TIER=ultrafast
 ```
+
+Check every model used by the client, including models selected by other
+aliases. Each must support Ultrafast.
 
 **Select Ultrafast in code**
 
@@ -2516,22 +2540,23 @@ OpenAI reasoning profiles (GPT-5, GPT-6, o1, o3 and o4) require model-specific
 translation:
 
 1. **Completion budget** — Chat Completions uses `max_completion_tokens`. Ultrafast uses `max_output_tokens`.
-2. **Sampling controls** — Active/default reasoning restricts sampling. Original GPT-6 Sol, GPT-6 Luna and GPT-6.1 Terra support `none`. GPT-6 Astra, GPT-6.1 Sol and both GPT-6.2 models require active effort when supplied. OpenRouter has separate Luna/Sol rules.
+2. **Sampling controls** — Active reasoning restricts sampling, including when the model enables it by default. GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `reasoning_effort=none`. GPT-6 Astra, GPT-6.1 Sol, both GPT-6.2 models, and GPT-6.3 Astra reject `none`. OpenRouter has separate rules for Luna and Sol.
 3. **Reasoning consumption** — Internal reasoning can consume the completion budget. Available provider-reported reasoning is returned separately as `ReasoningContent`; it is not automatically substituted for final answer text.
 
 The adapter selects the wire profile and validates supported controls. On a
 scaling profile, the token multiplier reserves additional budget when the
 effective effort is nonempty and not `none`, including an inherited client/chain
-effort. Reviewed exact native GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra and routed
-Luna/Sol also receive headroom with absent effort because their defaults reason;
-the adapter does not inject effort. Unknown defaults, explicit omission, `none`
-and native-extra-only reasoning do not multiply it. This is a budget
-allocation, not a guarantee of visible answer length or provider acceptance.
+effort. For the [exact models with active reasoning by default](../reference/LIMITS_CHEATSHEET.md#llm-token-limits),
+the adapter also reserves extra tokens when effort is unset. It leaves the
+effort field out of the request. The original budget applies when the model
+default is unknown, the caller explicitly omits effort or sets it to `none`,
+or reasoning is configured only through provider extras.
 
 The shared `openaiwire.IsReasoningModel` helper now recognizes names exactly at
-the GPT-6 family boundary (`gpt-6` or `gpt-6-*`) plus the reviewed GPT-6.1 and GPT-6.2 families and their
-hyphen-suffixed variants/snapshots. Matching is case-insensitive; unrelated `gpt-6.1-*`,
-`gpt-6.10-*`, `gpt-60` and `vendor/gpt-6-sol` do not match. Direct Azure adapters
+the GPT-6 family boundary (`gpt-6` or `gpt-6-*`). It also recognizes GPT-6.1
+Sol and Terra, GPT-6.2 Sol and Astra, GPT-6.3 Astra, and their hyphen-suffixed
+variants. Matching ignores case. Names such as `gpt-6.3-sol`, `gpt-6.10-sol`,
+`gpt-60`, and `vendor/gpt-6-sol` do not match. Direct Azure adapters
 use it on the resolved **semantic model**. Azure v1 selects its reasoning
 completion/sampling profile; Azure
 classic rejects reasoning-model requests because it has no verified reasoning

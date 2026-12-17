@@ -692,7 +692,7 @@ sharing the wrong `OPENAI_API_KEY` or base URL.
 
 For OpenRouter, the minimal environment is `OPENROUTER_API_KEY=...`; the
 default URL is `https://openrouter.ai/api/v1`. Its built-in `default` alias uses
-`deepseek/deepseek-v4.1-flash`, `smart` uses `z-ai/glm-5.3`, `fast` uses
+`deepseek/deepseek-v4.1-flash-1214`, `smart` uses `z-ai/glm-5.3`, `fast` uses
 `openai/gpt-6-luna`, and `code` uses `openrouter/pareto-code`. Override the
 aliases independently when deterministic or task-specific model selection
 matters:
@@ -1119,7 +1119,7 @@ overrides were removed after the check.
 
 | Alias | Purpose | OpenAI | Anthropic | OpenRouter | Gemini | DeepSeek | Groq | Together | xAI | Qwen |
 |-------|---------|--------|-----------|------------|--------|----------|------|----------|-----|------|
-| **`default`** | General use, balanced | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash` | `gemini-4-neon` | `deepseek-chat` | `openai/gpt-oss-120b` | `deepseek-ai/DeepSeek-V4-Flash-0731` | `grok-3-beta` | `qwen-plus` |
+| **`default`** | General use, balanced | `gpt-6.1-sol` | `claude-sonnet-5` | `deepseek/deepseek-v4.1-flash-1214` | `gemini-4-neon` | `deepseek-chat` | `openai/gpt-oss-120b` | `deepseek-ai/DeepSeek-V4-Flash-0731` | `grok-3-beta` | `qwen-plus` |
 | **`fast`** | Latency-oriented catalog choice | `gpt-6-luna` | `claude-haiku-5-5` | `openai/gpt-6-luna` | `gemini-3.5-flash-lite` | `deepseek-chat` | `llama-3.1-8b-instant` | `google/gemma-4-31B-it` | `grok-2` | `qwen-turbo` |
 | **`smart`** | Reasoning-oriented catalog choice | `gpt-5.6-sol` | `claude-opus-5-5` | `z-ai/glm-5.3` | `gemini-3.1-pro-preview` | `deepseek-reasoner` | `openai/gpt-oss-120b` | `moonshotai/Kimi-K3` | `grok-3-beta` | `qwen-max` |
 | **`premium`** | Highest-tier catalog choice | `gpt-5.6-sol` | `claude-fable-5-2` | _(N/A)_ | `gemini-3.1-pro-preview` | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ | _(N/A)_ |
@@ -1268,9 +1268,20 @@ response, _ := client.GenerateResponse(
 
 ### GPT-6 Family Support
 
-Native OpenAI supports `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.1-terra`
-for buffered and streaming text and JSON. For Ultrafast on GPT-6.2 Sol,
-import `ai/providers/openai` and use:
+The native OpenAI adapter supports [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+for buffered and streaming text and JSON. Select it with
+`ai.WithModel("gpt-6.3-astra")` or set `TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.3-astra`.
+The built-in OpenAI default remains `gpt-6.1-sol`.
+
+Use Standard or Fast processing and leave sampling controls unset. The
+adapter rejects Flex and Ultrafast for GPT-6.3 Astra. You can leave reasoning
+effort unset or choose `low`, `medium`, `high`, `xhigh`, or `max`. Check
+inherited settings too, since this model rejects `reasoning_effort=none`.
+
+The adapter also supports `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.1-terra`.
+The following fragment selects **GPT-6.2 Sol on Ultrafast**. It assumes
+you imported `github.com/truvaagents/truva-g3/ai` and registered the provider
+with a blank import of `github.com/truvaagents/truva-g3/ai/providers/openai`.
 
 ```go
 client, err := ai.NewRequestClient(
@@ -1328,23 +1339,18 @@ ceiling enforced by the framework. Validation reads the final post-policy object
 so application patches can remove conflicting controls. The guard's cache
 identity is `openrouter-sol-6.1-v3`. See [OpenRouter's reasoning controls](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens).
 
-`WithReasoningTokenMultiplier(1)` keeps the configured output budget exact on
-both native and OpenRouter calls. The default is 3× when a supported effective
-effort is active, including reviewed model-default reasoning on the exact native
-GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra and routed Luna/Sol IDs. This default-aware
-headroom does not inject an effort field. Explicit `none`, reasoning omission,
-and native-extra-only reasoning retain exact budgets; unknown models/snapshots
-and Azure defaults are not inferred. Reviewed exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra, GPT-6.2 Sol/Astra, and routed GPT-5.6 Luna/GPT-6 Luna/GPT-6.1 Sol,
-are bounded to 128,000 output tokens. The GPT-5.6 rows add capacity only, not
-default-reasoning inference. Headroom is bounded before Compatible/Strict policy;
-that policy still governs over-cap caller base budgets. Unknown models/variants are not capped by this
-table. A ceiling is not a guarantee of route availability or remaining context.
-OpenAI's general `default` alias now selects `gpt-6.1-sol`; this affects planning,
-synthesis and other calls that inherit it, not just planning. Separately, `fast`
-now selects `gpt-6-luna` for OpenAI and `openai/gpt-6-luna` for OpenRouter.
-Other aliases are unchanged. Select a concrete ID or map an application alias
-with `TRUVAG3_OPENAI_MODEL_<ALIAS>` / `TRUVAG3_OPENROUTER_MODEL_<ALIAS>`.
+By default, the adapter triples the output budget for supported models with
+active reasoning. Use `ai.WithReasoningTokenMultiplier(1)` to keep the
+configured budget unchanged on native OpenAI and OpenRouter calls. See
+[GPT-6 token budgets](#gpt-6-token-budgets) for model limits and the effect
+of leaving effort unset.
+
+OpenAI's `default` alias selects `gpt-6.1-sol` for every call that inherits
+it, including planning and synthesis. The `fast` alias selects `gpt-6-luna`
+for OpenAI and `openai/gpt-6-luna` for OpenRouter.
+The OpenRouter `default` alias selects `deepseek/deepseek-v4.1-flash-1214`.
+Select a concrete ID or override an alias with `TRUVAG3_OPENAI_MODEL_<ALIAS>`
+or `TRUVAG3_OPENROUTER_MODEL_<ALIAS>`.
 Existing non-empty overrides remain authoritative, including a pin to Terra.
 Azure resolvers using the shared OpenAI catalog also receive the new semantic
 default and must map it to a suitable deployment or pin their previous model.
@@ -1440,17 +1446,26 @@ those routes.
 
 #### GPT-6 Token Budgets
 
-With effective nonempty reasoning effort other than `none` (including a client
-or chain default), the native adapter applies the configured multiplier,
-now **3 by default**: `WithMaxTokens(30000)` becomes
-`max_completion_tokens: 90000`. The same multiplier applies to `low` through
-`max`, and to absent effort on the reviewed default-active IDs below. Explicit
-`none`, reasoning omission and native-extra-only controls keep the original budget. Exact native
-Astra/Sol/Luna, GPT-6.1 Sol/Terra and GPT-6.2 Sol/Astra, plus exact routed GPT-6 Luna/GPT-6.1 Sol, have a
-reviewed 128,000-token ceiling. Capacity-only rows also cover native `gpt-5.6-sol`
-(the `smart`/`code`/`premium` aliases) and routed `openai/gpt-5.6-luna`; absent
-effort does not gain new scaling for those two entries. Added headroom is bounded
-in both modes: base 50,000 × 3 becomes 128,000, including in Strict mode.
+The default multiplier is **3** for active reasoning, including effort
+inherited from a client or chain. For example, `ai.WithMaxTokens(30000)`
+sets `max_completion_tokens` to 90,000 on Chat Completions.
+
+When effort is unset and there is no inherited value, the adapter still
+reserves extra tokens for the models below. It leaves the effort field out
+of the request. Explicit omission with `core.OmitAIParameter[string]()`,
+`none` where supported, and reasoning set only through provider extras keep
+the original budget.
+
+| Provider | Models with active reasoning by default |
+|---|---|
+| Native OpenAI | GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and Terra, GPT-6.2 Sol and Astra, and GPT-6.3 Astra |
+| OpenRouter | `openai/gpt-6-luna` and `openai/gpt-6.1-sol` |
+
+The adapter enforces a **128,000-token ceiling** for these exact models.
+The same ceiling applies to native `gpt-5.6-sol` and routed
+`openai/gpt-5.6-luna`, which receive no extra tokens when effort is unset.
+Both policy modes cap the extra allowance. For example, 50,000 × 3 yields
+128,000 tokens, including in Strict mode.
 For over-cap base budgets, Compatible policy clamps with a built-in adjustment;
 Strict rejects an unacknowledged explicit change. Application patches remain
 subject to final capacity validation. The adapter has no reviewed ceiling for
@@ -1504,6 +1519,12 @@ additional option. See the [Chat Completions reference](https://developers.opena
 and [prompt-caching guide](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 #### GPT-6 Verification Scope
+
+On December 16, 2026, the [travel agent](../examples/travel-chat-agent/README.md#ai-provider-settings)
+used native GPT-6.3 Astra on Standard for planning, a country lookup through
+the framework, and streaming synthesis. The streaming fingerprint in the
+execution registry matched the final chain report in Jaeger. Fast processing
+was checked with a mock HTTP transport.
 
 Live Kind smoke verification on 2026-09-26 used one fresh travel-agent query
 per model: "What currency is used in Japan? Give its name and three-letter code
@@ -2376,6 +2397,15 @@ _, err := client.StreamResponse(ctx, prompt, options, func(chunk core.StreamChun
 
 A callback error is a caller-controlled stop, not a provider outage, and does
 not trigger chain failover.
+
+To check a stream's policy fingerprint, call `client.StreamRequestFingerprint`
+before `client.Stream` with the same request. On success, compare the returned
+fingerprint with `result.RequestReport.Fingerprint` when the report is
+present and stable. Buffered generation uses `client.RequestFingerprint`.
+If any entry cannot verify its streaming policy or the successful entry's
+report differs from preflight, the chain reports `Stable=false`. Streaming
+can still succeed. See [Implement Semantic Fingerprinting](../docs/building/CUSTOM_AI_PROVIDER_GUIDE.md#implement-semantic-fingerprinting)
+for custom clients and wrappers.
 
 ### Streaming with Custom Options
 
