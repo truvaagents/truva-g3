@@ -562,7 +562,7 @@ framework.Run(ctx)  // Initializes, connects to Redis, registers, starts server
 ## 4. Quick Start: Your First Components
 
 ### Prerequisites
-- Go 1.27.4 or later for the current framework source. The v0.6.2 release
+- Go 1.27.5 or later for the current framework source. The v0.6.2 release
   declares a Go 1.27.3 minimum.
 - Basic Go knowledge (packages, functions, structs)
 - Redis (optional, for discovery between components)

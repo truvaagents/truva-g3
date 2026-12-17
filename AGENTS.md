@@ -65,7 +65,7 @@ before considering the change done: `go vet`, `go build ./...`, `go test ./...`,
 `goimports`, `golangci-lint run`, `gosec`, `govulncheck`. Partial passes are not
 acceptable. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The source workspace (`go.work`) requires **Go 1.27.4 or higher**.
+The source workspace (`go.work`) requires **Go 1.27.5 or higher**.
 
 ## Post-implementation architecture and guide review
 

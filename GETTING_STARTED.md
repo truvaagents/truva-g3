@@ -54,13 +54,13 @@ before enabling skills in your own agent.
 
 ### Required Software
 
-> The source workspace requires **Go 1.27.4 or later**. With automatic
+> The source workspace requires **Go 1.27.5 or later**. With automatic
 > toolchain selection enabled, Go can download the required version on the
 > first build. Otherwise, install a compatible version directly.
 
 **macOS:**
 ```bash
-# Go (needs ≥1.27.4 to build the workspace)
+# Go (needs ≥1.27.5 to build the workspace)
 brew install go
 go version
 
@@ -158,7 +158,7 @@ KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster
 ### Verify Your Setup
 
 ```bash
-go version          # Run in the repository to check the selected toolchain (1.27.4 or later)
+go version          # Run in the repository to check the selected toolchain (1.27.5 or later)
 docker --version    # Should show Docker version (or: podman --version)
 kind --version      # Should show Kind version
 kubectl version --client

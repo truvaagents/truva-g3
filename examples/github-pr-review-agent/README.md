@@ -46,7 +46,7 @@ deploy the review services into that existing cluster.
 | --- | --- |
 | Docker or Podman, Kind and kubectl | Build images and run the local Kubernetes deployments |
 | Bash, curl and jq | Run setup and verification commands |
-| Go 1.27.4 or newer | Local builds and checks of the review agents |
+| Go 1.27.5 or newer | Local builds and checks of the review agents |
 | AI provider credential in each agent | Run the PR, security and dependency investigations |
 | GitHub credential in the repository tool | Read authorized repositories and publish permitted reviews |
 
@@ -524,8 +524,8 @@ release and are not represented as independently verified.
 
 ### Deployment modes and readiness
 
-Use Go 1.27.4 or newer for this example's build and vulnerability checks. Both
-container build paths use Go 1.27.4. After changing source, use `./setup.sh rebuild`;
+Use Go 1.27.5 or newer for this example's build and vulnerability checks. Both
+container build paths use Go 1.27.5. After changing source, use `./setup.sh rebuild`;
 a configuration-only change uses `./setup.sh rollout`.
 
 `./setup.sh deploy-split` retains separate API and worker deployments; embedded

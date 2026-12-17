@@ -77,7 +77,7 @@ control plane isn't an option.
 
 ## What you need
 
-- **Go 1.27.4 or later for the source workspace**, as declared in `go.work`
+- **Go 1.27.5 or later for the source workspace**, as declared in `go.work`
 - **Docker** (or [Podman](https://podman.io/) as a drop-in)
 - **Kind + kubectl** — for the local Kubernetes cluster
 - **One AI provider API key** — OpenAI, Anthropic, OpenRouter, Gemini, Groq, and other compatible providers are supported

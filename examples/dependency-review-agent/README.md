@@ -31,7 +31,7 @@ cloning and shared Kind infrastructure.
 | Requirement | Purpose |
 | --- | --- |
 | Docker or Podman, Kind, kubectl, Bash, curl and jq | Local deployment and checks |
-| Go 1.27.4 or newer | Local builds |
+| Go 1.27.5 or newer | Local builds |
 | AI provider key in this agent's `.env` | Planning and synthesis |
 | Repository and advisory tools | Pinned source and upstream advisory evidence |
 
