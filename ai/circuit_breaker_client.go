@@ -214,6 +214,11 @@ func (client *circuitBreakerAIClient) RequestFingerprint(
 	return legacyClientRequestFingerprint(client.wrapped, request)
 }
 
+// StreamRequestFingerprint delegates without executing the circuit breaker.
+func (client *circuitBreakerAIClient) StreamRequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
+	return streamRequestFingerprint(ctx, client.wrapped, request)
+}
+
 func (client *circuitBreakerAIClient) SetLogger(logger core.Logger) {
 	if configurable, ok := client.wrapped.(interface{ SetLogger(core.Logger) }); ok {
 		configurable.SetLogger(logger)

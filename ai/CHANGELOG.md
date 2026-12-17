@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- OpenRouter now uses `deepseek/deepseek-v4.1-flash-1214` by default.
+  Both this model and the previous Flash model support JSON objects.
+  To keep the previous model, set
+  `TRUVAG3_OPENROUTER_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash`.
+- Native OpenAI now supports `gpt-6.3-astra` for buffered and streaming text
+  and JSON on Standard and Fast. The OpenAI default remains `gpt-6.1-sol`.
+  See [GPT-6 family support](README.md#gpt-6-family-support) for effort and tier settings.
+- Fixed a bug that caused streaming chains to discard stable policy
+  fingerprints. Custom clients and wrappers can implement
+  `ai.StreamRequestFingerprinter`. If any entry lacks this method, streaming
+  still works and the chain reports `Stable=false`. Buffered cache keys are
+  unchanged.
+
 ## v0.7.0
 
 Requires Go 1.27.4 or newer. See the [root changelog](../CHANGELOG.md)

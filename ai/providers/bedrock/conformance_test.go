@@ -90,6 +90,10 @@ func (client *bedrockFallbackClient) RequestFingerprint(
 	return client.fingerprint, client.fingerprint != ""
 }
 
+func (client *bedrockFallbackClient) StreamRequestFingerprint(context.Context, *core.AIRequest) (string, bool) {
+	return client.fingerprint, client.fingerprint != ""
+}
+
 func (bedrockTestCredentialSource) Credential(context.Context, ai.CredentialRequest) (ai.HeaderCredential, error) {
 	return ai.NewHeaderCredential("Authorization", "secret"), nil
 }
@@ -229,6 +233,10 @@ func TestBedrockImplicitRouteGuardPreservesStableFingerprintsAndFailoverCaching(
 		len(tracing.spans[0].errors) != 1 {
 		t.Fatalf("route guard span = %#v", tracing.spans)
 	}
+	streamEntry, stable := client.StreamRequestFingerprint(t.Context(), request)
+	if !stable || streamEntry == "" || streamEntry == entryFingerprint {
+		t.Fatalf("Bedrock stream fingerprint = %q, stable = %t", streamEntry, stable)
+	}
 	streamResult, err := client.Stream(
 		t.Context(),
 		request,
@@ -242,7 +250,7 @@ func TestBedrockImplicitRouteGuardPreservesStableFingerprintsAndFailoverCaching(
 	}
 	if streamResult == nil || streamResult.RequestReport == nil ||
 		!streamResult.RequestReport.Stable ||
-		streamResult.RequestReport.Fingerprint == "" {
+		streamResult.RequestReport.Fingerprint != streamEntry {
 		t.Fatalf("streaming guarded result report = %#v", streamResult)
 	}
 	if runtime.streamInput != nil {
@@ -316,6 +324,10 @@ func TestBedrockImplicitRouteGuardPreservesStableFingerprintsAndFailoverCaching(
 		t.Fatalf("failed chain attempt span missing: names=%#v", tracing.names)
 	}
 
+	streamChain, stable := chain.StreamRequestFingerprint(t.Context(), request)
+	if !stable || streamChain == "" || streamChain == chainFingerprint {
+		t.Fatalf("stream chain fingerprint = %q, stable = %t", streamChain, stable)
+	}
 	result, err = chain.Stream(
 		t.Context(),
 		request,
@@ -329,8 +341,8 @@ func TestBedrockImplicitRouteGuardPreservesStableFingerprintsAndFailoverCaching(
 	}
 	if result.RequestReport == nil ||
 		!result.RequestReport.Stable ||
-		result.RequestReport.Fingerprint != chainFingerprint {
-		t.Fatalf("chain stream report = %#v, want fingerprint %q", result.RequestReport, chainFingerprint)
+		result.RequestReport.Fingerprint != streamChain {
+		t.Fatalf("chain stream report = %#v, want fingerprint %q", result.RequestReport, streamChain)
 	}
 	streamRouteFailoverFound := false
 	for _, fields := range logger.fields {

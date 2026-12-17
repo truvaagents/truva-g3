@@ -111,7 +111,16 @@ func (client *Client) GenerateResponse(
 // RequestFingerprint returns the stable policy-and-route identity without
 // acquiring credentials or performing transport I/O.
 func (client *Client) RequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
-	invocation, err := client.prepareInvocation(ctx, request, false)
+	return client.requestFingerprint(ctx, request, false)
+}
+
+// StreamRequestFingerprint prepares the same policy and route as Stream without invoking the provider.
+func (client *Client) StreamRequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
+	return client.requestFingerprint(ctx, request, true)
+}
+
+func (client *Client) requestFingerprint(ctx context.Context, request *core.AIRequest, stream bool) (string, bool) {
+	invocation, err := client.prepareInvocation(ctx, request, stream)
 	if err != nil || invocation == nil || invocation.Request == nil || invocation.Request.Report == nil {
 		return "", false
 	}

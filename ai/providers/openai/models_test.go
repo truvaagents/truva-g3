@@ -44,7 +44,7 @@ func TestResolveModel(t *testing.T) {
 		{"together default", "openai.together", "default", "deepseek-ai/DeepSeek-V4-Flash-0731"},
 
 		// OpenRouter - concrete default/smart aliases and router pass-through
-		{"openrouter default", "openai.openrouter", "default", "deepseek/deepseek-v4.1-flash"},
+		{"openrouter default", "openai.openrouter", "default", "deepseek/deepseek-v4.1-flash-1214"},
 		{"openrouter smart", "openai.openrouter", "smart", "z-ai/glm-5.3"},
 		{"openrouter fast", "openai.openrouter", "fast", "openai/gpt-6-luna"},
 		{"openrouter code", "openai.openrouter", "code", "openrouter/pareto-code"},

@@ -14,7 +14,7 @@ import (
 
 func TestModelDefaultReasoningBudgetOnWire(t *testing.T) {
 	for _, provider := range []string{"openai", openRouterProviderAlias} {
-		models := []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"}
+		models := []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.3-astra"}
 		if provider == openRouterProviderAlias {
 			models = []string{"openai/gpt-6-luna", "openai/gpt-6.1-sol"}
 		}

@@ -1,6 +1,6 @@
 # TruvaG3 AI Module Architecture
 
-**Version**: 1.29
+**Version**: 1.30
 **Module**: `github.com/truvaagents/truva-g3/ai`
 **Purpose**: Production-grade AI provider abstraction with multi-provider support
 **Audience**: Framework developers, application developers, operations teams
@@ -111,6 +111,7 @@ per-call legacy service_tier → client extra → TRUVAG3_OPENAI_SERVICE_TIER
 | Ultrafast model set | GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra |
 | Codec selection | Explicit `openaiwire.Config.ResponsesAPI`; Chat Completions codecs may use their own surface version for cache identity |
 | Policy tier changes | Cannot cross the selected API-surface boundary |
+| GPT-6.3 Astra | Uses Chat Completions for Standard and Fast. Rejects Flex and Ultrafast. |
 | GPT-6.2 | Rejects Flex and `message.output_text.logprobs` in the final Responses `include` list |
 | Factory validation | Invalid client tier/effort vocabulary returns `core.ErrInvalidConfiguration`, including chain construction |
 | Environment defaults | Effort and tier are read once at construction; blank values inherit provider defaults |
@@ -168,10 +169,11 @@ conversations require a broader request/result contract. See the
 
 ### Explicit OpenAI-Wire Token Budgets
 
-The native OpenAI adapter recognizes GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.1
-Terra, including their hyphen-suffixed model families. The reviewed exact IDs
-have a 128,000-token output ceiling and active reasoning defaults. GPT-6.2
-requires an active effort when supplied. GPT-6.1 Terra also accepts `none`.
+The native OpenAI adapter recognizes GPT-6.3 Astra, GPT-6.2 Sol and Astra,
+and GPT-6.1 Terra, including variants with a hyphenated suffix. Only the
+exact IDs in the [model budget table](providers/openai/output_budget.go)
+receive the 128,000-token ceiling. All four models use reasoning by default.
+Of these four, only GPT-6.1 Terra accepts `reasoning_effort=none`.
 
 Every `openaiwire.RequestProfile` declares both its token-field spelling and
 its token-budget policy. `TokenBudgetExact` sends the portable maximum
@@ -262,50 +264,47 @@ of the shared catalog, including Azure, resolve the same new default/fast models
 application endpoint resolvers remain responsible for deployment mappings.
 Resolved model identity already participates in request fingerprints, so the
 default change does not require a new global policy version.
+
 The multiplier applies when a call sets or inherits an active reasoning
 effort. Models with reviewed reasoning defaults also receive headroom when
 effort is unset. They include native GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and
-Terra, GPT-6.2 Sol and Astra, and OpenRouter's GPT-6 Luna and GPT-6.1 Sol.
+Terra, GPT-6.2 Sol and Astra, GPT-6.3 Astra, and OpenRouter's GPT-6 Luna and GPT-6.1 Sol.
 In that case the adapter leaves the effort field unset. An explicit `none`,
 an explicit omission, or effort supplied only through native extras keeps the
 original budget. The adapter infers no default effort for other snapshots or Azure.
 
-The default multiplier is three; explicit scaling applies equally to every
-effective active effort, explicit or inherited. The OpenAI-compatible adapter
-enforces reviewed 128,000-token ceilings for exact native GPT-5.6 Sol,
-GPT-6 Astra/Sol/Luna, GPT-6.1 Sol/Terra and GPT-6.2 Sol/Astra IDs, and exact OpenRouter GPT-5.6 Luna,
-GPT-6 Luna/GPT-6.1 Sol IDs. The two GPT-5.6 entries add capacity only, not
-model-default reasoning inference. Added headroom for a valid base is bounded
-in both policy modes: base 50,000 with multiplier 3 becomes 128,000, including
-in Strict mode. For an over-cap caller base, Compatible mode clamps and reports
-a built-in adjustment; Strict rejects an unacknowledged explicit change.
-Final validation also checks
-application patches. Unreviewed variants and other models retain unknown
-capacity; this is not a context-window calculation or endpoint-availability
-guarantee. Applications can select multiplier one through
-`WithReasoningTokenMultiplier(1)` or `WithChainReasoningTokenMultiplier(1)`;
-`AIRequestReport.EffectiveMaxTokens` records the final wire value. This is not
-a visible-output reservation or a spending guarantee. Provider handling of
-over-limit requests has not been live-tested. Cached provider metadata, route-aware
-limits and broader model-default reasoning coverage remain a separate implementation
-slice; this guard deliberately makes no claims for unknown models or endpoint
-eligibility. See the [documented model limits](README.md#gpt-6-token-budgets).
+The default multiplier is three. The adapter enforces a 128,000-token
+ceiling for the exact models listed above, plus native GPT-5.6 Sol and
+OpenRouter GPT-5.6 Luna. The two GPT-5.6 models receive no extra tokens
+when effort is unset.
+
+Both policy modes cap the extra allowance. A base of 50,000 tokens with
+a multiplier of 3 yields 128,000 tokens. If the base itself exceeds the
+ceiling, Compatible mode reduces it and reports the adjustment. Strict
+mode rejects an unacknowledged change to an explicit value. Final validation
+also checks application patches.
+
+Use `WithReasoningTokenMultiplier(1)` or `WithChainReasoningTokenMultiplier(1)`
+to disable scaling. `AIRequestReport.EffectiveMaxTokens` records the final
+value sent to the provider. The adapter does not calculate remaining context,
+reserve visible output, or predict cost. Provider handling of over-limit
+requests has not been tested live. See [GPT-6 token budgets](README.md#gpt-6-token-budgets).
 
 The native provider wraps its codec draft with GPT-6 final validation, after
 application rules, middleware and per-request patches. Its versioned contract
 participates in the policy fingerprint. Developers may repair inherited native
 settings at those seams; they cannot bypass the final provider contract:
 
-- GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and Terra, and GPT-6.2 Astra and Sol
-  accept `low`, `medium`, `high`, `xhigh`, and `max`. GPT-6 Sol, GPT-6 Luna,
-  and GPT-6.1 Terra also accept `none`.
+- GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and Terra, GPT-6.2 Astra and Sol,
+  and GPT-6.3 Astra accept `low`, `medium`, `high`, `xhigh`, and `max`.
+  GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra also accept `none`.
 - Active/default reasoning rejects `temperature`, `top_p`, `logprobs` and
   `top_logprobs`. The existing codec omits inherited default temperature.
   Other incompatible native fields must be removed explicitly by the caller
   or its request policy. Case-variant restricted field names fail closed.
 - GPT-6 Sol and GPT-6 Luna permit Chat Completions tool parameters with
-  `reasoning_effort=none`. GPT-6 Astra, GPT-6.1 Sol and Terra, and GPT-6.2 Astra
-  and Sol require the Responses API for native tools. Framework orchestration
+  `reasoning_effort=none`. This adapter rejects native tool fields for GPT-6 Astra,
+  GPT-6.1 Sol and Terra, GPT-6.2 Astra and Sol, and GPT-6.3 Astra. Framework orchestration
   uses JSON text generation for its plans and manages its own tool lifecycle.
 
 These guards are provider-local. They change no `core` contract, orchestration
@@ -911,18 +910,20 @@ through unchanged. Router models remain capability-conservative unless the
 catalog carries positive, offline-enforced evidence for the requested portable
 feature.
 
-The built-in OpenRouter `default` selects `deepseek/deepseek-v4.1-flash`, and
-`smart` selects `z-ai/glm-5.3`. `fast` remains `openai/gpt-6-luna`; `code` remains
-the `openrouter/pareto-code` router. Nonempty
-`TRUVAG3_OPENROUTER_MODEL_<ALIAS>` overrides and explicit exact model/router
-selections retain precedence. Alias selection does not infer capabilities from
-a model name. The separately reviewed exact `z-ai/glm-5.3` row declares
-JSON-object support only, not JSON-schema or portable reasoning support. Token
-budgets, reasoning controls, privacy constraints, retries and orchestration
-behavior retain their existing contracts.
+The built-in OpenRouter `default` alias selects `deepseek/deepseek-v4.1-flash-1214`.
+The `smart` alias selects `z-ai/glm-5.3`, `fast` selects `openai/gpt-6-luna`,
+and `code` selects the `openrouter/pareto-code` router. Explicit model or
+router selections and nonempty `TRUVAG3_OPENROUTER_MODEL_<ALIAS>` overrides
+retain precedence.
 
-These concrete `default` and `smart` selections can now have stable request
-fingerprints under the existing AI-output-cache rules, as `fast` already does.
+The adapter looks up capabilities by resolved model ID. It declares JSON
+object support for both DeepSeek Flash IDs, including the previous
+`deepseek/deepseek-v4.1-flash`, and for `z-ai/glm-5.3`. It declares no
+portable reasoning or JSON schema support for these three IDs. Token budgets,
+privacy constraints, retries, and orchestration behavior are unchanged.
+
+The built-in `default`, `smart`, and `fast` selections can produce stable
+request fingerprints.
 `code`, explicit router selections and router-valued overrides remain unstable.
 A nonempty native `models` fallback list or another unstable entry prevents
 cache reuse for the whole chain; an alias alone does not guarantee eligibility.
@@ -1561,17 +1562,30 @@ be concurrency-safe; it produces a reusable policy fingerprint only when it
 implements `requestpolicy.StableRequestMiddleware` and explicitly declares
 stable semantics.
 
-Built-in request-capable clients also implement
-`core.AIRequestFingerprinter`. The capability prepares an isolated request and
-returns the same secret-free policy/route identity carried by a successful
-request report, without acquiring credentials or invoking provider transport.
-An unstable middleware, invalid request, unresolved route, or unavailable
-fingerprint returns `stable=false`; AI-output caches must bypass rather than
-reuse an incomplete namespace. The common instrumentation wrapper delegates
-this capability and supplies a stable adapter namespace for faithfully
-representable legacy clients. A chain fingerprint covers every ordered
-failover entry and is stable only when every entry is stable. OpenRouter
-requests are fingerprint-unstable when their resolved model begins with
+The built-in provider adapters can compute a policy and route fingerprint
+before execution. This check is called preflight. Each method prepares an
+isolated request without acquiring credentials or invoking the provider.
+The operation can select different rules or routes, so use the matching
+method for each call.
+
+| Call | Optional interface | Preflight method |
+|---|---|---|
+| `Generate` | `core.AIRequestFingerprinter` | `RequestFingerprint` |
+| `Stream` | `ai.StreamRequestFingerprinter` | `StreamRequestFingerprint` |
+
+Instrumentation and circuit breakers delegate both methods without recording a call. The
+instrumentation wrapper supplies a legacy adapter identity only for buffered
+requests that the legacy client can represent faithfully.
+
+The chain hashes each entry's name and fingerprint in failover order.
+Streaming and buffered calls have separate identities. A successful call
+gets a stable chain fingerprint only if every entry returned a stable
+fingerprint for that operation and the selected entry's report matches its
+preflight value. If any check fails, callers must bypass cache reads and
+writes. An unstable fingerprint alone does not prevent execution.
+See the [streaming regression test](providers/stream_fingerprint_test.go).
+
+OpenRouter requests are fingerprint-unstable when their resolved model begins with
 `openrouter/` or `~`, or when policy leaves a non-empty native `models` fallback
 list. Thus one such OpenRouter entry makes the entire failover chain
 cache-ineligible even when every other entry is a stable concrete
@@ -2340,6 +2354,7 @@ client, _ := ai.NewClient(
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.30 | 2026-12-16 | Added native GPT-6.3 Astra support, changed the OpenRouter default to DeepSeek V4.1 Flash 1214, and separated streaming and buffered fingerprint checks. |
 | 1.29 | 2026-11-23 | Document Gemini and Claude model aliases, reasoning and processing controls, structured output, streaming completion, and cache behavior. |
 | 1.28 | 2026-11-21 | Add native OpenAI GPT-6.2 and GPT-6.1 Terra contracts, processing tiers, and stateless Ultrafast text streaming with separate reasoning summaries and reported tier metadata |
 | 1.27 | 2026-11-03 | Reject ambiguous SDK-reused Bedrock text blocks through the existing decode-error/report path; preserve distinct repeated text and advance the provider-local cache identity to v6 |

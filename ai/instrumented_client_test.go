@@ -1294,6 +1294,23 @@ func TestInstrumentedClient_LogicalErrorIsSecretSafe(t *testing.T) {
 	}
 }
 
+func TestLegacyStreamDoesNotInheritBufferedIdentity(t *testing.T) {
+	client := NewInstrumentedClient(&mockStreamingAIClientForInstr{
+		supportsStream: true, streamResp: &core.AIResponse{Content: "ok"},
+	}, nil)
+	request := core.NewAIRequest("hello", "synthesis")
+	if _, stable := client.RequestFingerprint(t.Context(), request); !stable {
+		t.Fatal("legacy buffered fingerprint unexpectedly unavailable")
+	}
+	if fp, stable := client.StreamRequestFingerprint(t.Context(), request); stable || fp != "" {
+		t.Fatalf("legacy stream preflight = %q, stable=%t", fp, stable)
+	}
+	result, err := client.Stream(t.Context(), request, func(core.StreamChunk) error { return nil })
+	if err != nil || result.RequestReport.Stable || result.RequestReport.Fingerprint != "" {
+		t.Fatalf("legacy stream result = %#v, error = %v", result, err)
+	}
+}
+
 func TestInstrumentedClient_Stream_RequestCapabilityAndNilTelemetrySpan(t *testing.T) {
 	response := &core.AIResponse{
 		Content:  "streamed",

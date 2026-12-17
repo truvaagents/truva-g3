@@ -278,7 +278,16 @@ func (c *Client) preparePolicyRequest(
 // caches. Bedrock routing is captured by the versioned Converse adapter
 // identity; no credentials or SDK calls are made here.
 func (c *Client) RequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
-	prepared, err := c.preparePolicyRequest(ctx, request, false)
+	return c.requestFingerprint(ctx, request, false)
+}
+
+// StreamRequestFingerprint prepares the same policy and route as Stream without invoking the provider.
+func (c *Client) StreamRequestFingerprint(ctx context.Context, request *core.AIRequest) (string, bool) {
+	return c.requestFingerprint(ctx, request, true)
+}
+
+func (c *Client) requestFingerprint(ctx context.Context, request *core.AIRequest, stream bool) (string, bool) {
+	prepared, err := c.preparePolicyRequest(ctx, request, stream)
 	if err != nil || prepared == nil || prepared.Report == nil {
 		return "", false
 	}

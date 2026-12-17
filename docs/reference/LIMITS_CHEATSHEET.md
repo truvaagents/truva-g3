@@ -127,11 +127,12 @@ and [Titan Text Embeddings V2](https://docs.aws.amazon.com/bedrock/latest/usergu
 | Azure OpenAI classic | Ordinary `max_tokens` profile only; reasoning-family requests are rejected because no classic reasoning contract is verified |
 | Stock OpenAI reasoning families | Chat Completions uses `max_completion_tokens`. Ultrafast uses `max_output_tokens`. Both use multiplier 3 for active effective effort or reviewed model-default reasoning |
 | Native GPT-6.2 Sol/Astra | 128,000-token reviewed output ceiling. The adapter rejects Flex and rejects `message.output_text.logprobs` in a Responses `include` list after request policy. |
+| Native GPT-6.3 Astra | The adapter enforces a 128,000-token output ceiling for the exact ID `gpt-6.3-astra`. Use Standard or Fast. The adapter rejects Flex and Ultrafast. |
 | Gemini GenerateContent | Thinking levels and processing tiers depend on the resolved model. Check `FinishReason` before parsing capped JSON output. |
 | Native OpenAI GPT-6 families | Efforts `low`, `medium`, `high`, `xhigh`, `max`. Original GPT-6 Sol, GPT-6 Luna and GPT-6.1 Terra also accept `none`. Active/default reasoning rejects sampling/logprob and native Chat Completions tool controls after policy |
 | Exact OpenRouter `openai/gpt-6-luna` | Built-in temperature removal; Compatible reports adaptation, Strict requires acknowledgement for explicit values. Exact model row declares JSON object/schema and OpenAI-style reasoning |
 | Exact OpenRouter `openai/gpt-6.1-sol` | JSON object/schema and OpenAI-style reasoning; scoped temperature removal with the same Compatible/Strict semantics. Final validation accepts `low`, `medium`, `high`, `xhigh`, `max` or omitted effort; rejects `none`, noncanonical keys and remaining sampling/logprob controls. Supported active effort uses the configured multiplier; native tool restrictions are not copied to this routed contract |
-| Exact OpenRouter DeepSeek V4.1 Flash, GLM 5.3, and GLM 5.3 Flash | The adapter declares JSON object support only. |
+| Exact OpenRouter DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash, GLM 5.3, and GLM 5.3 Flash | The adapter declares JSON object support only. |
 | `openai.ollama` non-reasoning models | Retains `max_tokens` and ordinary sampling; nested reasoning effort is emitted only when effort is set |
 
 Compatible policy mode reports built-in adjustments. Strict mode rejects a
@@ -170,7 +171,7 @@ token budget, and lets the provider choose its effort.
 The adapter enforces a **128,000-token output ceiling** on these exact models:
 
 - Native OpenAI GPT-5.6 Sol, GPT-6 Astra, Sol, and Luna, GPT-6.1 Sol and
-  Terra, and GPT-6.2 Sol and Astra.
+  Terra, GPT-6.2 Sol and Astra, and GPT-6.3 Astra.
 - OpenRouter `openai/gpt-5.6-luna`, `openai/gpt-6-luna`, and `openai/gpt-6.1-sol`.
 
 The GPT-5.6 entries specify a ceiling only. The other listed models also

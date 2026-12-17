@@ -86,7 +86,8 @@ func validatePreparedServiceTier(draft *openaiwire.Draft) error {
 		err = errors.New("select Ultrafast in client or legacy request options before routing")
 	case present:
 		err = validateServiceTierValue(tier)
-		if err == nil && tier == "flex" && openaimodel.IsGPT62(draft.Info().ResolvedModel) {
+		model := draft.Info().ResolvedModel
+		if err == nil && tier == "flex" && (openaimodel.IsGPT62(model) || openaimodel.IsGPT63Astra(model)) {
 			err = &core.AIRequestFeatureError{ClientType: "*openai.Client", Feature: "service_tier.flex"}
 		}
 	}

@@ -42,12 +42,17 @@ func ServiceTier(value string) string {
 // This wire-profile classification does not certify a variant's availability.
 func IsGPT6(model string) bool {
 	return MatchesFamily(model, "gpt-6") || MatchesFamily(model, "gpt-6.1-sol") ||
-		MatchesFamily(model, "gpt-6.1-terra") || IsGPT62(model)
+		MatchesFamily(model, "gpt-6.1-terra") || IsGPT62(model) || IsGPT63Astra(model)
 }
 
 // IsGPT62 identifies the reviewed GPT-6.2 model families.
 func IsGPT62(model string) bool {
 	return MatchesFamily(model, "gpt-6.2-sol") || MatchesFamily(model, "gpt-6.2-astra")
+}
+
+// IsGPT63Astra keeps Astra's tier restrictions separate from GPT-6.2.
+func IsGPT63Astra(model string) bool {
+	return MatchesFamily(model, "gpt-6.3-astra")
 }
 
 // SupportsGPT6NoReasoning identifies GPT-6 variants documented to accept none.

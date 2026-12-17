@@ -12,8 +12,8 @@ import (
 )
 
 // This is provider capability data, not a global budget. Keep unknown models
-// unknown and exact routed IDs separate from native families. Native model
-// docs for GPT-6.1 Terra and GPT-6.2 were reviewed on 2026-11-21. Earlier rows
+// unknown and exact routed IDs separate from native families. GPT-6.3 Astra
+// was reviewed on 2026-12-16, GPT-6.1 Terra and GPT-6.2 on 2026-11-21. Earlier rows
 // use the 2026-10-08 native docs and OpenRouter Luna/Sol endpoint metadata.
 type modelBudgetContract struct {
 	outputLimit              int
@@ -26,7 +26,7 @@ func reviewedModelBudget(provider, model string) modelBudgetContract {
 		case "gpt-5.6-sol":
 			return modelBudgetContract{outputLimit: 128000}
 		case "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
-			"gpt-6.2-sol", "gpt-6.2-astra":
+			"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
 			return modelBudgetContract{outputLimit: 128000, reasoningActiveByDefault: true}
 		}
 	}

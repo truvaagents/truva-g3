@@ -573,7 +573,10 @@ The `.env.example` file contains comprehensive documentation for all options inc
 ### AI Provider Settings
 
 The travel agent tries configured providers in framework priority order.
-Run these commands from `examples/travel-chat-agent` after editing `.env`.
+For an existing deployment, run the command that matches your change from
+`examples/travel-chat-agent`. Use `./setup.sh full-deploy` for a cold start
+or `./setup.sh deploy` to add this agent to an existing cluster with shared
+infrastructure.
 
 ```bash
 # First use of the provider changes in this checkout: build the local modules.
@@ -589,16 +592,59 @@ TRUVAG3_SETUP_AI_PROVIDER=gemini ./setup.sh rollout
 ./setup.sh rollout
 ```
 
-Use `openai` or `anthropic` as the selector for those providers. The selector
-changes which AI credentials are deployed; keep model and tier settings in
-`.env`. If the selector is exported in your shell or set in `.env`, clear it
-before the final rollout.
+To test one provider, set `TRUVAG3_SETUP_AI_PROVIDER` for that command only.
+For example, use `openai`, `openrouter`, `anthropic`, or `gemini`. The selector
+controls which credentials are deployed. Keep model and tier settings in
+`.env`. Before restoring all providers, clear any selector set in your shell
+or `.env` and run `./setup.sh rollout`.
 
 | Provider | Model selection | Effort and processing |
 |---|---|---|
 | OpenAI | The template pins `default` to `gpt-5.6-terra`, `smart` to `gpt-5.6-sol`, and `fast` to `gpt-5.6-luna`. Removing those overrides uses the framework aliases. | `TRUVAG3_OPENAI_REASONING_EFFORT`. Set `TRUVAG3_OPENAI_SERVICE_TIER=default` for Standard, `fast` for Fast, or `ultrafast` for Responses on supported models. |
+| OpenRouter | The framework `default` is `deepseek/deepseek-v4.1-flash-1214`. Override it with `TRUVAG3_OPENROUTER_MODEL_DEFAULT`. | The native OpenAI service tier does not apply. The `smart` and `fast` aliases select separate models. |
 | Anthropic | `default` is `claude-sonnet-5`, `fast` is `claude-haiku-5-5`, `smart`/`code`/`vision` use `claude-opus-5-5`, and `premium` uses `claude-fable-5-2`. Override with `TRUVAG3_ANTHROPIC_MODEL_<ALIAS>`. | The app uses Claude's model effort and speed defaults. A custom client can use `ai.WithReasoningEffort` and `ai.WithExtra("speed", "fast")` on eligible models. |
 | Gemini | `default` is `gemini-4-neon` with paid API access. Set `TRUVAG3_GEMINI_MODEL_DEFAULT=gemini-3.5-flash-lite` to select Flash-Lite. | `TRUVAG3_GEMINI_REASONING_EFFORT` and `TRUVAG3_GEMINI_SERVICE_TIER` (`standard`, `flex`, `priority`). Priority depends on project eligibility and may be served at Standard. |
+
+#### Check the OpenRouter default
+
+Set `OPENROUTER_API_KEY` in `.env` and remove any
+`TRUVAG3_OPENROUTER_MODEL_DEFAULT` override. Use the `openrouter` selector
+to reach DeepSeek through OpenRouter. The `deepseek` selector uses the
+direct DeepSeek API.
+
+```bash
+TRUVAG3_SETUP_AI_PROVIDER=openrouter ./setup.sh rollout
+```
+
+Send a chat request that uses the default model for synthesis. In Jaeger,
+check that `ai.model` on the `ai.stream` span is
+`deepseek/deepseek-v4.1-flash-1214`.
+
+#### Check native GPT-6.3 Astra
+
+Set `OPENAI_API_KEY` and replace the three active model assignments in
+`.env`. Set the tier once. This example uses Standard processing for all
+three aliases, including `fast`. To request Fast processing, change
+`TRUVAG3_OPENAI_SERVICE_TIER` to `fast`. Leave sampling controls unset.
+The adapter rejects Flex and Ultrafast for this model.
+
+```dotenv
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.3-astra
+TRUVAG3_OPENAI_MODEL_SMART=gpt-6.3-astra
+TRUVAG3_OPENAI_MODEL_FAST=gpt-6.3-astra
+TRUVAG3_OPENAI_SERVICE_TIER=default
+```
+
+```bash
+TRUVAG3_SETUP_AI_PROVIDER=openai ./setup.sh rollout
+```
+
+Send a chat request and check for `ai.model=gpt-6.3-astra` on the
+`ai.generate` span for planning and the `ai.stream` span for synthesis.
+After testing, restore your previous `.env` settings and run
+`./setup.sh rollout` without the selector.
+
+#### Check GPT-6.2 Sol on Ultrafast
 
 For an isolated OpenAI Ultrafast smoke test, replace the active assignments for
 these aliases in `.env`. Check any additional phase-specific model overrides
@@ -620,6 +666,8 @@ TRUVAG3_SETUP_AI_PROVIDER=openai ./setup.sh rollout
 
 Use the same OpenAI model pins with `TRUVAG3_OPENAI_SERVICE_TIER=fast` for
 Fast or `default` for Standard. Check the served tier in AI telemetry.
+
+#### Check Gemini 4 Neon on Standard
 
 For a Gemini 4 Neon trial at Standard tier, pin the aliases used by the
 example and its auxiliary calls. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in

@@ -18,7 +18,7 @@ var defaultAliases = map[string]map[string]string{
 	},
 	"openai.openrouter": {
 		"fast": "openai/gpt-6-luna", "smart": "z-ai/glm-5.3",
-		"code": "openrouter/pareto-code", "default": "deepseek/deepseek-v4.1-flash",
+		"code": "openrouter/pareto-code", "default": "deepseek/deepseek-v4.1-flash-1214",
 	},
 	"openai.groq": {
 		"fast": "llama-3.1-8b-instant", "smart": "openai/gpt-oss-120b",

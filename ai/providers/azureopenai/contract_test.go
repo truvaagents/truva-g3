@@ -588,11 +588,16 @@ func TestAzureStreamUsesProfiledBodyAndGracefulCallbackStop(t *testing.T) {
 		ProviderAlias: "azureopenai.v1", APIKey: "key", Model: "gpt-4.1", MaxRetries: 0,
 	}, ai.ProviderIntegrationConfig{EndpointResolver: resolver, HTTPClient: &http.Client{Transport: transport}})
 	stop := errors.New("stop")
-	result, err := client.Stream(t.Context(), core.NewAIRequest("hello", "stream"), func(core.StreamChunk) error {
+	request := core.NewAIRequest("hello", "stream")
+	want, stable := client.StreamRequestFingerprint(t.Context(), request)
+	result, err := client.Stream(t.Context(), request, func(core.StreamChunk) error {
 		return stop
 	})
 	if err != nil || result == nil || result.Response == nil || result.Response.Content != "hello" {
 		t.Fatalf("Stream result=%#v error=%v", result, err)
+	}
+	if !stable || want == "" || result.RequestReport == nil || !result.RequestReport.Stable || result.RequestReport.Fingerprint != want {
+		t.Fatalf("stream preflight = %q, stable=%t, report=%#v", want, stable, result.RequestReport)
 	}
 	body := transport.requests[0].body
 	if body["stream"] != true || body["model"] != "prod-chat" {

@@ -444,10 +444,13 @@ for the registration pattern.
 | `TRUVAG3_OPENAI_SERVICE_TIER` | OpenAI project setting | Native `openai` only. Use `default` for Standard, `fast` or `priority` for Fast, or `ultrafast` with GPT-6.2 Sol/Astra, GPT-6.1 Sol, or GPT-6 Astra. An explicit `ai.WithExtra("service_tier", value)` or legacy request extra takes precedence. |
 | `TRUVAG3_OPENAI_REASONING_EFFORT` | Model default | Default reasoning effort for the native `openai` adapter. `ai.WithReasoningEffort` and per-request intent take precedence. Supported values depend on the model. |
 
-For Standard processing with low effort, set these defaults before creating
-the client.
+For GPT-6.3 Astra, use Standard or Fast. The native adapter rejects Flex,
+Ultrafast, and the reasoning effort `none`. To use Astra as the default
+model with Standard processing and low effort, set these variables before
+creating the client.
 
 ```dotenv
+TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-6.3-astra
 TRUVAG3_OPENAI_REASONING_EFFORT=low
 TRUVAG3_OPENAI_SERVICE_TIER=default
 ```
@@ -503,7 +506,7 @@ environment setting or timeout/default change accompanies this classification.
 | `OPENROUTER_API_KEY` | (none) | **Implemented** | OpenRouter API key; activates `openai.openrouter` auto-detection | [ai/providers/openai/factory.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/openai/factory.go) |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | **Implemented** | OpenRouter API base URL | [ai/providers/openai/factory.go](https://github.com/truvaagents/truva-g3/blob/main/ai/providers/openai/factory.go) |
 
-Built-in aliases are `default=deepseek/deepseek-v4.1-flash`, `smart=z-ai/glm-5.3`,
+Built-in aliases are `default=deepseek/deepseek-v4.1-flash-1214`, `smart=z-ai/glm-5.3`,
 `fast=openai/gpt-6-luna`, and `code=openrouter/pareto-code`. Every alias can
 be overridden independently without code changes:
 

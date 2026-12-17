@@ -17,7 +17,16 @@ import (
 )
 
 func TestGPT6FamilyRequestCompatibility(t *testing.T) {
-	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6-sol-2026-09-01", "gpt-6-astra-2026-09-01", "gpt-6.1-sol", "gpt-6.1-sol-2026-09-29"} {
+	for _, family := range []struct {
+		model            string
+		reasonsByDefault bool
+	}{
+		{"gpt-6-astra", true}, {"gpt-6-sol", true}, {"gpt-6-luna", true},
+		{"gpt-6-sol-2026-09-01", false}, {"gpt-6-astra-2026-09-01", false},
+		{"gpt-6.1-sol", true}, {"gpt-6.1-sol-2026-09-29", false},
+		{"gpt-6.3-astra", true}, {"gpt-6.3-astra-snapshot", false},
+	} {
+		model := family.model
 		t.Run(model, func(t *testing.T) {
 			for _, tc := range []struct {
 				name, effort       string
@@ -34,7 +43,7 @@ func TestGPT6FamilyRequestCompatibility(t *testing.T) {
 				{"explicit-max", "max", 100, 300, false},
 			} {
 				// Exact reviewed IDs reason by default; snapshot defaults remain unknown.
-				if tc.effort == "" && (model == "gpt-6-astra" || model == "gpt-6-sol" || model == "gpt-6-luna" || model == "gpt-6.1-sol") {
+				if tc.effort == "" && family.reasonsByDefault {
 					tc.wireTokens *= 3
 				}
 				t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +89,9 @@ func TestGPT6FamilyRequestCompatibility(t *testing.T) {
 						if !ok || format["type"] != "json_object" {
 							t.Fatal("JSON format lost")
 						}
+						if !tc.wantTemperature && invocation.Request.Report.EffectiveTemperature.Mode != core.AIParameterOmit {
+							t.Fatal("report did not record omitted temperature")
+						}
 						if invocation.Request.Report.EffectiveMaxTokens.Value != tc.wireTokens {
 							t.Fatal("report differs from wire budget")
 						}
@@ -91,13 +103,21 @@ func TestGPT6FamilyRequestCompatibility(t *testing.T) {
 }
 
 func TestGPT6FamilyRecognitionAndProviderScope(t *testing.T) {
-	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", " GPT-6-LUNA ", "gpt-6-sol-2026-09-01", "gpt-6-future-variant", "gpt-6.1-sol", "gpt-6.1-sol-2026-09-29"} {
+	for _, model := range []string{
+		"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", " GPT-6-LUNA ",
+		"gpt-6-sol-2026-09-01", "gpt-6-future-variant", "gpt-6.1-sol", "gpt-6.1-sol-2026-09-29",
+		"gpt-6.3-astra", "gpt-6.3-astra-snapshot",
+	} {
 		caps := providers.LookupModelCapabilities("openai", model)
 		if !IsReasoningModel(model) || caps.ExactModel || caps.ReasoningStyle != "openai" || !caps.SupportsJSONMode || !caps.SupportsJSONSchema {
 			t.Fatalf("missing family capabilities for %q: %+v", model, caps)
 		}
 	}
-	for _, model := range []string{"gpt-60", "gpt-6ish", "vendor/gpt-6-sol", "custom-gpt-6", "gpt-7-sol", "gpt-6.1-solstice", "gpt-6.10-sol", "gpt-6.1-unknown"} {
+	for _, model := range []string{
+		"gpt-60", "gpt-6ish", "vendor/gpt-6-sol", "custom-gpt-6",
+		"gpt-7-sol", "gpt-6.1-solstice", "gpt-6.10-sol", "gpt-6.1-unknown",
+		"gpt-6.3-sol", "gpt-6.30-astra", "gpt-6.3-astral", "openai/gpt-6.3-astra",
+	} {
 		if IsReasoningModel(model) || providers.LookupModelCapabilities("openai", model).ReasoningStyle != "" {
 			t.Fatalf("family recognition leaked to %q", model)
 		}
@@ -110,7 +130,7 @@ func TestGPT6FamilyRecognitionAndProviderScope(t *testing.T) {
 }
 
 func TestGPT6InvalidNativeParametersAndPolicyRecovery(t *testing.T) {
-	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"} {
+	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
 		for _, tc := range []struct {
 			name  string
 			value interface{}
@@ -236,7 +256,7 @@ func (f gpt6Transport) RoundTrip(request *http.Request) (*http.Response, error) 
 }
 
 func TestGPT6PublicClientOverridesAndStreaming(t *testing.T) {
-	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"} {
+	for _, model := range []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.3-astra"} {
 		t.Run(model, func(t *testing.T) {
 			t.Setenv("TRUVAG3_OPENAI_MODEL_DEFAULT", model)
 			var captured map[string]interface{}

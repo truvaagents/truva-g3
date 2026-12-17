@@ -25,6 +25,9 @@ func TestOpenRouterRouterEntryMakesWholeChainFingerprintUnstable(t *testing.T) {
 		if fingerprint, cacheStable := chain.RequestFingerprint(t.Context(), request); cacheStable || fingerprint != "" {
 			t.Fatalf("fingerprint=%q stable=%t", fingerprint, cacheStable)
 		}
+		if fingerprint, stable := chain.StreamRequestFingerprint(t.Context(), request); stable || fingerprint != "" {
+			t.Fatalf("stream fingerprint=%q stable=%t", fingerprint, stable)
+		}
 	}
 
 	stableChain, err := ai.NewChain(ai.ClientEntry("openai", stable))
