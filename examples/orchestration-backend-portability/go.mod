@@ -8,9 +8,9 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/nats-io/nats.go v1.56.0
 	github.com/redis/go-redis/v9 v9.24.1
-	github.com/truvaagents/truva-g3/core v0.6.2
-	github.com/truvaagents/truva-g3/orchestration v0.6.2
-	github.com/truvaagents/truva-g3/telemetry v0.6.2
+	github.com/truvaagents/truva-g3/core v0.7.1
+	github.com/truvaagents/truva-g3/orchestration v0.7.1
+	github.com/truvaagents/truva-g3/telemetry v0.7.1
 )
 
 require (
