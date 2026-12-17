@@ -768,13 +768,20 @@ curl http://localhost:8098/api/v1/tasks/b4bdca9e-85e6-4a26-be68-7d86432b0c62
     "current_step": 2,
     "total_steps": 3,
     "step_name": "completed: weather-tool-v2",
-    "percentage": 75,
+    "percentage": 95,
     "message": "Tool 1/1 completed"
   }
 }
 ```
 
-**Response (Completed):**
+**Completed task**
+
+Check `result.tool_steps` to see how many steps succeeded, failed or were
+skipped. A completed task can include failed steps. `tools_used` lists distinct
+tools that received a call. [HandleQuery](handlers.go) excludes planning and
+synthesis from the counts. The examples show only the tool rows in
+`step_results`.
+
 ```json
 {
   "task_id": "b4bdca9e-85e6-4a26-be68-7d86432b0c62",
@@ -785,9 +792,10 @@ curl http://localhost:8098/api/v1/tasks/b4bdca9e-85e6-4a26-be68-7d86432b0c62
     "total_steps": 3,
     "step_name": "Complete",
     "percentage": 100,
-    "message": "Executed 1 tools successfully"
+    "message": "Tool steps: 1 succeeded, 0 failed, 0 skipped"
   },
   "result": {
+    "tool_steps": {"succeeded": 1, "failed": 0, "skipped": 0},
     "query": "What is the weather in Paris?",
     "response": "The current weather in Paris is characterized by slight snowfall, with a temperature of -0.6C. The humidity level is quite high at 93%, and there is a light wind blowing at a speed of 5.1 km/h.",
     "tools_used": ["weather-tool-v2"],
@@ -838,9 +846,10 @@ curl -X POST http://localhost:8098/api/v1/tasks \
     "total_steps": 5,
     "step_name": "Complete",
     "percentage": 100,
-    "message": "Executed 3 tools successfully"
+    "message": "Tool steps: 3 succeeded, 0 failed, 0 skipped"
   },
   "result": {
+    "tool_steps": {"succeeded": 3, "failed": 0, "skipped": 0},
     "query": "I am planning to visit Tokyo next week...",
     "response": "Based on my research for your Tokyo trip next week: The weather forecast shows temperatures around 8-12C with partly cloudy skies. The current exchange rate is 1 USD = 149.50 JPY. I recommend bringing layers for the variable weather.",
     "tools_used": ["geocoding-tool", "weather-tool-v2", "currency-tool"],

@@ -170,6 +170,16 @@ func (c *SSECallback) SendDone(requestID string, toolsUsed []string, totalDurati
 	if result.Clarification != nil {
 		data["clarification"] = result.Clarification
 	}
+	if coverage, ok := result.Metadata[investigationKey].(*investigationCoverage); ok {
+		if coverage != nil {
+			data["coverage"] = coverage
+			data["outcome"] = "complete"
+			if coverage.incomplete() {
+				data["outcome"] = "partial"
+			}
+		}
+		delete(data, "steps")
+	}
 	c.sendEvent("done", data)
 }
 
@@ -484,6 +494,16 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if option, ok := req.Options[investigationKey]; ok {
+		enabled, valid := option.(bool)
+		if !valid {
+			NewSSECallback(w, flusher).SendError("validation_error", "investigation_report must be a boolean", false)
+			return
+		}
+		if enabled {
+			ctx = withInvestigation(ctx)
+		}
+	}
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	callback := newManagedSSECallback(w, flusher, h.agent.Logger, streamCtx, cancelStream)
 	defer func() {
@@ -581,6 +601,9 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	durationMs := time.Since(startTime).Milliseconds()
 	outcome = "success"
+	if inv := investigation(streamCtx); inv != nil && inv.outcome != "" {
+		outcome = inv.outcome
+	}
 
 	// Add completion span event
 	telemetry.AddSpanEvent(ctx, "stream_completed",
@@ -592,6 +615,6 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"operation":   "chat_stream",
 		"session_id":  sessionID,
 		"duration_ms": durationMs,
-		"status":      "success",
+		"status":      outcome,
 	})
 }

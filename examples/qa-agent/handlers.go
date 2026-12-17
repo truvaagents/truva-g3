@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,7 +26,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "Only POST requests are supported", nil)
+		writeError(ctx, w, http.StatusMethodNotAllowed, "Only POST requests are supported", nil)
 		return
 	}
 
@@ -41,7 +42,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Parse and validate request
 	if r.Body == nil {
-		writeError(w, http.StatusBadRequest, "Request body is required", nil)
+		writeError(ctx, w, http.StatusBadRequest, "Request body is required", nil)
 		return
 	}
 	var raw map[string]interface{}
@@ -51,7 +52,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 			"operation": "query",
 			"error":     err.Error(),
 		})
-		writeError(w, http.StatusBadRequest, "Invalid JSON request body", err)
+		writeError(ctx, w, http.StatusBadRequest, "Invalid JSON request body", err)
 		return
 	}
 
@@ -76,13 +77,13 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if query == "" {
-		writeError(w, http.StatusBadRequest, "query field is required", nil)
+		writeError(ctx, w, http.StatusBadRequest, "query field is required", nil)
 		return
 	}
 
 	// 4. Check orchestrator availability
 	if q.GetOrchestrator() == nil {
-		writeError(w, http.StatusServiceUnavailable, "Orchestrator initializing — please retry in a few seconds", nil)
+		writeError(ctx, w, http.StatusServiceUnavailable, "Orchestrator initializing — please retry in a few seconds", nil)
 		return
 	}
 
@@ -91,7 +92,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 		attribute.String("query", query),
 	)
 
-	result, err := q.ProcessQuery(ctx, query)
+	result, execution, err := q.processQuery(ctx, query)
 	if err != nil {
 		// Check if the error originated from an AI provider (e.g., 400 Bad Request, 429 Rate Limit).
 		// core.ProviderError carries the original HTTP status, provider name, and model —
@@ -109,7 +110,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 			})
 			telemetry.RecordSpanError(ctx, err)
 			telemetry.Counter("qa.requests", "status", "provider_error")
-			writeError(w, pe.StatusCode(), pe.Error(), err)
+			writeError(ctx, w, pe.StatusCode(), pe.Error(), err)
 			return
 		}
 
@@ -120,7 +121,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 		})
 		telemetry.RecordSpanError(ctx, err)
 		telemetry.Counter("qa.requests", "status", "error")
-		writeError(w, http.StatusInternalServerError, "Orchestration failed", err)
+		writeError(ctx, w, http.StatusInternalServerError, "Orchestration failed", err)
 		return
 	}
 
@@ -130,6 +131,7 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 	// 7. Build response
 	response := map[string]interface{}{
 		"success":        true,
+		"workflow":       qaWorkflow(execution),
 		"request_id":     result.RequestID,
 		"request":        query,
 		"response":       result.Response,
@@ -146,11 +148,15 @@ func (q *QAAgent) handleQuery(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Record metrics
+	if !writeJSON(ctx, w, http.StatusOK, response) {
+		telemetry.Counter("qa.requests", "status", "error")
+		q.Logger.ErrorWithContext(ctx, "QA response delivery failed", map[string]any{
+			"operation": "query", "status": "failed", "error_type": "response_write", "request_id": result.RequestID,
+		})
+		return
+	}
 	telemetry.Counter("qa.requests", "status", "success")
 	telemetry.Histogram("qa.request.duration_ms", float64(time.Since(startTime).Milliseconds()), "status", "success")
-
-	writeJSON(w, http.StatusOK, response)
 }
 
 // registerHealthProbes leaves /health available for diagnostics.
@@ -238,7 +244,7 @@ func (q *QAAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if health["status"] == "degraded" {
 		statusCode = http.StatusServiceUnavailable
 	}
-	writeJSON(w, statusCode, health)
+	writeJSON(ctx, w, statusCode, health)
 }
 
 // handleDiscover returns available tools and agents from service discovery.
@@ -247,7 +253,7 @@ func (q *QAAgent) handleDiscover(w http.ResponseWriter, r *http.Request) {
 
 	discovery := q.GetDiscovery()
 	if discovery == nil {
-		writeError(w, http.StatusServiceUnavailable, "Service discovery not configured", nil)
+		writeError(ctx, w, http.StatusServiceUnavailable, "Service discovery not configured", nil)
 		return
 	}
 
@@ -256,7 +262,7 @@ func (q *QAAgent) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		q.Logger.ErrorWithContext(ctx, "Discovery failed", map[string]interface{}{
 			"error": err.Error(),
 		})
-		writeError(w, http.StatusServiceUnavailable, "Discovery failed", err)
+		writeError(ctx, w, http.StatusServiceUnavailable, "Discovery failed", err)
 		return
 	}
 
@@ -285,7 +291,7 @@ func (q *QAAgent) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		"agents": agents,
 	}
 
-	writeJSON(w, http.StatusOK, response)
+	writeJSON(ctx, w, http.StatusOK, response)
 }
 
 // Helper functions
@@ -296,14 +302,18 @@ func setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 }
 
-func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
+func writeJSON(ctx context.Context, w http.ResponseWriter, statusCode int, data interface{}) bool {
 	setCORSHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(data)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		telemetry.RecordSpanError(ctx, err)
+		return false
+	}
+	return true
 }
 
-func writeError(w http.ResponseWriter, statusCode int, message string, err error) {
+func writeError(ctx context.Context, w http.ResponseWriter, statusCode int, message string, err error) {
 	response := map[string]interface{}{
 		"error":   message,
 		"status":  statusCode,
@@ -312,5 +322,5 @@ func writeError(w http.ResponseWriter, statusCode int, message string, err error
 	if err != nil {
 		response["details"] = err.Error()
 	}
-	writeJSON(w, statusCode, response)
+	writeJSON(ctx, w, statusCode, response)
 }

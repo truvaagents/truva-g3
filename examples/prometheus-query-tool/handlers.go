@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -69,6 +70,17 @@ func resolveTimestamp(s string) string {
 	}
 
 	return now.Add(-d).Format(time.RFC3339)
+}
+
+func classifyQueryError(err error) core.UpstreamErrorInfo {
+	var upstream *queryError
+	if errors.As(err, &upstream) && upstream.status == http.StatusUnprocessableEntity {
+		switch upstream.kind {
+		case "timeout", "canceled", "internal", "unavailable":
+			return core.UpstreamErrorInfo{HTTPStatus: http.StatusBadGateway, Category: core.CategoryServiceError, Code: "SERVICE_ERROR", Retryable: true}
+		}
+	}
+	return core.ClassifyUpstreamError(err)
 }
 
 // sendUpstreamError sends a structured error response using ClassifyUpstreamError classification.
@@ -228,7 +240,7 @@ func (p *PrometheusTool) handleQueryMetrics(rw http.ResponseWriter, r *http.Requ
 			"duration_ms": apiDuration.Milliseconds(),
 			"request_id":  upstreamRequestID,
 		})
-		p.sendUpstreamError(rw, "Prometheus API failed: "+err.Error(), core.ClassifyUpstreamError(err))
+		p.sendUpstreamError(rw, "Prometheus API failed: "+err.Error(), classifyQueryError(err))
 		return
 	}
 
@@ -480,7 +492,7 @@ func (p *PrometheusTool) handleQueryRange(rw http.ResponseWriter, r *http.Reques
 			"duration_ms": apiDuration.Milliseconds(),
 			"request_id":  upstreamRequestID,
 		})
-		p.sendUpstreamError(rw, "Prometheus API failed: "+err.Error(), core.ClassifyUpstreamError(err))
+		p.sendUpstreamError(rw, "Prometheus API failed: "+err.Error(), classifyQueryError(err))
 		return
 	}
 

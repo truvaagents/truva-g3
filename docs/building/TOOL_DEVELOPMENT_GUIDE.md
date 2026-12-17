@@ -1821,7 +1821,57 @@ fixtures. If a live check was not run, state that explicitly.
 4. **Log errors with context**: Include relevant identifiers in error logs
 5. **Record errors on spans**: Use `telemetry.RecordSpanError(ctx, err)` for visibility
 
+#### Check what the command actually returned
+
+A command runner can finish its job and return a failed command. Document
+which field the caller must inspect. The [DevOps tool](../../examples/devops-tool/handlers.go)
+returns the command's exit code alongside its output. Its
+[argument validator](../../examples/devops-tool/kubectl_executor.go) checks
+the final argument list. Use `argv` for an argument with spaces.
+
+```json
+{
+  "argv": ["get", "pods", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"],
+  "namespace": "truvag3-examples"
+}
+```
+
+Send this body to `POST /api/capabilities/kubectl_command`. Check
+`data.exit_code == 0` before using the output. The
+[report evaluator](../../examples/devops-chat-agent/investigation_outcome.go)
+applies that check to **typed** reads such as `get_pods`. It excludes generic
+commands because that capability can also change resources.
+
 #### Upstream Error Handling
+
+Distinguish input errors from service failures before choosing a retry
+policy. For example, the [Prometheus client](../../examples/prometheus-query-tool/prometheus_client.go)
+preserves the HTTP status and error type. The
+[query handlers](../../examples/prometheus-query-tool/handlers.go) map a
+duplicate-label execution error (422) to HTTP 400 with `retryable: false`.
+A 422 timeout maps to retryable HTTP 502. The following handler fragment
+adapts the example's `sendUpstreamError` to return the write error. Use
+`encoding/json`, `net/http` and `github.com/truvaagents/truva-g3/core`.
+
+```go
+// Application helper. Call once, after classifying the upstream failure.
+func writeQueryError(rw http.ResponseWriter, message string, info core.UpstreamErrorInfo) error {
+    rw.Header().Set("Content-Type", "application/json")
+    rw.WriteHeader(info.HTTPStatus)
+    return json.NewEncoder(rw).Encode(core.ToolResponse{
+        Success: false,
+        Error: &core.ToolError{
+            Code: info.Code, Message: message,
+            Category: info.Category, Retryable: info.Retryable,
+        },
+    })
+}
+```
+
+When implementing your own response writer, check the encoding error as
+shown in Step 4. Verify the upstream call count as well as the status and
+retry flag. The [query tests](../../examples/prometheus-query-tool/query_error_test.go)
+use a local HTTP server for both instant and range reads.
 
 For a condition your tool has identified as safely correctable, opt in explicitly
 at that condition's handler (not for every 4xx):

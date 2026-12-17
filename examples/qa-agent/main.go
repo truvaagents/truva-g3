@@ -44,7 +44,9 @@ func main() {
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		telemetry.Shutdown(ctx)
+		if err := telemetry.Shutdown(ctx); err != nil {
+			log.Print("QA telemetry shutdown failed")
+		}
 	}()
 
 	// 4. Create agent AFTER telemetry is initialized
@@ -75,7 +77,11 @@ func main() {
 			"error_type": "backend_startup",
 		})
 	} else {
-		defer redisClient.Close()
+		defer func() {
+			if err := redisClient.Close(); err != nil {
+				agent.Logger.Warn("QA memory client close failed", map[string]any{"operation": "redis_close", "status": "failed"})
+			}
+		}()
 		memBackends, err = memory.NewSharedBackends(redisClient, agent.Logger,
 			memory.WithAgentName("qa-agent"),
 			memory.WithDomain("infrastructure"),
@@ -135,7 +141,7 @@ func main() {
 
 	if err := orchestration.RegisterScheduledEndpoint(agent.BaseAgent, func() orchestration.Orchestrator {
 		if o := agent.GetOrchestrator(); o != nil {
-			return o
+			return scheduledQA{o}
 		}
 		return nil
 	}); err != nil {
@@ -224,7 +230,7 @@ func initTelemetry(serviceName string) {
 
 	telemetry.EnableFrameworkIntegration(nil)
 
-	log.Printf("Telemetry initialized: env=%s, profile=%s, service=%s", env, profile, serviceName)
+	log.Printf("Telemetry initialized for %s with profile %s", serviceName, profile)
 }
 
 // getPort returns the server port from PORT environment variable.
@@ -235,7 +241,7 @@ func getPort() int {
 	}
 	p, err := strconv.Atoi(port)
 	if err != nil || p <= 0 {
-		log.Fatalf("PORT must be a positive integer, got: %s", port)
+		log.Fatal("PORT must be a positive integer")
 	}
 	return p
 }

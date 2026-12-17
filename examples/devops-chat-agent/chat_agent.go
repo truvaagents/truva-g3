@@ -285,6 +285,11 @@ is always more valuable than giving up early.`,
 			return fmt.Errorf("TRUVAG3_DEVOPS_MODEL_REVIEW_SUMMARIES must be a boolean")
 		}
 	}
+	// Keep the configured input budget when adding the report-only check.
+	guard := investigationGuard{}
+	if config.ResultTrim.MaxAgentInputBytes > 0 {
+		guard.budget = orchestration.NewByteBudgetAgentInputProcessor(orchestration.NewStructuralTrimmer(config.ResultTrim.PreserveKeys, t.Logger), config.ResultTrim.MaxAgentInputBytes, t.Logger)
+	}
 	// Create dependencies using factory pattern with dependency injection
 	deps := orchestration.OrchestratorDependencies{
 		Discovery:                   discovery,
@@ -292,7 +297,8 @@ is always more valuable than giving up early.`,
 		Logger:                      t.Logger,
 		Telemetry:                   telemetry.GetTelemetryProvider(),
 		EnableErrorAnalyzer:         true,
-		PipelineHooks:               append(memoryHooks, securityReportHook{modelSummary: modelReviewSummary}),
+		PipelineHooks:               append(memoryHooks, securityReportHook{modelSummary: modelReviewSummary}, guard),
+		AgentInputProcessor:         guard,
 		ActivityCoordinator:         activityCoordinator,
 		ConversationHistoryPreparer: conversationHistoryPreparer,
 	}
@@ -448,9 +454,13 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 
 	// Set request mode and metadata for HITL checkpoint preservation
 	ctx = orchestration.WithRequestMode(ctx, orchestration.RequestModeStreaming)
-	ctx = orchestration.WithMetadata(ctx, map[string]interface{}{
-		"session_id": sessionID,
-	})
+	inv := investigation(ctx)
+	checkpointMetadata := map[string]any{"session_id": sessionID}
+	if inv != nil {
+		checkpointMetadata[investigationKey] = true
+		metadata[core.EnrichmentRAGContext] = readInstructions
+	}
+	ctx = orchestration.WithMetadata(ctx, checkpointMetadata)
 
 	// Add span event for planning start
 	telemetry.AddSpanEvent(ctx, "orchestration.started",
@@ -488,7 +498,7 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 
 	// Pass raw query + metadata (history auto-promoted to enrichments by orchestrator)
 	result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata, func(chunk core.StreamChunk) error {
-		if report.hold.Load() {
+		if inv != nil || report.hold.Load() {
 			chunk.Content = ""
 		}
 		return forwardStreamChunk(ctx, callback, chunk)
@@ -515,8 +525,26 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 		return execution, fmt.Errorf("streaming orchestration failed: %w", err)
 	}
 
-	if result == nil || execution == nil || (!execution.Success && !report.hold.Load()) {
-		return execution, &orchestration.ErrCheckpointExecutionFailed{}
+	if result == nil || execution == nil || (inv == nil && !execution.Success && !report.hold.Load()) {
+		if isResuming {
+			return execution, &orchestration.ErrCheckpointExecutionFailed{}
+		}
+		return execution, errDevOpsExecution
+	}
+	if inv != nil {
+		if ctx.Err() != nil {
+			return execution, ctx.Err()
+		}
+		if isResuming || report.hold.Load() || result.PartialContent || !result.StreamCompleted || result.FinishReason == "length" || !inv.accepted(&result.OrchestratorResponse, execution) {
+			return execution, errDevOpsExecution
+		}
+		if result.Metadata == nil {
+			result.Metadata = map[string]any{}
+		}
+		result.Metadata[investigationKey] = inv.coverage
+		if err := forwardStreamChunk(ctx, callback, core.StreamChunk{Content: inv.text}); err != nil {
+			return execution, err
+		}
 	}
 	response := result.Response
 	if report.hold.Load() {
@@ -593,9 +621,20 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 	if result.Clarification != nil {
 		assistantMetadata["clarification"] = result.Clarification
 	}
+	if inv != nil && inv.coverage != nil {
+		assistantMetadata["outcome"], assistantMetadata["coverage"] = inv.outcome, inv.coverage
+	}
 	if report.resumeID != "" {
 		assistantMetadata[securityResumeMetadataKey] = report.resumeID
 		assistantMetadata["review_resume_capability"] = report.resumeCapability
+	}
+	status := "success"
+	if inv != nil {
+		status = inv.outcome
+		if status == "" {
+			status = "clarification"
+		}
+		telemetry.SetSpanAttributes(ctx, attribute.String("investigation.outcome", status))
 	}
 	complete := func(deliveryErr error) {
 		if deliveryErr != nil {
@@ -614,7 +653,7 @@ func (t *DevOpsChatAgent) processWithStreamingExecution(ctx context.Context, ses
 				"request_id":  requestID,
 				"tools_used":  len(agentsInvolved),
 				"duration_ms": time.Since(startTime).Milliseconds(),
-				"status":      "success",
+				"status":      status,
 			})
 		}
 	}
@@ -798,7 +837,7 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 	}
 
 	if result == nil || execution == nil || !execution.Success {
-		return nil, &orchestration.ErrCheckpointExecutionFailed{}
+		return nil, errDevOpsExecution
 	}
 	if report.hold.Load() && report.modelSummary && (!report.accepted || result.Response != report.text) {
 		return nil, errors.New("verified review answer was not accepted")
@@ -846,6 +885,7 @@ func (t *DevOpsChatAgent) ProcessQuery(ctx context.Context, sessionID, query str
 
 // registerCapabilities registers the agent's HTTP endpoints.
 func (t *DevOpsChatAgent) registerCapabilities() {
+	t.registerInvestigation()
 	// Agent-as-Tool: Non-streaming query endpoint for agent-to-agent delegation.
 	// Internal: false (omitted) so other agents' orchestrators can discover and call this.
 	// Ref: AGENT_DEVELOPMENT_GUIDE.md §6 "When to Use Internal: false (Agent-as-Tool)"

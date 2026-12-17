@@ -660,6 +660,43 @@ curl http://localhost:8372/api/capabilities
 
 ## Human-in-the-Loop (HITL)
 
+### Investigation results
+
+For a finished investigation, read `result.workflow` on the task or `workflow`
+on a successful HTTP resume. A completed resume tells you the checkpoint
+finished. [incidentWorkflow](workflow.go) checks the investigation, remediation,
+DEVOPS record and notification separately. For example, a failed notification
+can leave a confirmed ticket. Check it before repeating any action.
+
+```json
+{
+  "status": "incomplete",
+  "dispatches": 3,
+  "skipped": 0,
+  "investigated": true,
+  "remediation": "no_change_recorded",
+  "record_key": "DEVOPS-11",
+  "notified": false
+}
+```
+
+`no_change_recorded` means no remediation command was recorded. For a restart,
+the agent checks rollout status for the same deployment and namespace. For a
+scale operation it checks the observed generation and replica counts in
+Deployment JSON. In both cases, the check must start after the change
+finishes. A check that overlaps the change, lacks timing evidence or targets
+another deployment cannot confirm it. An unrecognized successful write stays
+`unverified`.
+
+If a failed dependency prevents a planned restart or scale operation, the
+workflow remains incomplete even if the incident ticket and notification
+succeeded. A later matching change and verification can resolve the block.
+A failed read alone does not count as a failed deployment change.
+
+```json
+{"status":"incomplete","dispatches":4,"skipped":1,"investigated":true,"remediation":"blocked","record_key":"DEVOPS-11","notified":true}
+```
+
 ### Framework-owned resume
 
 All resume routes use `orchestration.ResumeCoordinator`. The application
@@ -1125,13 +1162,12 @@ Structured JSON logs with component attribution and trace context. Request-scope
 {
   "component": "agent/event-driven-agent",
   "level": "INFO",
-  "message": "AI investigation completed",
+  "message": "Alert investigation finished",
   "operation": "alert_investigation",
   "service": "event-driven-agent",
   "alertname": "TruvaG3HighLatency",
-  "tools_used": ["query_metrics", "get_pods", "get_pod_logs"],
-  "interrupted": true,
-  "checkpoint_id": "cp-d6c2b787-292c-4f",
+  "tools_used": 3,
+  "status": "incomplete",
   "duration_ms": 24380,
   "timestamp": "2026-05-22T16:32:15Z",
   "trace.span_id": "e59c0a1c74b3f996",

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,6 +15,15 @@ import (
 	"github.com/truvaagents/truva-g3/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 )
+
+var errChatExecution = errors.New("chat execution did not complete successfully")
+
+func chatExecutionError(resuming bool) error {
+	if resuming {
+		return &orchestration.ErrCheckpointExecutionFailed{}
+	}
+	return errChatExecution
+}
 
 // HITLChatAgent is a streaming chat agent with Human-in-the-Loop enabled.
 // It uses orchestration with HITL checkpoints for human oversight.
@@ -250,7 +260,7 @@ Note: All plans require human approval before execution.`,
 
 // formatConversationHistory formats conversation history for the <conversation_history> tag.
 // The orchestrator wraps this in XML and keeps it separate from the user request
-// per EFFECTIVE_PROMPTS_GUIDE §2.8 and §2.10.
+// per EFFECTIVE_PROMPTS_GUIDE `2.8 and `2.10.
 func (t *HITLChatAgent) formatConversationHistory(history []Message) string {
 	if len(history) == 0 {
 		return ""
@@ -366,12 +376,11 @@ func (t *HITLChatAgent) processWithStreamingExecution(ctx context.Context, sessi
 	ctx = orchestration.WithMetadata(ctx, metadata)
 
 	// Process with streaming - HITL may interrupt this
-	result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata, func(chunk core.StreamChunk) error {
-		if chunk.Content != "" {
-			callback.SendChunk(chunk.Content)
-		}
+	result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata, func(core.StreamChunk) error {
+		// Keep step and approval events live. The synthesized text may claim
+		// success before the execution and delivery results are available.
 		if delivery, ok := callback.(interface{ Err() error }); ok && delivery.Err() != nil {
-			return delivery.Err()
+			return errors.Join(core.ErrStreamPartiallyCompleted, delivery.Err())
 		}
 		return ctx.Err()
 	})
@@ -415,10 +424,12 @@ func (t *HITLChatAgent) processWithStreamingExecution(ctx context.Context, sessi
 		return execution, fmt.Errorf("streaming orchestration failed: %w", err)
 	}
 
-	if result == nil || execution == nil || !execution.Success {
-		return execution, &orchestration.ErrCheckpointExecutionFailed{}
+	if result != nil && (result.PartialContent || !result.StreamCompleted) {
+		return execution, core.ErrStreamPartiallyCompleted
 	}
-
+	if result == nil || execution == nil || !execution.Success {
+		return execution, chatExecutionError(isResuming)
+	}
 	// Success path - execution completed without HITL interrupt
 	response := result.Response
 	requestID := result.RequestID
@@ -435,20 +446,6 @@ func (t *HITLChatAgent) processWithStreamingExecution(ctx context.Context, sessi
 		"finish_reason":    result.FinishReason,
 	})
 
-	// Send usage stats if available
-	if result.Usage != nil {
-		callback.SendUsage(
-			result.Usage.PromptTokens,
-			result.Usage.CompletionTokens,
-			result.Usage.TotalTokens,
-		)
-	}
-
-	// Send finish reason if available
-	if result.FinishReason != "" {
-		callback.SendFinish(result.FinishReason)
-	}
-
 	// Add span event for completion
 	telemetry.AddSpanEvent(ctx, "orchestration.completed",
 		attribute.String("request_id", requestID),
@@ -457,55 +454,70 @@ func (t *HITLChatAgent) processWithStreamingExecution(ctx context.Context, sessi
 		attribute.String("execution_time", executionTime.String()),
 	)
 
-	// Mark resuming step as complete if this was a resume from HITL
-	if isResuming {
-		callback.SendStep("resuming", "Execution resumed", true, time.Since(startTime).Milliseconds())
+	complete := func(deliveryCtx context.Context, stream StreamCallback) error {
+		if response != "" {
+			stream.SendChunk(response)
+		}
+		// Send usage stats if available
+		if result.Usage != nil {
+			stream.SendUsage(
+				result.Usage.PromptTokens,
+				result.Usage.CompletionTokens,
+				result.Usage.TotalTokens,
+			)
+		}
+
+		// Send finish reason if available
+		if result.FinishReason != "" {
+			stream.SendFinish(result.FinishReason)
+		}
+
+		// Mark resuming step as complete if this was a resume from HITL
+		if isResuming {
+			stream.SendStep("resuming", "Execution resumed", true, time.Since(startTime).Milliseconds())
+		}
+
+		// Send completion
+		stream.SendDone(requestID, agentsInvolved, time.Since(startTime).Milliseconds())
+
+		var deliveryErr error
+		if delivery, ok := stream.(interface{ Err() error }); ok {
+			deliveryErr = delivery.Err()
+		}
+		duration := time.Since(startTime).Milliseconds()
+		metadata := map[string]any{
+			"request_id": requestID, "tools_used": agentsInvolved, "confidence": confidence, "duration_ms": duration,
+			"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+		}
+		if result.Usage != nil {
+			metadata["prompt_tokens"] = result.Usage.PromptTokens
+			metadata["completion_tokens"] = result.Usage.CompletionTokens
+			metadata["total_tokens"] = result.Usage.TotalTokens
+		}
+		if deliveryErr != nil {
+			metadata["delivery_status"] = "failed"
+		}
+		t.sessionStore.AddMessage(sessionID, Message{
+			Role: "assistant", Content: response, Timestamp: time.Now(), Metadata: metadata,
+		})
+		if deliveryErr != nil {
+			t.Logger.WarnWithContext(deliveryCtx, "Final SSE delivery failed", map[string]any{
+				"operation": "process_chat", "request_id": requestID, "session_id": sessionID, "duration_ms": duration,
+				"status": "failure", "delivery_status": "failed", "error_type": "callback", "error": "terminal response delivery failed",
+			})
+			telemetry.RecordSpanError(deliveryCtx, deliveryErr)
+			return errors.Join(core.ErrStreamPartiallyCompleted, deliveryErr)
+		}
+		t.Logger.InfoWithContext(deliveryCtx, "Chat request completed", map[string]any{
+			"operation": "process_chat", "session_id": sessionID, "request_id": requestID, "tools_used": len(agentsInvolved), "duration_ms": duration, "status": "success",
+		})
+		return nil
 	}
-
-	// Send completion
-	callback.SendDone(requestID, agentsInvolved, time.Since(startTime).Milliseconds())
-
-	// Store assistant message in session
-	t.sessionStore.AddMessage(sessionID, Message{
-		Role:      "assistant",
-		Content:   response,
-		Timestamp: time.Now(),
-		Metadata: map[string]interface{}{
-			"request_id":  requestID,
-			"tools_used":  agentsInvolved,
-			"confidence":  confidence,
-			"duration_ms": time.Since(startTime).Milliseconds(),
-			"prompt_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.PromptTokens
-				}
-				return 0
-			}(),
-			"completion_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.CompletionTokens
-				}
-				return 0
-			}(),
-			"total_tokens": func() int {
-				if result.Usage != nil {
-					return result.Usage.TotalTokens
-				}
-				return 0
-			}(),
-		},
-	})
-
-	t.Logger.InfoWithContext(ctx, "Chat request completed", map[string]interface{}{
-		"operation":   "process_chat",
-		"session_id":  sessionID,
-		"request_id":  requestID,
-		"tools_used":  len(agentsInvolved),
-		"duration_ms": time.Since(startTime).Milliseconds(),
-		"status":      "success",
-	})
-
-	return execution, nil
+	if terminal, ok := callback.(*terminalResumeCallback); ok {
+		terminal.complete = complete
+		return execution, nil
+	}
+	return execution, complete(ctx, callback)
 }
 
 // registerCapabilities registers the agent's HTTP endpoints.
@@ -942,7 +954,7 @@ func (t *HITLChatAgent) processSyncWithExecution(ctx context.Context, sessionID,
 	}
 
 	if result == nil || execution == nil || !execution.Success {
-		return nil, execution, &orchestration.ErrCheckpointExecutionFailed{}
+		return nil, execution, chatExecutionError(isResuming)
 	}
 
 	// Success path - execution completed

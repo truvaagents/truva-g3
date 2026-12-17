@@ -153,8 +153,8 @@ spec:
             cpu: "15m"
             memory: "32Mi"
           limits:
-            cpu: "200m"
-            memory: "128Mi"
+            cpu: "400m"
+            memory: "512Mi"
 
         # Liveness probe
         livenessProbe:

@@ -110,7 +110,8 @@ func TestDevOpsDelegationGuidanceContract(t *testing.T) {
 		"complete natural-language request", "currently discovered devops-chat-agent", "devops_operations",
 		"current discovered capability and input schema as authoritative", "required string query", "optional string session_id",
 		"omit session_id unless a real DevOps session", "ordinary travel work", "absent from current discovery",
-		"work remains incomplete",
+		"work remains incomplete", "investigation_report", "standalone read-only investigation",
+		"original absolute time window", "conditional notifications",
 	} {
 		if !strings.Contains(planning, guidance) {
 			t.Errorf("planning guidance omits %q", guidance)
