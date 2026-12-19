@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.7.2
+
+Upgrade the TruvaG3 modules your application uses together. This release
+requires Go 1.27.5 or later.
 
 ### Security
 
@@ -16,6 +19,24 @@
   and use `css-what` 8.1.0 for CSS selector parsing. To build the site, run
   `npm ci` in `docs-site/` with Node.js 20.19+ on the 20.x line or 22.12+
   so CommonJS plugins can load the updated ES module.
+
+### AI providers
+
+- Native OpenAI supports GPT-6.3 Astra on Standard and Fast. OpenRouter
+  now defaults to `deepseek/deepseek-v4.1-flash-1214`. To keep the previous
+  model, set `TRUVAG3_OPENROUTER_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash`.
+- Streaming chains now preserve stable policy fingerprints. See the
+  [AI changelog](ai/CHANGELOG.md#v072) for custom client support.
+
+### Examples
+
+- Travel Chat can return a partial DevOps investigation with missing checks
+  identified. A partial report cannot authorize a dependent action.
+- The approval, async, QA and incident examples distinguish execution,
+  delivery and verified outcomes. The Playwright tool distinguishes runner
+  failures from failed assertions.
+- Registry Viewer uses thinner, muted lines for step dependencies so they
+  are easier to distinguish from execution flow.
 
 ## v0.7.1
 

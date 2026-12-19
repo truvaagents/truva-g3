@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.7.2
+
+Requires Go 1.27.5 or later. See the [root changelog](../CHANGELOG.md#v072)
+for the coordinated security updates.
 
 - OpenRouter now uses `deepseek/deepseek-v4.1-flash-1214` by default.
   Both this model and the previous Flash model support JSON objects.
