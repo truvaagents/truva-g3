@@ -3,8 +3,8 @@ module github.com/truvaagents/truva-g3/resilience
 go 1.27.5
 
 require (
-	github.com/truvaagents/truva-g3/core v0.7.1
-	github.com/truvaagents/truva-g3/telemetry v0.7.1
+	github.com/truvaagents/truva-g3/core v0.7.2
+	github.com/truvaagents/truva-g3/telemetry v0.7.2
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 )
