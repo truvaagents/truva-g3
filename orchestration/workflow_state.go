@@ -131,15 +131,15 @@ func (s *RedisStateStore) UpdateStepExecution(
 		if err != nil {
 			return fmt.Errorf("getting execution: %w", err)
 		}
-		var execution WorkflowExecution
-		if err := json.Unmarshal(data, &execution); err != nil {
-			return fmt.Errorf("unmarshaling execution: %w", err)
+		execution, err := decodeWorkflowState(data)
+		if err != nil {
+			return err
 		}
 		if execution.Steps == nil {
 			execution.Steps = make(map[string]*StepExecution)
 		}
 		execution.Steps[step.StepID] = step
-		newData, err := json.Marshal(&execution)
+		newData, err := json.Marshal(execution)
 		if err != nil {
 			return fmt.Errorf("marshaling updated execution: %w", err)
 		}
@@ -150,6 +150,28 @@ func (s *RedisStateStore) UpdateStepExecution(
 		})
 		return err
 	}, key)
+}
+
+// Redis stores interface errors as JSON objects (usually {}). Go cannot
+// decode those into []error. Keep the original bytes on step updates and
+// expose the recorded step details without guessing a typed failure.
+type storedWorkflowError struct{ json.RawMessage }
+
+func (storedWorkflowError) Error() string { return "workflow error (see recorded steps)" }
+
+func decodeWorkflowState(data []byte) (*WorkflowExecution, error) {
+	var execution WorkflowExecution
+	record := struct {
+		*WorkflowExecution
+		Errors []storedWorkflowError `json:"errors"`
+	}{WorkflowExecution: &execution}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, fmt.Errorf("unmarshaling execution: %w", err)
+	}
+	for _, failure := range record.Errors {
+		execution.Errors = append(execution.Errors, failure)
+	}
+	return &execution, nil
 }
 
 func (s *RedisStateStore) GetExecution(
@@ -163,11 +185,7 @@ func (s *RedisStateStore) GetExecution(
 		}
 		return nil, fmt.Errorf("getting execution: %w", err)
 	}
-	var execution WorkflowExecution
-	if err := json.Unmarshal(data, &execution); err != nil {
-		return nil, fmt.Errorf("unmarshaling execution: %w", err)
-	}
-	return &execution, nil
+	return decodeWorkflowState(data)
 }
 
 func (s *RedisStateStore) ListExecutions(ctx context.Context, workflowID string) ([]*WorkflowExecution, error) {

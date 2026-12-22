@@ -335,7 +335,11 @@ func (o *AIOrchestrator) runBeforePlanningHook(
 		decision,
 		reservedDimensions...,
 	)
-	if legacy && len(reservedDimensions) > 0 {
+	if legacy && o.executor != nil && o.executor.credentials != nil {
+		// A legacy response cannot distinguish cached data from a policy
+		// decision. Never bypass authorization or silently ignore a refusal.
+		accepted, reason, decisionErr = false, "unclassified_protected_response", ErrActionDenied
+	} else if legacy && len(reservedDimensions) > 0 {
 		reason = "legacy_authoritative"
 	}
 	o.recordPipelineShortCircuitDecision(ctx, hook.Name(), decision.Kind, reason, accepted)

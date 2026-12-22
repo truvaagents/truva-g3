@@ -1,14 +1,17 @@
 # OAuth & Custom Header Propagation Guide
 
-Hey there! This guide will teach you how to secure your TruvaG3 agents with OAuth Bearer Token authentication and custom header propagation. If your tools and services live behind an OAuth gateway, or you need to pass tenant IDs, correlation IDs, or other custom metadata through the orchestration pipeline, this guide has you covered.
+Choose how your agent authenticates calls to other agents and tools. Most
+examples below use the default bearer token path. If work can outlive the
+token, start with the [Security Implementation Guide](./SECURITY_IMPLEMENTATION_GUIDE.md).
 
 > **Reference Example**
 >
-> While there isn't a dedicated OAuth example yet, all the patterns in this guide can be applied to any TruvaG3 agent. We'll use the travel-chat-agent as our reference:
+> The Travel agent shows where to supply dependencies. The OAuth changes
+> below are illustrative. The agent does not enable a credential provider.
 > - **Agent**: [`examples/travel-chat-agent/`](https://github.com/truvaagents/truva-g3/tree/main/examples/travel-chat-agent)
 > - **Frontend**: [`examples/chat-ui/index.html`](https://github.com/truvaagents/truva-g3/blob/main/examples/chat-ui/index.html)
 >
-> The code snippets below show exactly where to add OAuth and header propagation to that agent.
+> See `InitializeOrchestrator` in [chat_agent.go](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/chat_agent.go).
 
 ---
 
@@ -17,6 +20,7 @@ Hey there! This guide will teach you how to secure your TruvaG3 agents with OAut
 - [What Problem Does This Solve?](#what-problem-does-this-solve)
 - [Quick Start](#quick-start)
 - [Core Concepts](#core-concepts)
+- [Credentials for long-running calls](#credentials-for-long-running-calls)
 - [Scenario 1: User Token Pass-Through](#scenario-1-user-token-pass-through)
 - [Scenario 2: Machine-to-Machine (M2M) Authentication](#scenario-2-machine-to-machine-m2m-authentication)
 - [Custom Header Propagation](#custom-header-propagation)
@@ -32,7 +36,7 @@ Hey there! This guide will teach you how to secure your TruvaG3 agents with OAut
 
 ## What Problem Does This Solve?
 
-When your TruvaG3 orchestrator coordinates multiple tools and services, every outbound HTTP call goes through the executor. Without authentication, those calls look like this:
+The built-in executors call agents and tools over HTTP. A typical request without authentication looks like this.
 
 ```
 POST /process HTTP/1.1
@@ -92,14 +96,14 @@ Before adding OAuth or header propagation, you should have:
 
 ### The Fastest Path: Environment Variable
 
-If you just need a static Bearer token on all outbound calls, set one environment variable and you're done:
+To give the default executor path a shared bearer token, set this environment variable.
 
 ```bash
 # In your .env file or deployment config
 TRUVAG3_OAUTH_TOKEN=your-bearer-token-here
 ```
 
-That's it. Every outbound HTTP call from the orchestrator will now include:
+Agent and tool calls without a context token will include the following header.
 ```
 Authorization: Bearer your-bearer-token-here
 ```
@@ -146,7 +150,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 
 ### Two-Layer Resolution
 
-Both OAuth tokens and custom headers support **two layers** of configuration. This is the most important concept to understand:
+With no credential provider, OAuth tokens and custom headers support two layers of configuration.
 
 ```
 Layer 1: Config/Instance Level (default for all requests)
@@ -201,7 +205,7 @@ Layer 2: Context/Per-Request Level (overrides Layer 1)
 
 ### Header Injection Order
 
-The executor applies headers in this exact order. Later headers override earlier ones on key conflict:
+The default smart executor applies these headers in order. Context values override configuration for the same custom key.
 
 | Order | Header | Source | Can Override? |
 |-------|--------|--------|---------------|
@@ -216,10 +220,41 @@ Framework headers (steps 1, 2, 5, 6) are **protected** - propagated headers cann
 
 ### Thread Safety
 
-All token and header storage uses `atomic.Value` for lock-free reads. You can safely:
+The built-in executors use `atomic.Value` for their runtime token and header defaults. You can safely perform these operations.
 - Call `SetOAuthToken()` from a refresh goroutine while requests are in flight
 - Call `SetPropagatedHeaders()` at runtime without stopping the orchestrator
 - Use `WithOAuthToken(ctx)` and `WithPropagatedHeaders(ctx)` concurrently across goroutines
+
+---
+
+## Credentials for long-running calls
+
+A user starts a turn with a five-minute access token. A tool call at minute
+two succeeds. At minute eight the token in that Go context has expired.
+Refreshing the browser session or calling `SetOAuthToken` does not replace a
+token already in the context. Use an application-owned `CredentialProvider`
+when a new call needs a current credential.
+
+### Wire the provider once
+
+Set `OrchestratorDependencies.Credentials` during construction. The
+[Security Implementation Guide](./SECURITY_IMPLEMENTATION_GUIDE.md)
+walks through the provider, startup wiring and a local HTTP receiver.
+Protected calls ignore context and default bearer tokens. Omit the
+dependency only where the default behavior is intended.
+
+### Bind each call to the verified user
+
+Pass the verified grant through the execution context. Your provider
+[checks the resolved call](./SECURITY_IMPLEMENTATION_GUIDE.md#authorize-the-resolved-call)
+and handles renewal. A later scheduled run needs its own authority.
+
+### Check receiver and signing requirements
+
+Review [credential headers and connection security](./SECURITY_IMPLEMENTATION_GUIDE.md#choose-headers-and-protect-the-connection)
+and [credential provider requirements](./SECURITY_IMPLEMENTATION_GUIDE.md#before-you-enable-a-credential-provider)
+before enabling protection. For rejected credentials or an uncertain outcome,
+follow the [protected failure rules](../orchestration/ERROR_HANDLING_GUIDE.md#protected-call-failures).
 
 ---
 
@@ -279,7 +314,7 @@ if token := GetOAuthToken(ctx); token != "" {
 }
 ```
 
-Context token always wins over config token. If neither is set, no `Authorization` header is sent (backward compatible).
+On this default path the context token takes priority. With neither token set, the executor omits `Authorization`.
 
 ---
 
@@ -434,7 +469,7 @@ orchestrator.SetPropagatedHeaders(map[string]string{
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `TRUVAG3_OAUTH_TOKEN` | string | `""` (empty) | Static Bearer token for M2M auth. When set, all outbound calls include `Authorization: Bearer <token>`. |
+| `TRUVAG3_OAUTH_TOKEN` | string | `""` (empty) | Default M2M bearer token. A context token takes priority. Protected calls ignore this setting. |
 
 > **Note**: Custom headers don't have env vars because Go maps don't map cleanly to a single environment variable. Set them programmatically via `config.PropagatedHeaders`.
 
@@ -492,7 +527,11 @@ Both fields use `json:"-"` to prevent accidental leakage in debug serialization 
 
 ### Reserved Header Protection
 
-TruvaG3 prevents propagated headers from overriding framework-critical headers. The following headers are **reserved** and will be silently skipped if included in propagated headers:
+The default path skips the following reserved names in propagated headers.
+Protected calls reject propagated credential headers, `Authorization`,
+cookies, content and tracing headers, proxy and connection controls, and
+routing overrides. Applications can propagate `Idempotency-Key` and
+`X-Idempotency-Key` as metadata. Providers cannot set them.
 
 | Reserved Header | Why It's Protected |
 |----------------|-------------------|
@@ -520,7 +559,7 @@ Without this protection, a malicious or buggy caller could:
 2. **Break tracing** by overwriting `X-TruvaG3-Request-ID` with garbage
 3. **Corrupt content negotiation** by changing `Content-Type` to `text/plain`
 
-The reserved header guard prevents all three. OAuth is managed by dedicated logic that sets the `Authorization` header from a trusted source (context token or config token), tracing headers are set last (after propagated headers), and Content-Type is set first (before any propagation).
+The executor owns content type and correlation. The default bearer path uses the context or instance token. When a provider is configured, only the provider can supply authentication headers.
 
 ### Token Serialization Safety
 
@@ -709,8 +748,9 @@ env:
 
 ## Runtime Token Refresh
 
-For M2M tokens that expire, use a `core.Runnable` so startup, cancellation, and
-shutdown draining remain owned by the framework:
+For a shared M2M token on the default path, use a `core.Runnable` so the framework
+owns startup, cancellation and shutdown. Per-user renewal belongs in the
+[application provider](./SECURITY_IMPLEMENTATION_GUIDE.md#wire-an-existing-agent).
 
 ```go
 type tokenRefresher struct {
@@ -794,7 +834,7 @@ framework.RegisterRunnable(&tokenRefresher{
 
 ## Workflow Engine Support
 
-If you're using the `WorkflowEngine` for YAML-defined workflows, OAuth and header propagation work identically. The workflow engine delegates to the same underlying HTTP client.
+Use `NewWorkflowEngineWithCredentials` to [protect workflow steps](../orchestration/ORCHESTRATION_MODES_GUIDE.md#65-protected-workflow-calls). The examples below use the default workflow client.
 
 ### Config-Level (Set on WorkflowEngine)
 
@@ -817,13 +857,18 @@ ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
 result, err := engine.ExecuteWorkflow(ctx, workflow, inputs)
 ```
 
-Both `CallService` and `HealthCheck` in the workflow executor honor the same two-layer resolution.
+On the default path, `CallService` and `HealthCheck` use two-layer resolution.
+With a provider, health checks skip its declared headers and never invoke it.
+A probe can still use legacy bearer tokens if the provider does not own
+`Authorization`.
 
 ---
 
 ## Troubleshooting
 
 ### "My tools still return 401 Unauthorized"
+
+For a protected call, check the returned authorization scheme and destination against the grant. The framework will not replay the call after a 401. For the default bearer path, use these checks.
 
 1. **Check that the token is being set.** Add a debug log in your handler:
    ```go
@@ -850,7 +895,7 @@ Both `CallService` and `HealthCheck` in the workflow executor honor the same two
 
 ### "My custom headers aren't reaching downstream tools"
 
-1. **Check for reserved headers.** If you're trying to set `Authorization`, `Content-Type`, or any `X-TruvaG3-*` header via propagation, it will be silently skipped. Use `WithOAuthToken()` for auth instead.
+1. **Check for reserved headers.** The default path skips propagated `Authorization`, `Content-Type` and framework correlation headers. Protected calls reject collisions with declared credential headers before invoking the provider.
 
 2. **Check that context is passed through.** Make sure the context with headers is the same context used in `ProcessRequest` or `ProcessRequestStreaming`:
    ```go
@@ -894,7 +939,7 @@ logger.Debug("Context headers", map[string]interface{}{
 
 ### "I set Authorization in PropagatedHeaders but it's ignored"
 
-Correct behavior. `Authorization` is a reserved header - it's managed by the OAuth system. Use `WithOAuthToken(ctx, token)` or `config.OAuthToken` instead. This prevents accidental token conflicts between the OAuth system and propagated headers.
+Use `WithOAuthToken(ctx, token)` or `config.OAuthToken` on the default path. On a protected executor, declare `Authorization` in the provider configuration and return it from `Authorize`.
 
 ---
 
@@ -962,10 +1007,11 @@ Watch for these signals that your auth setup is working:
 
 | Feature | Env Var | Config Field | Context Function | Runtime Setter |
 |---------|---------|-------------|-----------------|----------------|
-| OAuth Bearer Token | `TRUVAG3_OAUTH_TOKEN` | `config.OAuthToken` | `WithOAuthToken(ctx, token)` | `orch.SetOAuthToken(token)` |
+| Default bearer token | `TRUVAG3_OAUTH_TOKEN` | `config.OAuthToken` | `WithOAuthToken(ctx, token)` | `orch.SetOAuthToken(token)` |
+| Protected agent and tool calls | None | `OrchestratorDependencies.Credentials` | Application-owned binding | Provider manages renewal |
 | Custom Headers | N/A | `config.PropagatedHeaders` | `WithPropagatedHeaders(ctx, map)` | `orch.SetPropagatedHeaders(map)` |
 | Single Header | N/A | N/A | `AddPropagatedHeader(ctx, k, v)` | N/A |
 
-All features are **opt-in** and **backward compatible**. If you don't set any token or headers, the orchestrator behaves exactly as before - no `Authorization` header is sent, no custom headers are injected.
+With no token, headers or credential provider, the executor sends no `Authorization` or custom headers.
 
 For questions or issues, check the source code in [`orchestration/orchestrator.go`](https://github.com/truvaagents/truva-g3/blob/main/orchestration/orchestrator.go) and [`orchestration/executor.go`](https://github.com/truvaagents/truva-g3/blob/main/orchestration/executor.go), or open an issue on the repository.

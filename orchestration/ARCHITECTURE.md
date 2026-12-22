@@ -12,6 +12,7 @@
 2. [Design Philosophy](#design-philosophy)
 3. [Core Architecture](#core-architecture)
 4. [Dependency Injection Pattern](#dependency-injection-pattern)
+   - [Outbound credential ownership](#outbound-credential-ownership)
 5. [Component Architecture](#component-architecture)
 6. [Execution Models](#execution-models)
 7. [Integration Patterns](#integration-patterns)
@@ -305,6 +306,53 @@ orchestrator := orchestration.NewAIOrchestrator(config, discovery, aiClient)
 - No circular dependencies possible
 - Each module has single responsibility
 - Dependencies flow in one direction: toward core
+
+---
+
+### Outbound credential ownership
+
+`SmartExecutor` and `WorkflowExecutor` consume the same
+`orchestration.CredentialProvider`. Keeping this contract with its consumers
+lets a host replace a broker with a signer without adding an identity
+dependency to `core`. The application owns credentials, consent and renewal.
+The receiver enforces access on every request.
+
+1. At construction, the host can supply `OrchestratorDependencies.Credentials`
+   or use `NewSmartExecutorWithCredentials`, `NewWorkflowExecutorWithCredentials`
+   or `NewWorkflowEngineWithCredentials` directly. Omission keeps legacy bearer
+   handling. An explicit declaration must pass validation. Each executor
+   retains the provider and copies the allowed and required header names.
+2. The application supplies verified identity and authority through the
+   execution context. The executor assigns a logical `CallID` before parallel
+   work. Its value distinguishes identical calls. The provider must bind each
+   call to an allowed action and check the final operation, URL, method and
+   serialized body digest. Each permitted retry keeps the ID and increments
+   `Attempt`.
+3. The executor checks header ownership, asks for credentials and validates
+   the returned headers under the dispatch deadline. The provider never gets
+   a mutable request. Refusal costs zero sends. A shared revocation signal
+   cancels pending provider calls and interrupts retry waits. In-flight HTTP
+   requests retain their original deadlines and caller cancellation.
+4. The executor rejects header names claimed by the configured trace
+   propagator at construction. After trace injection, the inner transport
+   checks the actual headers before adding the proof to a private request
+   copy. Only handing that copy to the HTTP transport counts as a dispatch.
+5. A dedicated traced HTTP/1.1 client retains connection pooling. It disables
+   redirects and sends a non-rewindable POST body to prevent implicit replay.
+   Applications that depend on `http.DefaultTransport` overrides must check
+   that the dedicated client can reach the intended receiver safely.
+   A receiver’s 401 or 403 ends the action after one send. A denial cannot
+   trigger model correction or a substitute planning phase.
+
+Trust only receivers that keep credentials out of responses, including
+error bodies. The framework can pass application payloads to models, hooks
+and configured recorders. Applications own any redaction. `SmartExecutor`
+still transforms some downstream error text. This legacy behavior awaits
+audit and removal or redesign. See [Payload Fidelity and Application Data Ownership](../FRAMEWORK_DESIGN_PRINCIPLES.md#payload-fidelity-and-application-data-ownership).
+
+See the [executable example](credentials_example_test.go),
+[approval limits](../docs/orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md#protected-execution)
+and [cache rules](../docs/orchestration/PIPELINE_HOOKS_GUIDE.md#protected-requests).
 
 ---
 

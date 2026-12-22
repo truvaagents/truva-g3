@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"regexp"
 	"slices"
@@ -200,8 +199,8 @@ func GetCompletedSteps(ctx context.Context) map[string]*StepResult {
 const oauthTokenContextKey orchestratorContextKey = "orchestrator_oauth_token"
 
 // WithOAuthToken attaches a Bearer token to the context for downstream propagation.
-// The executor will include this token as an Authorization: Bearer header on all
-// outbound HTTP calls to tool/agent endpoints.
+// Without a credential provider, the executor includes this token as an
+// Authorization: Bearer header on outbound tool and agent calls.
 //
 // This is the primary mechanism for Scenario 1 (user token pass-through):
 // the agent extracts the token from the incoming request and injects it into
@@ -636,9 +635,6 @@ type AIOrchestrator struct {
 
 // NewAIOrchestrator creates a new AI-powered orchestrator
 func NewAIOrchestrator(config *OrchestratorConfig, discovery core.Discovery, aiClient core.AIClient) *AIOrchestrator {
-	// Immediate startup marker - uses stderr for guaranteed output
-	log.Printf("[TRUVAG3-ORCH-V2] NewAIOrchestrator starting - EnableHybridResolution=%v", config != nil && config.EnableHybridResolution)
-
 	if config == nil {
 		config = DefaultConfig()
 	}
@@ -736,10 +732,6 @@ func NewAIOrchestrator(config *OrchestratorConfig, discovery core.Discovery, aiC
 		hybridResolver.SetMicroResolverAIOptions(config.MicroResolutionAIOptions)
 		o.executor.SetHybridResolver(hybridResolver)
 		o.executor.EnableHybridResolution(true)
-		// Debug log to confirm hybrid resolution was configured
-		fmt.Printf("[ORCHESTRATOR] Hybrid resolution enabled: hybridResolver=%v, useHybridResolution=true\n", hybridResolver != nil)
-	} else {
-		fmt.Printf("[ORCHESTRATOR] Hybrid resolution DISABLED in config (EnableHybridResolution=%v)\n", config.EnableHybridResolution)
 	}
 
 	// Layer 4: Wire up Semantic Retry (Contextual Re-Resolution) if enabled
@@ -1626,6 +1618,7 @@ func safeExecutionStoreError(err error) string {
 // SetInterruptController sets the HITL interrupt controller.
 // When set, enables human oversight at plan/step execution points.
 // The controller is propagated to the executor for step-level checks.
+// If a credential provider is configured, installing a controller blocks execution.
 func (o *AIOrchestrator) SetInterruptController(controller InterruptController) {
 	if controller == nil {
 		return
@@ -1653,6 +1646,7 @@ func (o *AIOrchestrator) GetInterruptController() InterruptController {
 // SetOAuthToken updates the Bearer token for outbound HTTP requests.
 // This enables agents to push refreshed M2M tokens without restart.
 // Per-request tokens via WithOAuthToken(ctx) still take priority.
+// When Credentials is configured neither token source is used for business calls.
 func (o *AIOrchestrator) SetOAuthToken(token string) {
 	o.executor.SetOAuthToken(token)
 }
@@ -2621,7 +2615,7 @@ func (o *AIOrchestrator) executePhaseLoop(
 			execCtx = telemetry.WithBaggage(execCtx, "plan_id", plan.PlanID)
 		}
 
-		phaseResult, err := o.executor.Execute(execCtx, plan)
+		phaseResult, err := o.executor.executePlan(execCtx, plan)
 
 		if err != nil {
 			if IsInterrupted(err) {
@@ -2667,7 +2661,8 @@ func (o *AIOrchestrator) executePhaseLoop(
 
 			// Execution error
 			if o.logger != nil {
-				o.logger.ErrorWithContext(ctx, "Phase execution failed", map[string]interface{}{
+				o.logger.ErrorWithContext(execCtx, "Phase execution failed", map[string]interface{}{
+					"error_type":  "phase_execution",
 					"operation":   "phase_execution",
 					"request_id":  requestID,
 					"plan_id":     plan.PlanID,

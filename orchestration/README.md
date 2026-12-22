@@ -7,6 +7,7 @@ Multi-agent coordination with AI-driven orchestration and declarative workflows.
 1. [What Does This Module Do?](#1-what-does-this-module-do)
 2. [Quick Start](#2-quick-start)
 3. [How It Works](#3-how-it-works)
+   - [Credentials for long-running calls](#credentials-for-long-running-calls)
 4. [AI Orchestration in Detail](#4-ai-orchestration-in-detail)
    - [LLM-Generated Execution Plan Structure](#llm-generated-execution-plan-structure)
 5. [Workflow Engine in Detail](#5-workflow-engine-in-detail)
@@ -154,6 +155,39 @@ Workflow: Daily Report
 | **Workflow Engine** | Executes predefined step-by-step processes | Like a factory assembly line |
 | **DAG Scheduler** | Figures out what can run in parallel | Like a smart scheduler who knows task dependencies |
 | **Routing Cache** | Remembers recent decisions to speed things up | Like remembering phone numbers instead of looking them up |
+
+### Credentials for long-running calls
+
+A turn can outlive its access token. If a token expires after five minutes,
+a quote lookup at minute eight needs a current credential. Configure a
+`CredentialProvider` once on the orchestrator. The framework asks it for
+authentication headers just before each tool or agent call. Your application
+chooses how to renew credentials and when to deny access.
+
+Try the [working Go example](credentials_example_test.go) with Go 1.27.5 or
+later. From the repository root, run
+
+```bash
+cd orchestration
+go test -count=1 -run '^ExampleCredentialProvider$' -v .
+```
+
+Expect `PASS`. The example tests a synthetic quote credential directly and
+asks a real workflow executor to trade using a read-only grant. The executor
+returns `ErrActionDenied` before sending anything. No cluster, token or model
+key is needed.
+
+For an existing orchestrator, add the same `CredentialConfig` to
+`OrchestratorDependencies.Credentials` before calling
+`CreateResolvedOrchestrator`. Pass each verified user's grant through the
+execution context under an application-private key. Check the operation,
+destination, method and body digest for each `CallID`. Cancel the context if
+the grant is revoked. Each nested agent must verify its own incoming request.
+
+If you omit `Credentials`, the existing bearer token rules apply. Once
+enabled, the provider owns every declared header, including optional ones.
+Remove conflicting propagated headers. See the [Security Implementation Guide](../docs/operations/SECURITY_IMPLEMENTATION_GUIDE.md)
+and [failure handling](../docs/orchestration/ERROR_HANDLING_GUIDE.md#protected-call-failures).
 
 ## 4. AI Orchestration in Detail
 
@@ -801,6 +835,10 @@ workerPool.RegisterHandler("research", func(ctx context.Context, task *core.Task
 
 For sensitive operations, the orchestration module supports pausing execution and waiting for human approval before proceeding.
 
+Keep mandatory approval controls in place. The built-in executors cannot
+combine [per-call credentials](#credentials-for-long-running-calls) with
+[human approval](../docs/orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md#protected-execution).
+
 ### When to Use HITL
 
 | Scenario | HITL Recommended |
@@ -1251,6 +1289,9 @@ The orchestration module offers **two modes** - the application chooses which to
 
 ## 11. Performance & Caching Explained
 
+Keep protected answers out of shared caches. See the
+[protected hook restrictions](../docs/orchestration/PIPELINE_HOOKS_GUIDE.md#protected-requests).
+
 ### Why Caching Matters - The Restaurant Analogy
 
 Imagine a restaurant where:
@@ -1419,7 +1460,7 @@ retain their completed classification in Registry Viewer.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TRUVAG3_ORCHESTRATION_TIMEOUT` | `20m` | HTTP client timeout for tool/agent calls. Uses Go duration format. |
-| `TRUVAG3_OAUTH_TOKEN` | (empty) | Bearer token for service-to-service authentication. Per-request tokens via `WithOAuthToken(ctx, token)` take priority. When set, all outbound HTTP calls include `Authorization: Bearer <token>`. |
+| `TRUVAG3_OAUTH_TOKEN` | (empty) | Default bearer token for agent and tool calls. `WithOAuthToken(ctx, token)` takes priority. [Protected calls](#credentials-for-long-running-calls) ignore both. |
 | *(no env var)* | N/A | Custom header propagation via `config.PropagatedHeaders` (config-level) or `WithPropagatedHeaders(ctx, headers)` (per-request). Context headers override config headers on key conflict. Reserved headers (`Authorization`, `Content-Type`, `X-TruvaG3-*`) are protected. |
 | `TRUVAG3_TIERED_RESOLUTION_ENABLED` | `true` | Enable tiered capability resolution for LLM token optimization. Automatically selects relevant tools before plan generation. |
 | `TRUVAG3_TIERED_MIN_TOOLS` | `20` | Minimum tool count to trigger tiered resolution. Below this threshold, all tools are sent directly. |

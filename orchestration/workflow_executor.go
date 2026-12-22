@@ -18,9 +18,33 @@ import (
 
 // WorkflowExecutor handles service calls for workflow steps
 type WorkflowExecutor struct {
-	discovery core.Discovery
-	client    *WorkflowHTTPClient
-	logger    core.Logger // For structured logging
+	discovery   core.Discovery
+	client      *WorkflowHTTPClient
+	logger      core.Logger // For structured logging
+	credentials *credentialPolicy
+}
+
+// NewWorkflowExecutorWithCredentials creates a protected executor for direct
+// calls and batches. Discovery is only needed for agent or capability lookup.
+// Health checks never acquire credentials from the provider.
+func NewWorkflowExecutorWithCredentials(discovery core.Discovery, logger core.Logger, config CredentialConfig) (*WorkflowExecutor, error) {
+	policy, err := newCredentialPolicy(config, nil)
+	if err != nil {
+		return nil, err
+	}
+	executor := newWorkflowExecutor(discovery, logger)
+	policy.timeout = executor.client.httpClient.Timeout
+	executor.credentials = policy
+	return executor, nil
+}
+
+func newWorkflowExecutor(discovery core.Discovery, logger core.Logger) *WorkflowExecutor {
+	if logger == nil {
+		logger = &core.NoOpLogger{}
+	} else if scoped, ok := logger.(core.ComponentAwareLogger); ok {
+		logger = scoped.WithComponent("framework/orchestration")
+	}
+	return &WorkflowExecutor{discovery: discovery, client: NewWorkflowHTTPClient(), logger: logger}
 }
 
 // WorkflowHTTPClient wraps HTTP client for service calls
@@ -87,6 +111,15 @@ func (c *WorkflowHTTPClient) getPropagatedHeaders() map[string]string {
 
 // CallService calls a service endpoint with the given action and inputs
 func (e *WorkflowExecutor) CallService(ctx context.Context, service *core.ServiceRegistration, action string, inputs map[string]interface{}) (map[string]interface{}, error) {
+	return e.callService(ctx, service, action, inputs, nil)
+}
+
+func (e *WorkflowExecutor) callService(ctx context.Context, service *core.ServiceRegistration, action string, inputs map[string]interface{}, call *credentialCall) (map[string]interface{}, error) {
+	if e.credentials != nil && (service == nil || service.Name == "" || action == "") {
+		telemetry.RecordSpanError(ctx, ErrActionDenied)
+		return nil, ErrActionDenied
+	}
+
 	// Construct service URL
 	url := fmt.Sprintf("http://%s:%d/%s", service.Address, service.Port, action)
 
@@ -99,44 +132,33 @@ func (e *WorkflowExecutor) CallService(ctx context.Context, service *core.Servic
 	// Create HTTP request
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(requestBody))
 	if err != nil {
+		if e.credentials != nil {
+			telemetry.RecordSpanError(ctx, ErrActionDenied)
+			return nil, ErrActionDenied
+		}
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 
-	// OAuth Bearer token: context token > configured token > none
-	if token := GetOAuthToken(ctx); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	} else if configToken := e.client.getOAuthToken(); configToken != "" {
-		req.Header.Set("Authorization", "Bearer "+configToken)
+	if workflowID, ok := ctx.Value("workflow_id").(string); ok {
+		req.Header.Set("X-Workflow-ID", workflowID)
+	}
+	if stepID, ok := ctx.Value("step_id").(string); ok {
+		req.Header.Set("X-Step-ID", stepID)
 	}
 
-	// Propagated headers: config defaults first, then context overrides.
-	// Reserved headers (Authorization, Content-Type, X-TruvaG3-*) are skipped.
-	if configHeaders := e.client.getPropagatedHeaders(); len(configHeaders) > 0 {
-		for k, v := range configHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
-			}
+	var resp *http.Response
+	if e.credentials != nil {
+		setOutboundRequestIDs(ctx, req)
+		if call == nil {
+			call = newCredentialCalls(1)[0]
 		}
+		resp, err = e.credentials.send(req, requestBody, service.Name+"."+action, call, e.client.getPropagatedHeaders())
+	} else {
+		e.setLegacyHeaders(req)
+		resp, err = e.client.httpClient.Do(req)
 	}
-	if ctxHeaders := GetPropagatedHeaders(ctx); len(ctxHeaders) > 0 {
-		for k, v := range ctxHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
-			}
-		}
-	}
-
-	if workflowID := ctx.Value("workflow_id"); workflowID != nil {
-		req.Header.Set("X-Workflow-ID", workflowID.(string))
-	}
-	if stepID := ctx.Value("step_id"); stepID != nil {
-		req.Header.Set("X-Step-ID", stepID.(string))
-	}
-
-	// Execute request
-	resp, err := e.client.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("calling service: %w", err)
 	}
@@ -145,17 +167,30 @@ func (e *WorkflowExecutor) CallService(ctx context.Context, service *core.Servic
 	// Read response
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if e.credentials != nil {
+			return nil, uncertainComponentResponse(ctx, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
 
-	// Check status code
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("service returned status %d: %s", resp.StatusCode, string(responseBody))
+		statusErr := fmt.Errorf("service returned status %d: %s", resp.StatusCode, string(responseBody))
+		if e.credentials == nil {
+			return nil, statusErr
+		}
+		// An unsupported success may represent a completed effect.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, uncertainComponentResponse(ctx, resp.StatusCode)
+		}
+		return nil, &componentHTTPError{status: resp.StatusCode, cause: statusErr}
 	}
 
 	// Parse response
 	var result map[string]interface{}
-	if err := json.Unmarshal(responseBody, &result); err != nil {
+	if err := json.Unmarshal(responseBody, &result); err != nil || (e.credentials != nil && result == nil) {
+		if e.credentials != nil {
+			return nil, uncertainComponentResponse(ctx, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("parsing response: %w", err)
 	}
 
@@ -164,6 +199,14 @@ func (e *WorkflowExecutor) CallService(ctx context.Context, service *core.Servic
 
 // CallAgent calls an agent with discovery lookup
 func (e *WorkflowExecutor) CallAgent(ctx context.Context, agentName string, action string, inputs map[string]interface{}) (map[string]interface{}, error) {
+	return e.callAgent(ctx, agentName, action, inputs, nil)
+}
+
+func (e *WorkflowExecutor) callAgent(ctx context.Context, agentName string, action string, inputs map[string]interface{}, call *credentialCall) (map[string]interface{}, error) {
+	if isNilBackendValue(e.discovery) {
+		return nil, fmt.Errorf("workflow discovery is required")
+	}
+
 	// Find agent using discovery
 	services, err := e.discovery.FindService(ctx, agentName)
 	if err != nil {
@@ -188,11 +231,19 @@ func (e *WorkflowExecutor) CallAgent(ctx context.Context, agentName string, acti
 		service = services[0]
 	}
 
-	return e.CallService(ctx, service, action, inputs)
+	return e.callService(ctx, service, action, inputs, call)
 }
 
 // CallCapability calls any service with the specified capability
 func (e *WorkflowExecutor) CallCapability(ctx context.Context, capability string, action string, inputs map[string]interface{}) (map[string]interface{}, error) {
+	return e.callCapability(ctx, capability, action, inputs, nil)
+}
+
+func (e *WorkflowExecutor) callCapability(ctx context.Context, capability string, action string, inputs map[string]interface{}, call *credentialCall) (map[string]interface{}, error) {
+	if isNilBackendValue(e.discovery) {
+		return nil, fmt.Errorf("workflow discovery is required")
+	}
+
 	// Find services by capability
 	services, err := e.discovery.FindByCapability(ctx, capability)
 	if err != nil {
@@ -216,12 +267,19 @@ func (e *WorkflowExecutor) CallCapability(ctx context.Context, capability string
 		service = services[0]
 	}
 
-	return e.CallService(ctx, service, action, inputs)
+	return e.callService(ctx, service, action, inputs, call)
 }
 
 // BatchCall executes multiple service calls in parallel
 func (e *WorkflowExecutor) BatchCall(ctx context.Context, calls []ServiceCall) []ServiceCallResult {
 	results := make([]ServiceCallResult, len(calls))
+	var credentials []*credentialCall
+	if e.credentials != nil {
+		ctx = withCredentialRun(ctx)
+		// Bind by position before fan-out. Caller IDs are for result correlation
+		// and may be absent or duplicated.
+		credentials = newCredentialCalls(len(calls))
+	}
 
 	// Execute calls in parallel
 	type indexedResult struct {
@@ -275,17 +333,24 @@ func (e *WorkflowExecutor) BatchCall(ctx context.Context, calls []ServiceCall) [
 			var output map[string]interface{}
 			var err error
 
+			var call *credentialCall
+			if credentials != nil {
+				call = credentials[idx]
+			}
 			switch c.Type {
 			case CallTypeAgent:
-				output, err = e.CallAgent(ctx, c.Target, c.Action, c.Inputs)
+				output, err = e.callAgent(ctx, c.Target, c.Action, c.Inputs, call)
 			case CallTypeCapability:
-				output, err = e.CallCapability(ctx, c.Target, c.Action, c.Inputs)
+				output, err = e.callCapability(ctx, c.Target, c.Action, c.Inputs, call)
 			default:
 				err = fmt.Errorf("unknown call type: %s", c.Type)
 			}
 
 			if err != nil {
 				result.Error = err.Error()
+				if e.credentials != nil && isCredentialFailure(err) {
+					result.Cause = err
+				}
 			} else {
 				result.Success = true
 				result.Output = output
@@ -327,6 +392,8 @@ type ServiceCallResult struct {
 	Success bool                   `json:"success"`
 	Output  map[string]interface{} `json:"output,omitempty"`
 	Error   string                 `json:"error,omitempty"`
+	// Cause preserves a protected failure for errors.Is without storing it.
+	Cause error `json:"-" yaml:"-"`
 }
 
 // HealthCheck checks if a service is healthy
@@ -338,30 +405,7 @@ func (e *WorkflowExecutor) HealthCheck(ctx context.Context, service *core.Servic
 		return false
 	}
 
-	// OAuth Bearer token for health checks
-	if token := GetOAuthToken(ctx); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	} else if configToken := e.client.getOAuthToken(); configToken != "" {
-		req.Header.Set("Authorization", "Bearer "+configToken)
-	}
-
-	// Propagated headers: config defaults first, then context overrides.
-	// Reserved headers (Authorization, Content-Type, X-TruvaG3-*) are skipped.
-	if configHeaders := e.client.getPropagatedHeaders(); len(configHeaders) > 0 {
-		for k, v := range configHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
-			}
-		}
-	}
-	if ctxHeaders := GetPropagatedHeaders(ctx); len(ctxHeaders) > 0 {
-		for k, v := range ctxHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
-			}
-		}
-	}
-
+	e.setLegacyHeaders(req)
 	resp, err := e.client.httpClient.Do(req)
 	if err != nil {
 		return false
@@ -369,4 +413,25 @@ func (e *WorkflowExecutor) HealthCheck(ctx context.Context, service *core.Servic
 	defer func() { _ = resp.Body.Close() }()
 
 	return resp.StatusCode == http.StatusOK
+}
+
+// setLegacyHeaders is only used for ordinary calls and health checks.
+// Health probes skip any header reserved for a protected call.
+func (e *WorkflowExecutor) setLegacyHeaders(req *http.Request) {
+	ctx := req.Context()
+	if e.credentials == nil || !e.credentials.allowed["Authorization"] {
+		if token := GetOAuthToken(ctx); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		} else if configToken := e.client.getOAuthToken(); configToken != "" {
+			req.Header.Set("Authorization", "Bearer "+configToken)
+		}
+	}
+	for _, headers := range []map[string]string{e.client.getPropagatedHeaders(), GetPropagatedHeaders(ctx)} {
+		for k, v := range headers {
+			if isReservedPropagationHeader(k) || (e.credentials != nil && e.credentials.allowed[http.CanonicalHeaderKey(k)]) {
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+	}
 }

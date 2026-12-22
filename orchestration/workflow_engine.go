@@ -2,7 +2,9 @@ package orchestration
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -152,7 +154,10 @@ type StepExecution struct {
 	Output    map[string]interface{} `json:"output,omitempty"`
 	Error     string                 `json:"error,omitempty"`
 	Attempts  int                    `json:"attempts"`
-	AgentUsed string                 `json:"agent_used,omitempty"`
+	// DispatchCount counts protected HTTP transport handoffs, including
+	// uncertain outcomes. Nil means no measurement was recorded.
+	DispatchCount *int   `json:"dispatch_count,omitempty"`
+	AgentUsed     string `json:"agent_used,omitempty"`
 }
 
 // ExecutionStatus represents workflow execution status
@@ -180,19 +185,30 @@ const (
 
 // NewWorkflowEngine creates a new workflow execution engine
 func NewWorkflowEngine(discovery core.Discovery, stateStore WorkflowStateStore, logger core.Logger) *WorkflowEngine {
-	if logger == nil {
-		logger = &core.NoOpLogger{}
+	return newWorkflowEngine(newWorkflowExecutor(discovery, logger), stateStore)
+}
+
+// NewWorkflowEngineWithCredentials authorizes each service attempt through
+// config.Provider. Workflows that require approval or output validation are
+// unsupported on this path and fail before any step can run.
+func NewWorkflowEngineWithCredentials(discovery core.Discovery, stateStore WorkflowStateStore, logger core.Logger, config CredentialConfig) (*WorkflowEngine, error) {
+	executor, err := NewWorkflowExecutorWithCredentials(discovery, logger, config)
+	if err != nil {
+		return nil, err
 	}
+	if isNilBackendValue(discovery) || isNilBackendValue(stateStore) {
+		return nil, fmt.Errorf("protected workflows require discovery and a workflow state store")
+	}
+	return newWorkflowEngine(executor, stateStore), nil
+}
+
+func newWorkflowEngine(executor *WorkflowExecutor, stateStore WorkflowStateStore) *WorkflowEngine {
 	return &WorkflowEngine{
-		discovery: discovery,
-		executor: &WorkflowExecutor{
-			discovery: discovery,
-			client:    NewWorkflowHTTPClient(),
-			logger:    logger,
-		},
+		discovery:  executor.discovery,
+		executor:   executor,
 		stateStore: stateStore,
 		metrics:    NewWorkflowMetrics(),
-		logger:     logger,
+		logger:     executor.logger,
 	}
 }
 
@@ -206,6 +222,7 @@ func (e *WorkflowEngine) SetInterruptController(controller InterruptController) 
 // SetOAuthToken sets the default Bearer token for outbound HTTP requests.
 // This overrides any token auto-configured from TRUVAG3_OAUTH_TOKEN.
 // Per-request tokens set via WithOAuthToken(ctx) still take priority.
+// Protected service calls ignore both token sources.
 //
 // Thread-safe: may be called at runtime from a token refresh goroutine.
 func (e *WorkflowEngine) SetOAuthToken(token string) {
@@ -236,6 +253,17 @@ func (e *WorkflowEngine) ParseWorkflowYAML(yamlData []byte) (*WorkflowDefinition
 
 // ExecuteWorkflow executes a workflow definition
 func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *WorkflowDefinition, inputs map[string]interface{}) (*WorkflowExecution, error) {
+	requestID := observationRequestID(ctx)
+	if e.executor.credentials != nil {
+		// Apply the same checks to Go definitions as to YAML before running
+		// any earlier steps or creating persisted state.
+		if err := e.validateWorkflow(workflow); err != nil {
+			telemetry.RecordSpanError(ctx, err)
+			return nil, fmt.Errorf("workflow validation failed: %w", err)
+		}
+		ctx = withCredentialRun(ctx)
+	}
+
 	// Create execution instance
 	execution := &WorkflowExecution{
 		ID:         uuid.New().String(),
@@ -256,20 +284,26 @@ func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *Workflow
 
 	// Add span event for workflow execution start
 	telemetry.AddSpanEvent(ctx, "workflow_execution_started",
+		attribute.String("request_id", requestID),
 		attribute.String("workflow_id", execution.ID),
 		attribute.String("workflow_name", workflow.Name),
 		attribute.Int("step_count", len(workflow.Steps)),
 	)
 
-	e.logger.InfoWithContext(ctx, "Starting workflow execution", map[string]interface{}{
-		"execution_id":  execution.ID,
-		"workflow_name": workflow.Name,
-		"step_count":    len(workflow.Steps),
-	})
+	if e.logger != nil {
+		e.logger.InfoWithContext(ctx, "Starting workflow execution", map[string]interface{}{
+			"operation":     "workflow_execution_start",
+			"request_id":    requestID,
+			"execution_id":  execution.ID,
+			"workflow_name": workflow.Name,
+			"step_count":    len(workflow.Steps),
+		})
+	}
 
 	// Build DAG from workflow definition
 	dag, err := e.buildDAG(workflow)
 	if err != nil {
+		telemetry.RecordSpanError(ctx, err)
 		return nil, fmt.Errorf("building DAG: %w", err)
 	}
 	execution.DAG = dag
@@ -285,11 +319,31 @@ func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *Workflow
 
 	// Save initial state
 	if err := e.stateStore.SaveExecution(ctx, execution); err != nil {
+		telemetry.RecordSpanError(ctx, err)
 		return nil, fmt.Errorf("saving initial state: %w", err)
 	}
 
 	// Execute the workflow
-	if err := e.executeDAG(ctx, execution, workflow); err != nil {
+	err = e.executeDAG(ctx, execution, workflow)
+	// Wait until all workers have exited. A cancelled request may have
+	// reached its receiver even when cancellation won the results select.
+	if e.executor.credentials != nil {
+		if failure := credentialFailure(ctx); failure != nil {
+			err = errors.Join(failure, err)
+			if errors.Is(failure, ErrActionDenied) {
+				// The DAG also skips transitive dependents that never reach a
+				// worker. Publish their final state before saving the failure.
+				for id, step := range execution.Steps {
+					if dag.GetNode(id).Status == NodeSkipped {
+						step.Status = StepSkipped
+						step.DispatchCount = new(int)
+						step.StartTime = nil
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
 		execution.Status = ExecutionFailed
 		execution.Errors = append(execution.Errors, err)
 		endTime := time.Now()
@@ -300,18 +354,24 @@ func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *Workflow
 
 		// Add span event for workflow failure
 		telemetry.AddSpanEvent(ctx, "workflow_execution_failed",
+			attribute.String("request_id", requestID),
 			attribute.String("workflow_id", execution.ID),
 			attribute.String("error", err.Error()),
 		)
 
 		if updateErr := e.stateStore.UpdateExecution(ctx, execution); updateErr != nil {
 			// Log error but continue with original error
-			e.logger.ErrorWithContext(ctx, "Failed to update execution state on error", map[string]interface{}{
-				"execution_id": execution.ID,
-				"workflow_id":  execution.WorkflowID,
-				"error":        updateErr.Error(),
-				"original_err": err.Error(),
-			})
+			if e.logger != nil {
+				e.logger.ErrorWithContext(ctx, "Failed to update execution state on error", map[string]interface{}{
+					"operation":    "workflow_state_update",
+					"request_id":   requestID,
+					"error_type":   "workflow_state",
+					"execution_id": execution.ID,
+					"workflow_id":  execution.WorkflowID,
+					"error":        updateErr.Error(),
+					"original_err": err.Error(),
+				})
+			}
 		}
 		return execution, err
 	}
@@ -327,25 +387,35 @@ func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *Workflow
 
 	// Add span event for workflow completion
 	telemetry.AddSpanEvent(ctx, "workflow_execution_completed",
+		attribute.String("request_id", requestID),
 		attribute.String("workflow_id", execution.ID),
 		attribute.String("workflow_name", workflow.Name),
 		attribute.Int64("duration_ms", duration.Milliseconds()),
 	)
 
-	e.logger.InfoWithContext(ctx, "Workflow execution completed", map[string]interface{}{
-		"execution_id":  execution.ID,
-		"workflow_name": workflow.Name,
-		"duration_ms":   duration.Milliseconds(),
-	})
+	if e.logger != nil {
+		e.logger.InfoWithContext(ctx, "Workflow execution completed", map[string]interface{}{
+			"operation":     "workflow_execution_complete",
+			"request_id":    requestID,
+			"execution_id":  execution.ID,
+			"workflow_name": workflow.Name,
+			"duration_ms":   duration.Milliseconds(),
+		})
+	}
 
 	// Save final state
 	if err := e.stateStore.UpdateExecution(ctx, execution); err != nil {
 		// Log error but continue
-		e.logger.ErrorWithContext(ctx, "Failed to update final execution state", map[string]interface{}{
-			"execution_id": execution.ID,
-			"workflow_id":  execution.WorkflowID,
-			"error":        err.Error(),
-		})
+		if e.logger != nil {
+			e.logger.ErrorWithContext(ctx, "Failed to update final execution state", map[string]interface{}{
+				"operation":    "workflow_state_update",
+				"request_id":   requestID,
+				"error_type":   "workflow_state",
+				"execution_id": execution.ID,
+				"workflow_id":  execution.WorkflowID,
+				"error":        err.Error(),
+			})
+		}
 	}
 
 	// Update metrics
@@ -354,8 +424,26 @@ func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow *Workflow
 	return execution, nil
 }
 
+// workflowRun holds private, per-execution dispatch data. The in-memory
+// state store may rewrite entries in execution.Steps during step updates,
+// so workers use an immutable index and synchronize output references.
+type workflowRun struct {
+	steps     map[string]*StepExecution
+	calls     map[string]*credentialCall
+	contextMu sync.Mutex
+}
+
 // executeDAG executes the workflow DAG with parallel support
 func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExecution, workflow *WorkflowDefinition) error {
+	run := &workflowRun{steps: maps.Clone(execution.Steps)}
+	if e.executor.credentials != nil {
+		calls := newCredentialCalls(len(workflow.Steps))
+		run.calls = make(map[string]*credentialCall, len(calls))
+		for i, step := range workflow.Steps {
+			run.calls[step.Name] = calls[i]
+		}
+	}
+
 	// Create channels for coordination
 	taskQueue := make(chan *WorkflowTask, 100)
 	results := make(chan *TaskResult, 100)
@@ -363,9 +451,25 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 
 	// Start worker pool
 	var wg sync.WaitGroup
+	// Legacy workflows let accepted tasks drain on a sibling's failure.
+	// Stop the coordinator independently so it cannot enqueue more work.
+	workerCtx := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	if e.executor.credentials != nil {
+		workerCtx = ctx
+	}
+	defer func() {
+		// The coordinator owns task submission. Stop it before closing
+		// the queue, even if authorization or the caller ends the run.
+		cancel()
+		<-done
+		close(taskQueue)
+		wg.Wait()
+	}()
 	for i := 0; i < 5; i++ { // 5 concurrent workers
 		wg.Add(1)
 		go func(workerID int) {
+			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					// Capture panic and convert to error
@@ -377,11 +481,15 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 					select {
 					case <-ctx.Done():
 						// Context already cancelled, log and exit
-						e.logger.Warn("Worker panic with cancelled context", map[string]interface{}{
-							"worker_id": workerID,
-							"panic":     fmt.Sprintf("%v", r),
-							"context":   "cancelled",
-						})
+						if e.logger != nil {
+							e.logger.WarnWithContext(ctx, "Worker panic with cancelled context", map[string]interface{}{
+								"operation":  "workflow_worker_panic",
+								"request_id": observationRequestID(ctx),
+								"worker_id":  workerID,
+								"panic":      fmt.Sprintf("%v", r),
+								"context":    "cancelled",
+							})
+						}
 						return
 					default:
 					}
@@ -409,14 +517,14 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 						return
 					}
 				}
-				wg.Done()
 			}()
-			e.worker(ctx, taskQueue, results)
+			e.worker(workerCtx, run, taskQueue, results, ctx.Done())
 		}(i)
 	}
 
 	// DAG execution loop
 	go func() {
+		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
 				// Capture panic and convert to error
@@ -453,10 +561,9 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 					return
 				}
 			}
-			close(done)
 		}()
 
-		for {
+		for ctx.Err() == nil {
 			// Get ready nodes from DAG
 			readyNodes := execution.DAG.GetReadyNodes()
 
@@ -465,7 +572,11 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 					return // All done
 				}
 				if !execution.DAG.HasRunningNodes() {
-					// Stuck - no progress possible
+					// The last running step may have unblocked a dependent
+					// between the initial ready check and this observation.
+					if len(execution.DAG.GetReadyNodes()) != 0 {
+						continue
+					}
 					return
 				}
 				// Wait for running nodes to complete
@@ -484,9 +595,9 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 				}
 
 				execution.DAG.MarkNodeRunning(nodeID)
-				execution.Steps[nodeID].Status = StepRunning
+				run.steps[nodeID].Status = StepRunning
 				startTime := time.Now()
-				execution.Steps[nodeID].StartTime = &startTime
+				run.steps[nodeID].StartTime = &startTime
 
 				select {
 				case taskQueue <- task:
@@ -515,8 +626,6 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 				// Decide whether to continue or fail based on error strategy
 				if workflow.OnError == nil || workflow.OnError.Strategy != "continue" {
 					// Fail fast on panic
-					close(taskQueue)
-					wg.Wait()
 					return fmt.Errorf("worker panic: %w", result.Error)
 				}
 				// Otherwise continue processing other tasks
@@ -524,93 +633,129 @@ func (e *WorkflowEngine) executeDAG(ctx context.Context, execution *WorkflowExec
 			}
 
 			if result.Error != nil {
-				stepExec.Status = StepFailed
-				stepExec.Error = result.Error.Error()
-
 				// Only update DAG if node exists
 				if execution.DAG.GetNode(result.StepID) != nil {
 					execution.DAG.MarkNodeFailed(result.StepID)
 				}
 
-				// Handle error based on strategy
-				if workflow.OnError != nil && workflow.OnError.Strategy == "continue" {
-					// Continue with other steps
-				} else {
-					// Fail fast
-					close(taskQueue)
-					wg.Wait()
+				// A credential failure is terminal even with "continue". Keep
+				// recording sibling results already in flight before returning it.
+				if e.executor.credentials != nil && isCredentialFailure(result.Error) {
+					_ = stopCredentials(ctx, result.Error)
+				} else if workflow.OnError == nil || workflow.OnError.Strategy != "continue" {
 					return fmt.Errorf("step %s failed: %w", result.StepID, result.Error)
 				}
 			} else {
-				stepExec.Status = StepCompleted
-				stepExec.Output = result.Output
-
-				// Only update DAG if node exists
-				if execution.DAG.GetNode(result.StepID) != nil {
-					execution.DAG.MarkNodeCompleted(result.StepID)
-				}
-
-				// Store step output in context for reference
+				// Publish the result before the DAG makes dependents runnable.
+				run.contextMu.Lock()
 				execution.Context[fmt.Sprintf("steps.%s.output", result.StepID)] = result.Output
+				run.contextMu.Unlock()
+				execution.DAG.MarkNodeCompleted(result.StepID)
 			}
-
-			endTime := time.Now()
-			stepExec.EndTime = &endTime
 
 			// Update state only if step exists
 			if err := e.stateStore.UpdateStepExecution(ctx, execution.WorkflowID, execution.ID, stepExec); err != nil {
 				// Log error but don't fail the step
-				e.logger.ErrorWithContext(ctx, "Failed to update step state", map[string]interface{}{
-					"execution_id": execution.ID,
-					"step_id":      stepExec.StepID,
-					"error":        err.Error(),
-				})
+				if e.logger != nil {
+					e.logger.ErrorWithContext(ctx, "Failed to update step state", map[string]interface{}{
+						"operation":    "workflow_step_update",
+						"request_id":   observationRequestID(ctx),
+						"error_type":   "workflow_state",
+						"execution_id": execution.ID,
+						"step_id":      stepExec.StepID,
+						"error":        err.Error(),
+					})
+				}
 			}
 
 		case <-done:
-			close(taskQueue)
-			wg.Wait()
-			return nil
-
+			return ctx.Err()
 		case <-ctx.Done():
-			close(taskQueue)
-			wg.Wait()
 			return ctx.Err()
 		}
 	}
 }
 
-// worker processes tasks from the queue
-func (e *WorkflowEngine) worker(ctx context.Context, tasks <-chan *WorkflowTask, results chan<- *TaskResult) {
-	for task := range tasks {
-		result := e.executeStep(ctx, task)
+// A skipped dependency normally counts as complete. Skip the whole branch
+// under the same lock so none of its dependents can become runnable.
+func (d *WorkflowDAG) skipBranch(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nodes[id].Status = NodeSkipped
+	d.markDependentsSkipped(id)
+}
 
+// worker processes tasks from the queue
+func (e *WorkflowEngine) worker(ctx context.Context, run *workflowRun, tasks <-chan *WorkflowTask, results chan<- *TaskResult, stopped <-chan struct{}) {
+	for task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		result := e.executeStep(ctx, run, task)
+		if result == nil {
+			task.Execution.DAG.skipBranch(task.StepID)
+			continue
+		}
+		// The worker owns the step until handoff. Record the outcome even
+		// if cancellation prevents the coordinator from reading this result.
+		step := run.steps[task.StepID]
+		if call := run.calls[task.StepID]; call != nil {
+			step.DispatchCount = new(call.dispatches)
+		}
+		end := time.Now()
+		step.EndTime = &end
+		if result.Error != nil {
+			step.Status = StepFailed
+			step.Error = result.Error.Error()
+		} else {
+			step.Status = StepCompleted
+			step.Output = result.Output
+		}
 		select {
 		case results <- result:
-		case <-ctx.Done():
-			return
+		case <-stopped:
+			// The coordinator is no longer consuming results.
 		}
 	}
 }
 
-// executeStep executes a single workflow step
-func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *TaskResult {
+// executeStep returns nil for queued work skipped after a sibling's denial.
+func (e *WorkflowEngine) executeStep(ctx context.Context, run *workflowRun, task *WorkflowTask) *TaskResult {
+	requestID := observationRequestID(ctx)
 	stepDef := task.StepDef
-	stepExec := task.Execution.Steps[task.StepID]
+	stepExec := run.steps[task.StepID]
+	if e.executor.credentials != nil {
+		if failure := credentialFailure(ctx); failure != nil {
+			err := credentialPeerFailure(failure)
+			if err == nil {
+				// The workflow stops admitting work, but this step never
+				// received an authorization decision of its own.
+				return nil
+			}
+			return &TaskResult{StepID: task.StepID, Error: err}
+		}
+	}
 
 	// Add span event for step execution start
 	telemetry.AddSpanEvent(ctx, "workflow_step_started",
+		attribute.String("request_id", requestID),
 		attribute.String("step_id", task.StepID),
 		attribute.String("workflow_id", task.Execution.ID),
 	)
 
-	e.logger.DebugWithContext(ctx, "Starting workflow step execution", map[string]interface{}{
-		"step_id":     task.StepID,
-		"workflow_id": task.Execution.ID,
-	})
+	if e.logger != nil {
+		e.logger.DebugWithContext(ctx, "Starting workflow step execution", map[string]interface{}{
+			"operation":   "workflow_step_start",
+			"request_id":  requestID,
+			"step_id":     task.StepID,
+			"workflow_id": task.Execution.ID,
+		})
+	}
 
 	// Resolve inputs with variable substitution
+	run.contextMu.Lock()
 	resolvedInputs := e.resolveInputs(stepDef.Inputs, task.Execution)
+	run.contextMu.Unlock()
 	stepExec.Input = resolvedInputs
 
 	// HITL: Pre-step approval check (declarative, from YAML config)
@@ -637,12 +782,16 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 		if err != nil {
 			// Fail-fast: HITL check failure halts execution
 			// This ensures sensitive operations cannot bypass approval due to HITL system issues
-			e.logger.ErrorWithContext(ctx, "HITL pre-step check failed", map[string]interface{}{
-				"operation":   "hitl_pre_step_check",
-				"step_id":     task.StepID,
-				"workflow_id": task.Execution.ID,
-				"error":       err.Error(),
-			})
+			if e.logger != nil {
+				e.logger.ErrorWithContext(ctx, "HITL pre-step check failed", map[string]interface{}{
+					"request_id":  requestID,
+					"error_type":  "hitl_pre_step",
+					"operation":   "hitl_pre_step_check",
+					"step_id":     task.StepID,
+					"workflow_id": task.Execution.ID,
+					"error":       err.Error(),
+				})
+			}
 			telemetry.RecordSpanError(ctx, err)
 			return &TaskResult{
 				StepID: task.StepID,
@@ -651,13 +800,17 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 		}
 		if checkpoint != nil {
 			// Step requires human approval - return interrupt result
-			e.logger.InfoWithContext(ctx, "Workflow step interrupted for human approval", map[string]interface{}{
-				"operation":     "hitl_pre_step_interrupt",
-				"step_id":       task.StepID,
-				"workflow_id":   task.Execution.ID,
-				"checkpoint_id": checkpoint.CheckpointID,
-			})
+			if e.logger != nil {
+				e.logger.InfoWithContext(ctx, "Workflow step interrupted for human approval", map[string]interface{}{
+					"request_id":    requestID,
+					"operation":     "hitl_pre_step_interrupt",
+					"step_id":       task.StepID,
+					"workflow_id":   task.Execution.ID,
+					"checkpoint_id": checkpoint.CheckpointID,
+				})
+			}
 			telemetry.AddSpanEvent(ctx, "hitl.workflow_step.interrupted",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", task.StepID),
 				attribute.String("checkpoint_id", checkpoint.CheckpointID),
 			)
@@ -693,6 +846,7 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 		err := fmt.Errorf("no service found for step %s", task.StepID)
 		telemetry.RecordSpanError(ctx, err)
 		telemetry.AddSpanEvent(ctx, "workflow_step_failed",
+			attribute.String("request_id", requestID),
 			attribute.String("step_id", task.StepID),
 			attribute.String("error", err.Error()),
 		)
@@ -721,7 +875,26 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 		stepExec.Attempts = attempt
 
 		// Call the service
-		output, err = e.executor.CallService(stepCtx, service, stepDef.Action, resolvedInputs)
+		output, err = e.executor.callService(stepCtx, service, stepDef.Action, resolvedInputs, run.calls[task.StepID])
+		if e.executor.credentials != nil && isCredentialFailure(err) {
+			telemetry.AddSpanEvent(ctx, "workflow_step_failed",
+				attribute.String("request_id", requestID),
+				attribute.String("step_id", task.StepID),
+				attribute.Int("attempts", stepExec.Attempts),
+				attribute.Int("dispatch_count", run.calls[task.StepID].dispatches),
+			)
+			if e.logger != nil {
+				e.logger.WarnWithContext(ctx, "Protected workflow step stopped", map[string]any{
+					"request_id": requestID, "operation": "workflow_step_stopped",
+					"workflow_id": task.Execution.ID, "step_id": task.StepID,
+					"attempts": stepExec.Attempts, "dispatch_count": run.calls[task.StepID].dispatches,
+					"error_type": "protected_dispatch", "error": err.Error(),
+				})
+			}
+			// Keep the typed cause. Retrying or wrapping it as a HITL
+			// escalation would obscure the host's recovery decision.
+			return &TaskResult{StepID: task.StepID, Error: err}
+		}
 
 		if err == nil {
 			break // Success
@@ -732,6 +905,8 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 			wait := e.calculateBackoff(stepDef.Retry, attempt)
 			select {
 			case <-time.After(wait):
+			case <-credentialAuthorityLost(stepCtx):
+				return &TaskResult{StepID: task.StepID, Error: ErrExecutionAuthorityLost}
 			case <-stepCtx.Done():
 				return &TaskResult{
 					StepID: task.StepID,
@@ -744,16 +919,22 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 	if err != nil {
 		telemetry.RecordSpanError(ctx, err)
 		telemetry.AddSpanEvent(ctx, "workflow_step_failed",
+			attribute.String("request_id", requestID),
 			attribute.String("step_id", task.StepID),
 			attribute.String("error", err.Error()),
 			attribute.Int("attempts", stepExec.Attempts),
 		)
-		e.logger.ErrorWithContext(ctx, "Workflow step failed", map[string]interface{}{
-			"step_id":     task.StepID,
-			"workflow_id": task.Execution.ID,
-			"error":       err.Error(),
-			"attempts":    stepExec.Attempts,
-		})
+		if e.logger != nil {
+			e.logger.ErrorWithContext(ctx, "Workflow step failed", map[string]interface{}{
+				"operation":   "workflow_step_failed",
+				"request_id":  requestID,
+				"error_type":  "workflow_step",
+				"step_id":     task.StepID,
+				"workflow_id": task.Execution.ID,
+				"error":       err.Error(),
+				"attempts":    stepExec.Attempts,
+			})
+		}
 
 		// HITL: Error escalation check
 		// If interrupt controller is available, check if error should be escalated
@@ -768,21 +949,28 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 			}
 			checkpoint, hitlErr := e.interruptController.CheckOnError(ctx, routingStep, err, stepExec.Attempts)
 			if hitlErr != nil {
-				e.logger.WarnWithContext(ctx, "HITL error escalation check failed", map[string]interface{}{
-					"operation":   "hitl_error_escalation_check",
-					"step_id":     task.StepID,
-					"workflow_id": task.Execution.ID,
-					"error":       hitlErr.Error(),
-				})
+				if e.logger != nil {
+					e.logger.WarnWithContext(ctx, "HITL error escalation check failed", map[string]interface{}{
+						"request_id":  requestID,
+						"operation":   "hitl_error_escalation_check",
+						"step_id":     task.StepID,
+						"workflow_id": task.Execution.ID,
+						"error":       hitlErr.Error(),
+					})
+				}
 			} else if checkpoint != nil {
-				e.logger.InfoWithContext(ctx, "Workflow step error escalated for human review", map[string]interface{}{
-					"operation":     "hitl_error_escalation",
-					"step_id":       task.StepID,
-					"workflow_id":   task.Execution.ID,
-					"checkpoint_id": checkpoint.CheckpointID,
-					"attempts":      stepExec.Attempts,
-				})
+				if e.logger != nil {
+					e.logger.InfoWithContext(ctx, "Workflow step error escalated for human review", map[string]interface{}{
+						"request_id":    requestID,
+						"operation":     "hitl_error_escalation",
+						"step_id":       task.StepID,
+						"workflow_id":   task.Execution.ID,
+						"checkpoint_id": checkpoint.CheckpointID,
+						"attempts":      stepExec.Attempts,
+					})
+				}
 				telemetry.AddSpanEvent(ctx, "hitl.workflow_step.error_escalated",
+					attribute.String("request_id", requestID),
 					attribute.String("step_id", task.StepID),
 					attribute.String("checkpoint_id", checkpoint.CheckpointID),
 					attribute.Int("attempts", stepExec.Attempts),
@@ -802,17 +990,22 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 
 	// Add span event for step completion
 	telemetry.AddSpanEvent(ctx, "workflow_step_completed",
+		attribute.String("request_id", requestID),
 		attribute.String("step_id", task.StepID),
 		attribute.String("workflow_id", task.Execution.ID),
 		attribute.Int("attempts", stepExec.Attempts),
 	)
 
-	e.logger.DebugWithContext(ctx, "Workflow step completed", map[string]interface{}{
-		"step_id":     task.StepID,
-		"workflow_id": task.Execution.ID,
-		"agent_used":  stepExec.AgentUsed,
-		"attempts":    stepExec.Attempts,
-	})
+	if e.logger != nil {
+		e.logger.DebugWithContext(ctx, "Workflow step completed", map[string]interface{}{
+			"operation":   "workflow_step_complete",
+			"request_id":  requestID,
+			"step_id":     task.StepID,
+			"workflow_id": task.Execution.ID,
+			"agent_used":  stepExec.AgentUsed,
+			"attempts":    stepExec.Attempts,
+		})
+	}
 
 	// HITL: Post-step output validation check (declarative, from YAML config)
 	// If ValidateOutput is set in step definition and controller is available, check for validation
@@ -843,22 +1036,29 @@ func (e *WorkflowEngine) executeStep(ctx context.Context, task *WorkflowTask) *T
 
 		checkpoint, hitlErr := e.interruptController.CheckAfterStep(ctx, routingStep, stepResult)
 		if hitlErr != nil {
-			e.logger.WarnWithContext(ctx, "HITL post-step check failed", map[string]interface{}{
-				"operation":   "hitl_post_step_check",
-				"step_id":     task.StepID,
-				"workflow_id": task.Execution.ID,
-				"error":       hitlErr.Error(),
-			})
+			if e.logger != nil {
+				e.logger.WarnWithContext(ctx, "HITL post-step check failed", map[string]interface{}{
+					"request_id":  requestID,
+					"operation":   "hitl_post_step_check",
+					"step_id":     task.StepID,
+					"workflow_id": task.Execution.ID,
+					"error":       hitlErr.Error(),
+				})
+			}
 			// Non-fatal: continue if HITL check fails
 		} else if checkpoint != nil {
 			// Output requires validation - return interrupt result
-			e.logger.InfoWithContext(ctx, "Workflow step output requires validation", map[string]interface{}{
-				"operation":     "hitl_post_step_interrupt",
-				"step_id":       task.StepID,
-				"workflow_id":   task.Execution.ID,
-				"checkpoint_id": checkpoint.CheckpointID,
-			})
+			if e.logger != nil {
+				e.logger.InfoWithContext(ctx, "Workflow step output requires validation", map[string]interface{}{
+					"request_id":    requestID,
+					"operation":     "hitl_post_step_interrupt",
+					"step_id":       task.StepID,
+					"workflow_id":   task.Execution.ID,
+					"checkpoint_id": checkpoint.CheckpointID,
+				})
+			}
 			telemetry.AddSpanEvent(ctx, "hitl.workflow_step.output_validation",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", task.StepID),
 				attribute.String("checkpoint_id", checkpoint.CheckpointID),
 			)
@@ -907,7 +1107,7 @@ func (e *WorkflowEngine) buildDAG(workflow *WorkflowDefinition) (*WorkflowDAG, e
 
 // validateWorkflow validates the workflow definition
 func (e *WorkflowEngine) validateWorkflow(workflow *WorkflowDefinition) error {
-	if workflow.Name == "" {
+	if workflow == nil || workflow.Name == "" {
 		return fmt.Errorf("workflow name is required")
 	}
 
@@ -918,6 +1118,14 @@ func (e *WorkflowEngine) validateWorkflow(workflow *WorkflowDefinition) error {
 	// Check for duplicate step names
 	stepNames := make(map[string]bool)
 	for _, step := range workflow.Steps {
+		if e.executor != nil && e.executor.credentials != nil {
+			if step.RequireApproval || step.ValidateOutput || len(step.Parallel) != 0 {
+				return fmt.Errorf("%w: protected workflows do not support human review or nested parallel steps", ErrActionDenied)
+			}
+			if step.Retry != nil && step.Retry.MaxAttempts < 1 {
+				return fmt.Errorf("protected workflow retry max_attempts must be positive")
+			}
+		}
 		if stepNames[step.Name] {
 			return fmt.Errorf("duplicate step name: %s", step.Name)
 		}
@@ -970,6 +1178,7 @@ func (e *WorkflowEngine) validateHITLConfig(workflow *WorkflowDefinition) error 
 		// This is informational, not an error, as controller is set at runtime
 		if (step.RequireApproval || step.ValidateOutput) && e.logger != nil {
 			e.logger.Debug("Step has HITL configuration", map[string]interface{}{
+				"operation":        "workflow_hitl_config",
 				"step_name":        step.Name,
 				"require_approval": step.RequireApproval,
 				"validate_output":  step.ValidateOutput,

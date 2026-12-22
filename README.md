@@ -639,6 +639,7 @@ Each framework module ships with its own README covering interfaces, usage patte
 **Operations:**
 - [Auto-Discovery Guide](docs/operations/AUTO_DISCOVERY_GUIDE.md) — registration, leases, multi-replica behavior
 - [Developer Tools Guide](docs/operations/DEV_TOOLS_GUIDE.md) — Swagger UI and the Registry Viewer
+- [Security Implementation Guide](docs/operations/SECURITY_IMPLEMENTATION_GUIDE.md) — implement a credential provider and verify renewal and revocation
 - [OAuth Security Guide](docs/operations/OAUTH_SECURITY_GUIDE.md) — Bearer + header propagation, runtime token refresh
 
 **Overview:**

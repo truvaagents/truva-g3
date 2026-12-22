@@ -25,11 +25,16 @@ before writing agent code.
 3. [Project Structure](#3-project-structure)
 4. [Step 1: Create the Agent Struct](#4-step-1-create-the-agent-struct)
 5. [Step 2: Configure the Orchestrator](#5-step-2-configure-the-orchestrator)
+   - [Initialize the orchestrator and choose how to authorize calls](#initializeorchestrator-method)
    - [Optional: Enable Agent Skills](#optional-enable-agent-skills)
 6. [Step 3: Register Capabilities](#6-step-3-register-capabilities)
 7. [Step 4: Implement Handlers](#7-step-4-implement-handlers)
    - [Run orchestration more than once in a handler](#run-orchestration-more-than-once-in-a-handler)
+   - [Verify the caller before running a tool](#verify-the-caller-before-running-a-tool)
+   - [Non-streaming handler](#non-streaming-handler-processrequest)
+   - [Report a protected call failure](#report-a-protected-call-failure)
 8. [Step 5: Add SSE Streaming (Streaming Agents Only)](#8-step-5-add-sse-streaming-streaming-agents-only)
+   - [SSE handler](#sse-handler)
 9. [Step 6: Add Session Management (Chat Agents Only)](#9-step-6-add-session-management-chat-agents-only)
 10. [Step 7: Create the Main Entry Point](#10-step-7-create-the-main-entry-point)
    - [Background Jobs: `core.Runnable` and `framework.RegisterRunnable`](#background-jobs-corerunnable-and-frameworkregisterrunnable)
@@ -76,6 +81,15 @@ separate API/worker deployments and new test suites are not required for every a
   [async](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md),
   [scheduling](../orchestration/SCHEDULED_TASKS_GUIDE.md) and
   [HITL](../orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md) guides when applicable.
+  If your agent makes authenticated calls to tools or other agents, read
+  the [Security Implementation Guide](../operations/SECURITY_IMPLEMENTATION_GUIDE.md)
+  before deciding how to verify users and renew credentials.
+- [ ] **Decide who can approve each action.** Which calls need a person's
+  approval? Which need a [current credential for each attempt](#initializeorchestrator-method)?
+  The built-in orchestrator can't combine its approval checkpoints
+  with a credential provider. If a task requires both, review the
+  [approval limits](#151-when-to-use-hitl) before choosing your design.
+  Keep mandatory approvals in place.
 - [ ] **Choose how the agent runs.** Identify the entry points: HTTP JSON,
   server-sent events (SSE), webhooks, queues, scheduled work or calls from other
   agents. For queued work, choose one process or separate API and worker
@@ -235,7 +249,7 @@ TruvaG3 supports two agent patterns. Choose based on your use case:
 Client → POST /orchestrate/natural → Agent → Orchestrator → Tools → JSON Response
 ```
 
-- Uses `orchestrator.ProcessRequest()` — returns complete response
+- The handler below uses `ProcessRequestWithExecution` to get the response and the execution record in one call.
 - Standard HTTP JSON request/response
 - Simpler to implement
 - **Reference implementation:** `examples/agent-with-orchestration`
@@ -248,7 +262,7 @@ Client → POST /orchestrate/natural → Agent → Orchestrator → Tools → JS
 Client → POST /chat/stream → Agent → Orchestrator → Tools → SSE Events (streaming)
 ```
 
-- Uses `orchestrator.ProcessRequestStreaming()` — delivers tokens as they're generated
+- The handler below uses `ProcessRequestStreamingWithExecution` to stream chunks and get the execution record when the call ends.
 - Server-Sent Events (SSE) for real-time delivery
 - Per-step progress callbacks for tool completion events
 - Session management with conversation history
@@ -542,7 +556,7 @@ logger and updates standard AI clients through `SetLogger`. The non-streaming
 constructor returns AI configuration errors instead of silently changing its
 provider policy. If you choose a fallback, retain its diagnostic and report it
 after logger injection, as `PRReviewAgent.reportAIInitialization` does in
-[review_agent.go](../../examples/github-pr-review-agent/review_agent.go).
+[review_agent.go](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/review_agent.go).
 Construct other long-lived helpers after logger injection, or update their
 logger explicitly. Workers without a framework host need explicit logger setup.
 
@@ -564,6 +578,31 @@ The code above uses `ai.NewChainClient()` for multi-provider failover. Key conce
 The orchestrator is initialized **after** the framework starts (because it needs Discovery, which connects to Redis during `framework.Run()`). A registered `core.Runnable` waits cancellably for `GetDiscovery()` and starts it with the framework lifecycle context; see Step 7. Do not copy an unmanaged initializer goroutine from an older example.
 
 ### InitializeOrchestrator Method
+
+**What if the user's token expires while your agent is working?** Suppose
+your DevOps agent checks the health of a cluster, then looks up logs.
+The user's token might expire between those calls. A credential provider
+lets your application check the user's access and supply a current token
+before each attempt.
+
+The startup example below uses the default authentication path. To follow
+the [protected handler examples](#verify-the-caller-before-running-a-tool),
+make two changes.
+
+1. **At startup**, set `deps.Credentials` to a pointer to your
+   `orchestration.CredentialConfig` when you build `deps` in the method
+   below. Do this before calling `CreateResolvedOrchestrator`.
+2. **For each request**, [your handler](#7-step-4-implement-handlers)
+   verifies who the user is and what they can do.
+   Pass those permissions (the user's **grant**) in the Go context you
+   give to `ProcessRequestWithExecution` or `ProcessRequestStreamingWithExecution`.
+
+[Wire an existing agent](../operations/SECURITY_IMPLEMENTATION_GUIDE.md#wire-an-existing-agent)
+shows both changes in Go and explains how to keep each user's grant private.
+
+**Does a person have to approve the action?** The orchestrator rejects
+`deps.Credentials` together with `HITL.Enabled` at startup. Read
+[§15.1](#151-when-to-use-hitl) before choosing this configuration.
 
 ```go
 // your_agent.go (continued)
@@ -1065,7 +1104,7 @@ A diagnostic answer can be useful when a log lookup fails. A later step that
 changes a deployment still needs verified prerequisites. Give these callers
 separate contracts. A successful HTTP response can release dependent steps.
 
-The [DevOps agent](../../examples/devops-chat-agent/investigation.go) registers
+The [DevOps agent](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/investigation.go) registers
 a separate report handler. This registration excerpt uses the existing
 `github.com/truvaagents/truva-g3/core` import and the application's
 `*DevOpsChatAgent` receiver. See `registerInvestigation` for the field hints.
@@ -1087,11 +1126,11 @@ t.RegisterCapability(core.Capability{
    visibility. The [required planning hook](../orchestration/PIPELINE_HOOKS_GUIDE.md)
    can reject a mixed plan before execution. Check resolved arguments and
    enforce restrictions again in each tool.
-2. Evaluate the actual results. The [DevOps evaluator](../../examples/devops-chat-agent/investigation_outcome.go)
+2. Evaluate the actual results. The [DevOps evaluator](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/investigation_outcome.go)
    calls `orchestration.SuccessfulToolData` and checks the typed payload.
    It keeps nonzero command exits and missing evidence visible. A failed run,
    interrupted approval or incomplete stream cannot become a successful report.
-3. Limit consumption to a standalone turn. The [Travel hook](../../examples/travel-chat-agent/investigation.go)
+3. Limit consumption to a standalone turn. The [Travel hook](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/investigation.go)
    checks the delegation and validates the child response. The streaming
    adapter waits for the accepted text before publishing it. No dependent
    action can run on the strength of that response.
@@ -1195,10 +1234,10 @@ func buildVerifiedSummaryRequest(verifiedJSON []byte) (string, map[string]any) {
 ```
 
 `buildVerifiedSummaryRequest` is a helper for this example. In the runnable PR
-reviewer, the [review pipeline calls `summarizeReview`](../../examples/github-pr-review-agent/review_pipeline.go#L161)
-after verification. [`summarizeReview`](../../examples/github-pr-review-agent/analysis_summary.go#L20)
-builds the evidence and supplies the summary instruction. [`investigate`](../../examples/github-pr-review-agent/orchestration_runtime.go#L451)
-passes both to the orchestrator. The [review skill](../../examples/github-pr-review-agent/skills/packages/code-review/pr-review-investigation.json#L25)
+reviewer, the [review pipeline calls `summarizeReview`](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/review_pipeline.go#L161)
+after verification. [`summarizeReview`](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/analysis_summary.go#L20)
+builds the evidence and supplies the summary instruction. [`investigate`](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/orchestration_runtime.go#L451)
+passes both to the orchestrator. The [review skill](https://github.com/truvaagents/truva-g3/blob/main/examples/github-pr-review-agent/skills/packages/code-review/pr-review-investigation.json#L25)
 guides the model once that run starts.
 
 Reuse the HTTP request context so both runs respect the caller's deadline and
@@ -1209,7 +1248,44 @@ parent IDs recorded, Registry Viewer can show both runs under one caller step.
 Use timestamps or spans to see the order in which the runs occurred.
 See [Correlation Taxonomy](../observability/DISTRIBUTED_TRACING_GUIDE.md#correlation-taxonomy).
 
+### Verify the caller before running a tool
+
+Imagine Alice signs in and starts a chat. Bob sends the same chat ID
+with `X-User-ID: Alice`. Anyone can type that header. How do you tell
+whose request it is?
+
+Use your application's sign-in session to identify the caller. A chat ID
+only selects a conversation. Check that the conversation belongs to the
+signed-in user before you read its history or add a message.
+
+The [JSON](#non-streaming-handler-processrequest) and [streaming](#sse-handler)
+handlers below show the protected version of the agent from [Step 2](#initializeorchestrator-method).
+They use two **application helpers** from the
+[Security Implementation Guide](../operations/SECURITY_IMPLEMENTATION_GUIDE.md#when-a-user-asks-a-question).
+
+- `requestAccess(r)` checks the sign-in session and looks up the user's
+  permissions for this request. Implement the session and permission
+  lookups for your application. Never trust a user ID or permissions in
+  a message, header or request metadata.
+- `withGrant(ctx, grant)` passes those verified permissions to your
+  credential provider. It preserves the request deadline and trace.
+
+Configure `deps.Credentials` before using these examples. The context
+alone won't enable per-call checks. If your agent uses the default token
+path, keep the sign-in and ownership checks and omit the provider-specific
+grant handling.
+
 ### Non-Streaming Handler (ProcessRequest)
+
+What if the tool receives a request but the connection drops before you
+get a response? You'll want to find the same call in the tool's records.
+Use `ProcessRequestWithExecution` here. It gives you the execution record
+when one exists, even if the normal response is missing.
+
+Both handlers below use `CallIDs` and `executionIDs` from this example.
+Put them in `handlers.go`. The request ID identifies this run. The trace
+ID can help you find related work across services. One trace can contain
+several runs.
 
 ```go
 // handlers.go
@@ -1231,9 +1307,37 @@ import (
     "go.opentelemetry.io/otel/attribute"
 )
 
+// CallIDs belongs to this application. Both fields are optional.
+type CallIDs struct {
+    RequestID string
+    TraceID   string
+}
+
+func executionIDs(ctx context.Context, response *orchestration.OrchestratorResponse,
+    execution *orchestration.ExecutionResult) CallIDs {
+    ids := CallIDs{TraceID: telemetry.GetTraceContext(ctx).TraceID}
+    id, err := orchestration.ExecutionRequestID(response, execution)
+    if err != nil {
+        // Conflicting or malformed IDs. Preserve the original call error.
+        telemetry.RecordSpanError(ctx, err)
+        return ids
+    }
+    ids.RequestID = id
+    return ids
+}
+
+func (ids CallIDs) addTo(fields map[string]any) {
+    if ids.RequestID != "" {
+        fields["request_id"] = ids.RequestID
+    }
+    if ids.TraceID != "" {
+        fields["trace_id"] = ids.TraceID
+    }
+}
+
 // OrchestrationResponse is the JSON response for non-streaming requests.
 type OrchestrationResponse struct {
-    RequestID     string                              `json:"request_id"`
+    RequestID     string                              `json:"request_id,omitempty"`
     Request       string                              `json:"request"`
     Response      string                              `json:"response"`
     ToolsUsed     []string                            `json:"tools_used"`
@@ -1246,7 +1350,7 @@ type OrchestrationResponse struct {
 func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Request) {
     started, ctx := time.Now(), r.Context()
     outcome, errorType := "failure", ""
-    requestID := core.GetRequestID(ctx)
+    ids := CallIDs{TraceID: telemetry.GetTraceContext(ctx).TraceID}
     defer func() {
         if outcome == "failure" && ctx.Err() != nil {
             outcome, errorType = "cancelled", "cancelled"
@@ -1255,9 +1359,10 @@ func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Re
         telemetry.Counter("orchestration.requests.total", "status", outcome)
         telemetry.Histogram("orchestration.request.duration_ms", float64(duration), "status", outcome)
         fields := map[string]interface{}{
-            "operation": "natural_orchestration", "request_id": requestID,
+            "operation": "natural_orchestration",
             "status": outcome, "duration_ms": duration,
         }
+        ids.addTo(fields)
         if errorType != "" {
             fields["error_type"], fields["error"] = errorType, errorType
             telemetry.RecordSpanError(ctx, fmt.Errorf("%s", errorType))
@@ -1283,8 +1388,7 @@ func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Re
         return
     }
     telemetry.AddSpanEvent(ctx, "request_received",
-        attribute.String("operation", "natural_orchestration"),
-        attribute.String("request_id", requestID))
+        attribute.String("operation", "natural_orchestration"))
     r.Body = http.MaxBytesReader(w, r.Body, a.maxRequestBytes)
     body, err := io.ReadAll(r.Body)
     if err != nil {
@@ -1309,11 +1413,30 @@ func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Re
         fail(http.StatusServiceUnavailable, "initializing", "Orchestrator initializing")
         return
     }
+    _, grant, ok := requestAccess(r)
+    if !ok {
+        fail(http.StatusForbidden, "access_denied", "Access denied")
+        return
+    }
     telemetry.AddSpanEvent(ctx, "orchestration_started",
-        attribute.String("request_id", requestID),
         attribute.Int("request_bytes", len(req.Request)))
-    result, err := orch.ProcessRequest(ctx, req.Request, req.Metadata)
+    ctx = withGrant(ctx, grant)
+    result, execution, err := orch.ProcessRequestWithExecution(ctx, req.Request, req.Metadata)
+    ids = executionIDs(ctx, result, execution)
     if err != nil {
+        // Check protected failures before the AI provider fallback.
+        if status, code, message := protectedFailure(err); status != 0 {
+            errorType = code
+            body := map[string]any{
+                "success": false, "status": status, "code": code,
+                "error": message, "retryable": false,
+            }
+            ids.addTo(body)
+            if err := writeJSON(w, status, body); err != nil {
+                errorType = "response_write"
+            }
+            return
+        }
         var pe core.ProviderError
         if errors.As(err, &pe) && pe.StatusCode() >= 400 && pe.StatusCode() < 500 {
             // Preserve the provider status, but never echo its raw body.
@@ -1323,9 +1446,8 @@ func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Re
         }
         return
     }
-    requestID = result.RequestID
     response := &OrchestrationResponse{
-        RequestID: result.RequestID, Request: req.Request, Response: result.Response,
+        RequestID: ids.RequestID, Request: req.Request, Response: result.Response,
         ToolsUsed: result.AgentsInvolved, ExecutionTime: time.Since(started).String(),
         Confidence: result.Confidence, Metadata: result.Metadata, Clarification: result.Clarification,
     }
@@ -1338,7 +1460,7 @@ func (a *YourAgent) handleNaturalOrchestration(w http.ResponseWriter, r *http.Re
         outcome = "clarification"
     }
     telemetry.AddSpanEvent(ctx, "orchestration_completed",
-        attribute.String("request_id", requestID), attribute.String("status", outcome))
+        attribute.String("request_id", ids.RequestID), attribute.String("status", outcome))
 }
 ```
 
@@ -1347,6 +1469,63 @@ does not prove that the client consumed the response or that every business
 operation succeeded. Preserve the framework's terminal/partial/approval facts
 in the application result contract. The deferred completion block owns metrics
 and logs for validation, orchestration and local delivery failures.
+
+### Report a protected call failure
+
+Suppose the agent asks a tool to generate a report and the connection
+drops. Did the tool start the job? A retry could create a second report.
+If the provider refused the call before it left the agent, you know
+that attempt never reached the tool.
+
+Put this helper in `handlers.go` so both handlers can use it. It uses
+`errors`, `net/http` and `orchestration` from the imports above. These
+response codes are choices for this example API.
+
+```go
+func protectedFailure(err error) (int, string, string) {
+    switch {
+    case errors.Is(err, orchestration.ErrDispatchUncertain):
+        return http.StatusBadGateway, "dispatch_uncertain", "Outcome unknown. Check the result before trying again."
+    case errors.Is(err, orchestration.ErrExecutionAuthorityLost):
+        return http.StatusForbidden, "authority_lost", "Permission to continue has ended."
+    case errors.Is(err, orchestration.ErrActionDenied):
+        return http.StatusForbidden, "action_denied", "This action is not allowed."
+    case errors.Is(err, orchestration.ErrCredentialUnavailable):
+        return http.StatusServiceUnavailable, "credential_unavailable", "Credentials are unavailable."
+    default:
+        return 0, "", ""
+    }
+}
+```
+
+- **Check sign-in separately.** This example uses a browser session and
+  returns 403 when access is refused. If your API authenticates callers
+  with bearer tokens, reject missing or invalid credentials before running
+  the agent with [HTTP 401 and a matching `WWW-Authenticate` challenge](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.2).
+  A user's permission to run a task can end before the session expires.
+  A tool's 401 alone doesn't tell you that the user's sign-in expired.
+- **Never replay an uncertain call automatically.** Configure clients and
+  proxies to avoid automatic retries, even on 502 or 503. The JSON flag
+  only helps clients that read it.
+- **Check uncertainty first.** One call can lose its response while the
+  run loses permission to continue. Stop new work and preserve both
+  outcomes for investigation. The helper picks one safe message for the
+  user. See [how to interpret the dispatch count](../orchestration/ERROR_HANDLING_GUIDE.md#protected-call-failures).
+
+**How do I find the call?** Suppose the JSON error or streaming event
+contains `request_id: "orch-123"`. Look for that value in the agent's logs
+and in the tool's incoming `X-TruvaG3-Request-ID` header. A run can make
+several calls. Match the step and operation, then check the tool's record
+of what it actually did. A local denial can have a request ID even though
+the tool received nothing.
+
+If a protected call fails before the orchestrator returns a run ID, you
+may get only a `trace_id` or neither ID. The examples omit unavailable IDs
+from error responses. If the response and record disagree, the handler
+reports the conflict on the span and leaves out `request_id`. Never
+substitute an incoming caller's ID or a trace ID for this run's ID.
+[Trace and request IDs](../observability/DISTRIBUTED_TRACING_GUIDE.md#correlation-taxonomy)
+help you investigate. They don't prove that a tool ran or that a retry is safe.
 
 ### Error Propagation: Why This Pattern Matters
 
@@ -1384,7 +1563,10 @@ If you break the `%w` chain:
 
 ### Streaming Handler (ProcessWithStreaming)
 
-For streaming agents, the orchestration logic lives in the agent struct (not in the SSE handler), because it needs access to the session store and orchestrator:
+The chat agent loads conversation history and calls the orchestrator.
+Its `ProcessWithStreaming` method returns the [IDs from the JSON example](#non-streaming-handler-processrequest)
+alongside the error. That lets the SSE handler report the same IDs even
+if the stream stops before the final `done` event.
 
 ```go
 // chat_agent.go (continued)
@@ -1428,7 +1610,7 @@ func (a *YourChatAgent) addConversationHistoryMetadata(
 // ProcessWithStreaming processes a query and streams progress via SSE callback.
 func (a *YourChatAgent) ProcessWithStreaming(
     ctx context.Context, sessionID, query string, callback StreamCallback,
-) error {
+) (CallIDs, error) {
     startTime := time.Now()
 
     a.mu.RLock()
@@ -1436,7 +1618,7 @@ func (a *YourChatAgent) ProcessWithStreaming(
     a.mu.RUnlock()
 
     if orch == nil {
-        return fmt.Errorf("orchestrator not initialized")
+        return CallIDs{TraceID: telemetry.GetTraceContext(ctx).TraceID}, fmt.Errorf("orchestrator not initialized")
     }
 
     // 1. Load conversation history for context continuity
@@ -1472,7 +1654,7 @@ func (a *YourChatAgent) ProcessWithStreaming(
     )
 
     // 6. Stream the orchestration response
-    result, err := orch.ProcessRequestStreaming(ctx, query, metadata,
+    result, execution, err := orch.ProcessRequestStreamingWithExecution(ctx, query, metadata,
         func(chunk core.StreamChunk) error {
             // Phase-complete chunks are progress indicators, not content
             if chunk.Metadata != nil && chunk.Metadata["type"] == "phase_complete" {
@@ -1488,22 +1670,24 @@ func (a *YourChatAgent) ProcessWithStreaming(
             return callback.Err()
         },
     )
+    var response *orchestration.OrchestratorResponse
+    if result != nil {
+        response = &result.OrchestratorResponse
+    }
+    ids := executionIDs(ctx, response, execution)
     if err != nil {
-        a.Logger.ErrorWithContext(ctx, "Streaming orchestration failed", map[string]interface{}{
-            "operation":   "process_chat",
-            "error":       "streaming orchestration failed",
-            "error_type":  "orchestration_error",
-            "duration_ms": time.Since(startTime).Milliseconds(),
-        })
-        telemetry.RecordSpanError(ctx, fmt.Errorf("streaming orchestration failed"))
-        return fmt.Errorf("streaming orchestration failed: %w", err)
+        // The SSE handler logs the failure with these IDs.
+        return ids, fmt.Errorf("streaming orchestration failed: %w", err)
+    }
+    if result == nil {
+        return ids, fmt.Errorf("streaming orchestration returned no response")
     }
 
     // Native interruption can return partial output with a nil Go error.
     // Preserve it as partial history and leave this example's success path.
     if result.PartialContent || !result.StreamCompleted || len(result.Errors) > 0 {
         partialMetadata := map[string]interface{}{
-            "request_id":       result.RequestID,
+            "request_id":       ids.RequestID,
             "partial_content":  result.PartialContent,
             "stream_completed": result.StreamCompleted,
             "finish_reason":    result.FinishReason,
@@ -1516,8 +1700,7 @@ func (a *YourChatAgent) ProcessWithStreaming(
             Role: "assistant", Content: result.Response,
             Timestamp: time.Now(), Metadata: partialMetadata,
         })
-        return fmt.Errorf("incomplete streamed response %s: %w",
-            result.RequestID, core.ErrStreamPartiallyCompleted)
+        return ids, core.ErrStreamPartiallyCompleted
     }
 
     // 7. Send token usage stats
@@ -1536,18 +1719,18 @@ func (a *YourChatAgent) ProcessWithStreaming(
 
     // 9. Add completion span event
     telemetry.AddSpanEvent(ctx, "orchestration.completed",
-        attribute.String("request_id", result.RequestID),
+        attribute.String("request_id", ids.RequestID),
         attribute.Int("agents_used", len(result.AgentsInvolved)),
         attribute.Float64("confidence", result.Confidence),
     )
 
     // 10. Send completion event
-    callback.SendDone(result.RequestID, result.AgentsInvolved,
+    callback.SendDone(ids.RequestID, result.AgentsInvolved,
         time.Since(startTime).Milliseconds(), &result.OrchestratorResponse)
 
     // 11. Store assistant response in session history
     assistantMetadata := map[string]interface{}{
-        "request_id":      result.RequestID,
+        "request_id":      ids.RequestID,
         "tools_used":      result.AgentsInvolved,
         "delivery_failed": callback.Err() != nil,
     }
@@ -1562,20 +1745,20 @@ func (a *YourChatAgent) ProcessWithStreaming(
     })
 
     if err := callback.Err(); err != nil {
-        return fmt.Errorf("stream response delivery failed: %w", err)
+        return ids, fmt.Errorf("stream response delivery failed: %w", err)
     }
 
     // 12. Log completion
     a.Logger.InfoWithContext(ctx, "Chat request completed", map[string]interface{}{
         "operation":   "process_chat",
         "session_id":  sessionID,
-        "request_id":  result.RequestID,
+        "request_id":  ids.RequestID,
         "tools_used":  len(result.AgentsInvolved),
         "duration_ms": time.Since(startTime).Milliseconds(),
         "status":      "success",
     })
 
-    return nil
+    return ids, nil
 }
 ```
 
@@ -1684,8 +1867,8 @@ In Travel Chat the backend check is a Redis PING through the session store's
 existing client. An API that only enqueues work checks its queue backend and
 can serve before its separate worker has initialized. A worker that requires
 an orchestrator waits for initialization before consuming tasks. [Travel Chat
-probes](../../examples/travel-chat-agent/handlers.go) and [Async Travel
-roles](../../examples/agent-with-async/main.go).
+probes](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/handlers.go) and [Async Travel
+roles](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-async/main.go).
 
 ```yaml
 livenessProbe:
@@ -1716,7 +1899,7 @@ A transient initial catalog failure needs the same recovery path as a later
 outage. Validate configuration before retrying catalog startup. Run bounded
 attempts with an interval and cancellation from the application's lifecycle.
 Publish the orchestrator only after a successful start and stop it after HTTP
-drains. [Travel Chat startup](../../examples/travel-chat-agent/orchestrator_startup.go).
+drains. [Travel Chat startup](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/orchestrator_startup.go).
 
 ```go
 // Helper functions
@@ -1819,7 +2002,7 @@ type StreamCallback interface {
     SendStep(stepID, tool string, success bool, durationMs int64)
     SendChunk(text string)
     SendDone(requestID string, toolsUsed []string, totalDurationMs int64, response *orchestration.OrchestratorResponse)
-    SendError(code, message string, retryable bool)
+    SendError(code, message string, retryable bool, ids CallIDs)
     SendUsage(promptTokens, completionTokens, totalTokens int)
     SendFinish(reason string)
     Err() error // First local encoding, write or flush failure.
@@ -1870,10 +2053,10 @@ func (c *SSECallback) SendDone(requestID string, toolsUsed []string, totalDurati
     c.sendEvent("done", data)
 }
 
-func (c *SSECallback) SendError(code, message string, retryable bool) {
-    c.sendEvent("error", map[string]interface{}{
-        "code": code, "message": message, "retryable": retryable,
-    })
+func (c *SSECallback) SendError(code, message string, retryable bool, ids CallIDs) {
+    data := map[string]any{"code": code, "message": message, "retryable": retryable}
+    ids.addTo(data)
+    c.sendEvent("error", data)
 }
 
 func (c *SSECallback) SendUsage(promptTokens, completionTokens, totalTokens int) {
@@ -1905,6 +2088,12 @@ func (c *SSECallback) sendEvent(eventType string, data interface{}) {
 
 ### SSE Handler
 
+Use the same [access checks](#verify-the-caller-before-running-a-tool)
+and [error helper](#report-a-protected-call-failure) as the JSON handler.
+Check sign-in and chat ownership before sending the first event. Once
+the stream starts, send one `error` event with `retryable: false` for a
+protected failure. You can't change the HTTP status at that point.
+
 ```go
 type SSEHandler struct {
     agent *YourChatAgent
@@ -1923,6 +2112,7 @@ type ChatRequest struct {
 func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     ctx, started := r.Context(), time.Now()
     callback := NewSSECallback(w)
+    ids := CallIDs{TraceID: telemetry.GetTraceContext(ctx).TraceID}
     outcome, errorType := "failure", "invalid_request"
     defer func() {
         if callback.Err() != nil {
@@ -1934,8 +2124,9 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         recordChatOutcome(started, outcome) // §12: one owner for this metric pair.
         fields := map[string]interface{}{
             "operation": "chat_stream", "status": outcome,
-            "request_id": core.GetRequestID(ctx), "duration_ms": time.Since(started).Milliseconds(),
+            "duration_ms": time.Since(started).Milliseconds(),
         }
+        ids.addTo(fields)
         if outcome == "failure" || outcome == "cancelled" {
             fields["error_type"], fields["error"] = errorType, errorType
             telemetry.RecordSpanError(ctx, fmt.Errorf("%s", errorType))
@@ -1952,68 +2143,87 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         }
         return
     }
-    // 3. Set SSE headers
-    w.Header().Set("Content-Type", "text/event-stream")
-    w.Header().Set("Cache-Control", "no-cache")
-    w.Header().Set("Connection", "keep-alive")
-    w.Header().Set("X-Accel-Buffering", "no") // Disable Nginx buffering
+    userID, grant, ok := requestAccess(r)
+    if !ok || userID == "" {
+        errorType = "access_denied"
+        if err := writeError(w, http.StatusForbidden, "Access denied"); err != nil {
+            errorType = "response_write"
+        }
+        return
+    }
 
-    // 4. Bound and decode exactly one JSON value.
+    // Bound and decode exactly one JSON value before opening the stream.
     r.Body = http.MaxBytesReader(w, r.Body, h.agent.maxRequestBytes)
     body, err := io.ReadAll(r.Body)
     var req ChatRequest
-    if err != nil || json.Unmarshal(body, &req) != nil {
-        callback.SendError("invalid_request", "Invalid or oversized JSON request", false)
+    if err != nil || json.Unmarshal(body, &req) != nil || req.Message == "" {
+        if err := writeError(w, http.StatusBadRequest, "A valid chat message is required"); err != nil {
+            errorType = "response_write"
+        }
         return
     }
 
-    if req.Message == "" {
-        callback.SendError("validation_error", "Message is required", false)
-        return
-    }
-
-    // 6. Create or retrieve session
-    userID := r.Header.Get("X-User-ID")
     sessionID := req.SessionID
+    if sessionID != "" {
+        session := h.agent.sessionStore.Get(sessionID)
+        if session == nil || session.UserID != userID {
+            errorType = "chat_unavailable"
+            if err := writeError(w, http.StatusNotFound, "Chat unavailable"); err != nil {
+                errorType = "response_write"
+            }
+            return
+        }
+    }
+
+    // Check readiness before creating a chat or saving a message.
+    if h.agent.GetOrchestrator() == nil {
+        errorType = "initializing"
+        if err := writeError(w, http.StatusServiceUnavailable, "Orchestrator initializing"); err != nil {
+            errorType = "response_write"
+        }
+        return
+    }
+
+    w.Header().Set("Content-Type", "text/event-stream")
+    w.Header().Set("Cache-Control", "no-cache")
+    w.Header().Set("Connection", "keep-alive")
+    w.Header().Set("X-Accel-Buffering", "no")
     if sessionID == "" {
         session := h.agent.sessionStore.Create(userID, nil)
+        if session == nil || session.ID == "" || session.UserID != userID {
+            errorType = "chat_unavailable"
+            callback.SendError(errorType, "Chat unavailable", false, ids)
+            return
+        }
         sessionID = session.ID
-
         callback.sendEvent("session", map[string]interface{}{"id": sessionID})
+        if callback.Err() != nil {
+            return
+        }
     }
 
-    // Validate session exists (create new if expired)
-    if session := h.agent.sessionStore.Get(sessionID); session == nil {
-        session := h.agent.sessionStore.Create(userID, nil)
-        sessionID = session.ID
-
-        callback.sendEvent("session", map[string]interface{}{"id": sessionID})
-    }
-
-    // 7. Store user message
+    // Store the message only after checking ownership.
     h.agent.sessionStore.AddMessage(sessionID, Message{
         Role:      "user",
         Content:   req.Message,
         Timestamp: time.Now(),
     })
 
-    // 8. Check orchestrator
-    if h.agent.GetOrchestrator() == nil {
-        errorType = "initializing"
-        callback.SendError("service_unavailable", "Orchestrator initializing", true)
-        return
-    }
-
-    // 9. Process with streaming; never offer automatic replay after effects.
+    // Assign to the same ids variable that the deferred log reads.
     errorType = "processing_failed"
-    if err := h.agent.ProcessWithStreaming(ctx, sessionID, req.Message, callback); err != nil {
+    ctx = withGrant(ctx, grant)
+    ids, err = h.agent.ProcessWithStreaming(ctx, sessionID, req.Message, callback)
+    if err != nil {
         if callback.Err() != nil {
             return
         } // Broken transport: no second error frame.
-        if errors.Is(err, core.ErrStreamPartiallyCompleted) {
-            callback.SendError("stream_incomplete", "Stream ended with partial results", false)
+        if status, code, message := protectedFailure(err); status != 0 {
+            errorType = code
+            callback.SendError(code, message, false, ids)
+        } else if errors.Is(err, core.ErrStreamPartiallyCompleted) {
+            callback.SendError("stream_incomplete", "Stream ended with partial results", false, ids)
         } else {
-            callback.SendError("processing_failed", "Chat processing failed", false)
+            callback.SendError("processing_failed", "Chat processing failed", false, ids)
         }
         return
     }
@@ -2021,6 +2231,12 @@ func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     outcome = "success"
 }
 ```
+
+Only an empty `session_id` starts a new chat. A missing chat and a chat
+owned by someone else both return 404. Apply the same ownership check to
+history, listing, rename and delete routes. In a shared store, scope reads
+and writes to the verified owner and chat ID together. Never reuse a chat
+ID for another owner.
 
 ### SSE Event Protocol
 
@@ -2035,7 +2251,7 @@ The SSE protocol used by TruvaG3 streaming agents:
 | `usage` | Token usage stats | `prompt_tokens`, `completion_tokens`, `total_tokens` |
 | `finish` | AI finish reason | `reason` |
 | `done` | This turn's completion | `request_id`, `tools_used`, `total_duration_ms`, optional `clarification` |
-| `error` | Error occurred | `code`, `message`, `retryable` |
+| `error` | Error occurred | `code`, `message`, `retryable`, optional `request_id` and `trace_id` |
 
 ---
 
@@ -2335,7 +2551,7 @@ Use `GetDiscovery()` for runtime reads; direct `Discovery` assignment is for
 configuration before initialization. Stop the application-owned orchestrator
 after `Framework.Run` returns, and guard against a late initializer publishing
 after cleanup has begun. The complete implementation is in
-[agent-with-orchestration/research_agent.go](../../examples/agent-with-orchestration/research_agent.go).
+[agent-with-orchestration/research_agent.go](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-orchestration/research_agent.go).
 This pattern requires the framework release containing `GetDiscovery` and the
 joined HTTP lifecycle; local workspace builds can use the implementation before
 that release is published.
@@ -2551,7 +2767,7 @@ Streaming chat agents that serve a frontend (e.g., `chat-ui`) require additional
 | `REDIS_URL` or structured `TRUVAG3_REDIS_*` | One topology | — | Resolve discovery/session/backend topology consistently; do not combine URL shorthand with structured cluster/Sentinel settings |
 | `PORT` | Yes | — | HTTP server port ([port allocation](https://github.com/truvaagents/truva-g3/blob/main/examples/README.md)) |
 | AI provider key(s) | Yes (at least one) | — | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, etc. |
-| `TRUVAG3_CORS_HEADERS` | Only for a custom header policy | `WithCORSDefaults()` allows all headers | Used only when an explicit option does not overwrite it; preserve the headers actually used by the UI, including `Accept` and `X-User-ID` |
+| `TRUVAG3_CORS_HEADERS` | Only for a custom header policy | `WithCORSDefaults()` allows all headers | Used only when an explicit option does not overwrite it; preserve the headers actually used by the UI, such as `Accept` and, for local demos, `X-User-ID` |
 | `TRUVAG3_SYNTHESIS_MAX_TOKENS` | Recommended | `30000` | Max output tokens for LLM synthesis. Reasoning and visible text share this cap |
 | `TRUVAG3_EXECUTION_DEBUG_STORE_ENABLED` | Recommended | `false` | Stores orchestration DAGs in the versioned DB 0 execution-debug subspace for [Registry Viewer](https://github.com/truvaagents/truva-g3/tree/main/examples/registry-viewer-app) inspection |
 | `TRUVAG3_LLM_DEBUG_ENABLED` | Recommended | `false` | Stores LLM request/response payloads for debugging |
@@ -2563,7 +2779,7 @@ Streaming chat agents that serve a frontend (e.g., `chat-ui`) require additional
 | `TRUVAG3_{PROVIDER}_MODEL_{ALIAS}` | No | Provider default | Model alias overrides (e.g., `TRUVAG3_OPENAI_MODEL_DEFAULT=gpt-5.6-terra`) |
 
 **Common mistakes:**
-- Restrictive custom CORS headers — `WithCORSDefaults()` already allows the local UI headers. An explicit override must still allow `Content-Type`, `Accept`, `X-User-ID` and any other headers the UI sends
+- Restrictive custom CORS headers — `WithCORSDefaults()` already allows the local UI headers. An explicit override must still allow the headers your UI sends. Allowing a header such as `X-User-ID` doesn't verify its value.
 - Low `TRUVAG3_SYNTHESIS_MAX_TOKENS` — the default is 30000 shared output tokens; explicit smaller budgets can truncate complex responses
 - Missing `TRUVAG3_EXECUTION_DEBUG_STORE_ENABLED` — without this, the Registry Viewer's "Execution DAG" tab shows no data, making orchestration debugging harder
 
@@ -2685,7 +2901,7 @@ Use consistent field names across all handlers:
 |-------|------|------|-------------|
 | `operation` | string | Every log | The capability name (e.g., `"process_chat"`, `"natural_orchestration"`) |
 | `session_id` | string | Chat agents | Session identifier |
-| `request_id` | string | After orchestration | Orchestrator-generated request ID |
+| `request_id` | string | When the orchestrator returns an ID | Identifies the run, including a failed run |
 | `status` | string | Completion | `"success"` or `"failure"` |
 | `duration_ms` | int64 | Completion | Operation duration in milliseconds |
 | `error` | string | Error logs | Error message |
@@ -2845,6 +3061,11 @@ The requests below use the illustrative ingress `your-agent.localhost`;
 substitute the chosen example's actual ingress and registered routes. Offline
 builds and fixture checks do not require deployment or a provider call.
 
+The curl commands below target **local demo endpoints**. Some examples
+use `X-User-ID` to label test data. It proves nothing about who sent
+the request. For the protected handlers in this guide, use your
+application's normal signed-in client instead.
+
 ### Test Non-Streaming Agent
 
 ```bash
@@ -2878,6 +3099,20 @@ curl -N -X POST http://your-agent.localhost/chat/stream \
 curl http://your-agent.localhost/chat/session/{session_id}/history | jq .
 ```
 
+**Try two signed-in users.** Give Alice and Bob permission to start
+their own chats. Create a chat as Alice. As Bob, submit Alice's chat ID
+with `X-User-ID: Alice`. Expect 404, no chat events,
+no new messages and no tool calls. Try a signed-out request with that
+header alone. Expect rejection before any chat lookup. Then confirm
+Alice can still open her chat.
+
+**Check a failed call.** Have a local test tool return HTTP 403.
+Compare its incoming `X-TruvaG3-Request-ID` with the JSON error or SSE
+`error` event and the handler's completion log. All three should agree.
+Then deny the call in the provider. You should see no request at the tool.
+If the stream itself breaks, use the server logs because the client may
+never receive the error event.
+
 ### Test Agent Skills
 
 For a skill-enabled Kubernetes example, verify both deployment state and
@@ -2906,9 +3141,11 @@ trace. The full evidence setup and expected fields are documented in
 
 ### Viewing Traces
 
-In the local example cluster, open Jaeger at `http://jaeger.localhost`, select
-your agent's service name, and search by operation (e.g., `POST /chat/stream`)
-or `request_id` from the API response.
+In the local example cluster, open Jaeger at `http://jaeger.localhost`.
+If the error includes a `trace_id`, look up that trace directly. Otherwise,
+search by service and operation (for example, `POST /chat/stream`) around
+the time of the failure. Use `request_id` to find the run in the agent logs.
+A trace will appear in Jaeger only if it was collected and exported.
 
 ---
 
@@ -2924,7 +3161,20 @@ Add HITL approval when your agent's tools can:
 - **Incur costs** — Cloud resource provisioning, paid API calls
 - **Make irreversible changes** — Data deletion, production deployments
 
-Mark these capabilities as sensitive in your `.env`:
+**Check your configuration first.** Imagine your agent can read the
+health of a deployment and restart it. A fresh token for the health
+check doesn't tell you whether a person approved the restart.
+
+`TRUVAG3_HITL_ENABLED=true` turns on `HITL.Enabled`. If you also set
+`deps.Credentials` in [Step 2](#initializeorchestrator-method),
+the orchestrator fails to start with
+`orchestration.ErrInvalidOrchestratorConfig`. Keep required approvals in
+place. If the same action needs both controls, the built-in executors
+[can't combine them](../orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md#protected-execution).
+Don't remove either requirement to make startup succeed.
+
+For an agent using built-in HITL without a per-call provider, mark the
+sensitive capabilities in your `.env` file.
 
 ```bash
 TRUVAG3_HITL_ENABLED=true
@@ -3095,7 +3345,7 @@ return nil
 
 `orchestratorInitializer` and `stopOrchestrator` are application types/methods,
 defined in the complete
-[agent-with-orchestration implementation](../../examples/agent-with-orchestration/research_agent.go).
+[agent-with-orchestration implementation](https://github.com/truvaagents/truva-g3/blob/main/examples/agent-with-orchestration/research_agent.go).
 The initializer uses the framework discovery retry interval and `GetDiscovery()`;
 handlers use a synchronized orchestrator accessor and return HTTP 503 while it
 is unavailable. Cleanup runs after HTTP draining and prevents a late initializer
@@ -3134,6 +3384,7 @@ For additional AI provider keys (`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API
 ## See Also
 
 ### Core Documentation
+- [Security Implementation Guide](../operations/SECURITY_IMPLEMENTATION_GUIDE.md) - Check what a user can do and supply a current credential before each agent or tool call.
 - [orchestration/README.md](https://github.com/truvaagents/truva-g3/blob/main/orchestration/README.md) - Orchestration module reference
 - [docs/orchestration/LLM_PLANNING_PROMPT_GUIDE.md](../orchestration/LLM_PLANNING_PROMPT_GUIDE.md) - PromptConfig deep dive
 - [TOOL_DEVELOPMENT_GUIDE.md](TOOL_DEVELOPMENT_GUIDE.md) - Tool development (counterpart to this guide)
@@ -3142,6 +3393,7 @@ For additional AI provider keys (`GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API
 - [AGENT_SKILLS_GUIDE.md](../orchestration/AGENT_SKILLS_GUIDE.md) - Skill authoring, explicit binding, provider composition, progressive loading, operations, and troubleshooting
 
 ### Advanced Features
+- [Keycloak, Istio and OPA tutorial](../operations/SECURITY_KEYCLOAK_ISTIO_IMPLEMENTATION_GUIDE.md) - Follow a report that outlasts its first access token and see how each tool call is authorized.
 - [HUMAN_IN_THE_LOOP_USER_GUIDE.md](../orchestration/HUMAN_IN_THE_LOOP_USER_GUIDE.md) - Complete HITL guide: checkpoint stores, expiry callbacks, `BuildResumeContext`, status lifecycle, and configuration
 - [ASYNC_ORCHESTRATION_GUIDE.md](../orchestration/ASYNC_ORCHESTRATION_GUIDE.md) - Async task system: HTTP 202 + polling, worker pools, task handlers, progress reporting, HITL integration
 
@@ -3160,9 +3412,9 @@ metric-label rules when generating a new agent. Report such drift in the new
 agent's conformance ledger; it does not override this guide.
 
 The DevOps chat example now uses managed initialization in
-[lifecycle.go](../../examples/devops-chat-agent/lifecycle.go), bounded probes and
+[lifecycle.go](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/lifecycle.go), bounded probes and
 package-initialized metric declarations with matching adapter emitters. Its
-[main.go](../../examples/devops-chat-agent/main.go) installs configured logging
+[main.go](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/main.go) installs configured logging
 before the debug and memory helpers capture it. Its fixtures exercise startup
 cancellation and actual metric exports. Assess the specific copied path; these
 checks do not certify every legacy adapter in the example.

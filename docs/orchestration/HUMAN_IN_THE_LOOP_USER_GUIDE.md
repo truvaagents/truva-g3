@@ -30,6 +30,7 @@ your application supplies the code that processes the approved request.
 ## Table of Contents
 
 - [What is HITL?](#what-is-hitl)
+  - [Protected execution](#protected-execution)
   - [Clarification is a different outcome](#clarification-is-a-different-outcome)
 - [Quick Start](#quick-start)
 - [Core Concepts](#core-concepts)
@@ -79,6 +80,31 @@ User: "Buy 100 shares of AAPL"
  Execute          Stop and
   trade           notify user
 ```
+
+### Protected execution
+
+Suppose the trading service accepts your agent's access token. Does that
+mean you approved buying **100 shares of AAPL**? The token alone can't
+answer that question. You need to see the order and approve the stock,
+quantity and action before the agent submits it.
+
+**Keep the approval step for this trade.** The built-in executors can't
+combine human review with [per-call credentials](../operations/OAUTH_SECURITY_GUIDE.md#credentials-for-long-running-calls).
+They can't verify that a saved approval covers the exact inputs the agent
+is about to send.
+
+Here's what you'll see if you try to combine them.
+
+- **At startup**, setting both `HITL.Enabled` and `deps.Credentials` makes
+  orchestrator construction fail with `ErrInvalidOrchestratorConfig`.
+- **In a workflow**, a step with `RequireApproval` or `ValidateOutput`
+  makes the whole workflow fail validation. Even a price lookup earlier
+  in the workflow won't request credentials or call a tool.
+- **If you use `SmartExecutor` directly**, a protected run rejects an
+  installed interrupt controller, a checkpoint resume, a plan override,
+  parameters resolved in advance or steps your application marks as
+  complete. The orchestrator can still carry its own results from one
+  planning phase to the next.
 
 ### Clarification is a different outcome
 

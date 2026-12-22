@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -66,6 +65,7 @@ type CorrectionCallback func(
 
 // SmartExecutor handles intelligent execution of routing plans
 type SmartExecutor struct {
+	credentials    *credentialPolicy
 	catalog        *AgentCatalog
 	httpClient     *http.Client
 	maxConcurrency int
@@ -169,6 +169,22 @@ func NewSmartExecutor(catalog *AgentCatalog) *SmartExecutor {
 	}
 	emitConfigFallbackMetrics(resolver.diagnostics)
 	return newSmartExecutor(catalog, 5, timeout, maxAttempts, backoff, maxHintWait)
+}
+
+// NewSmartExecutorWithCredentials constructs a SmartExecutor with application-owned
+// authorization on every business call. Invalid declarations fail construction.
+func NewSmartExecutorWithCredentials(catalog *AgentCatalog, config CredentialConfig) (*SmartExecutor, error) {
+	policy, err := newCredentialPolicy(config, nil)
+	if err != nil {
+		return nil, err
+	}
+	if catalog == nil {
+		return nil, fmt.Errorf("%w: protected calls require an agent catalog", ErrInvalidOrchestratorConfig)
+	}
+	e := NewSmartExecutor(catalog)
+	policy.timeout = e.httpClient.Timeout
+	e.credentials = policy
+	return e, nil
 }
 
 // newSmartExecutor is the environment-free construction primitive used by the
@@ -376,7 +392,7 @@ func (e *SmartExecutor) SetAgentInputProcessor(processor AgentInputProcessor) {
 // safeInvokeStepCallback invokes a step callback with panic protection.
 // If the callback panics, the panic is recovered and logged, preventing
 // user callback errors from crashing the executor goroutine.
-func (e *SmartExecutor) safeInvokeStepCallback(cb StepCompleteCallback, stepIndex, totalSteps int, step RoutingStep, result StepResult) {
+func (e *SmartExecutor) safeInvokeStepCallback(ctx context.Context, cb StepCompleteCallback, stepIndex, totalSteps int, step RoutingStep, result StepResult) {
 	if cb == nil {
 		return
 	}
@@ -384,7 +400,10 @@ func (e *SmartExecutor) safeInvokeStepCallback(cb StepCompleteCallback, stepInde
 	defer func() {
 		if r := recover(); r != nil {
 			if e.logger != nil {
-				e.logger.Error("Step callback panicked", map[string]interface{}{
+				e.logger.ErrorWithContext(ctx, "Step callback panicked", map[string]interface{}{
+					"request_id":  observationRequestID(ctx),
+					"error_type":  "callback_panic",
+					"error":       "step callback panicked",
 					"operation":   "step_callback",
 					"step_id":     step.StepID,
 					"step_index":  stepIndex,
@@ -418,8 +437,10 @@ func (e *SmartExecutor) collectSourceDataFromDependencies(ctx context.Context, d
 		if err := json.Unmarshal([]byte(result.Response), &parsed); err != nil {
 			if e.logger != nil {
 				e.logger.WarnWithContext(ctx, "Failed to parse step response for source data", map[string]interface{}{
-					"step_id": result.StepID,
-					"error":   err.Error(),
+					"operation":  "step_source_decode",
+					"request_id": observationRequestID(ctx),
+					"step_id":    result.StepID,
+					"error":      err.Error(),
 				})
 			}
 			continue
@@ -436,9 +457,36 @@ func (e *SmartExecutor) collectSourceDataFromDependencies(ctx context.Context, d
 // respecting dependencies and running steps in parallel where possible.
 // It includes panic recovery for each step to ensure resilience.
 func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*ExecutionResult, error) {
+	if e.credentials != nil && len(GetCompletedSteps(ctx)) != 0 {
+		telemetry.RecordSpanError(ctx, ErrActionDenied)
+		return nil, ErrActionDenied
+	}
+	return e.executePlan(ctx, plan)
+}
+
+// Only the phase coordinator may carry completed results across protected plans.
+func (e *SmartExecutor) executePlan(ctx context.Context, plan *RoutingPlan) (*ExecutionResult, error) {
+	var calls map[string]*credentialCall
+	if e.credentials != nil {
+		if e.unsupportedCredentialPath(ctx) {
+			telemetry.RecordSpanError(ctx, ErrActionDenied)
+			return nil, ErrActionDenied
+		}
+		ctx = withCredentialRun(ctx)
+		ids := newCredentialCalls(len(plan.Steps))
+		calls = make(map[string]*credentialCall, len(ids))
+		for i, step := range plan.Steps {
+			if step.StepID == "" || calls[step.StepID] != nil {
+				telemetry.RecordSpanError(ctx, ErrActionDenied)
+				return nil, ErrActionDenied
+			}
+			calls[step.StepID] = ids[i]
+		}
+	}
 	startTime := time.Now()
 
-	// Extract request_id once for all span events in this function.
+	// Keep the existing baggage identity for result ownership.
+	observationID := observationRequestID(ctx)
 	var requestID string
 	if baggage := telemetry.GetBaggage(ctx); baggage != nil {
 		requestID = baggage["request_id"]
@@ -446,13 +494,14 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 	// Add span event for plan execution start
 	telemetry.AddSpanEvent(ctx, "plan_execution_started",
-		attribute.String("request_id", requestID),
+		attribute.String("request_id", observationID),
 		attribute.String("plan_id", plan.PlanID),
 		attribute.Int("step_count", len(plan.Steps)),
 	)
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Starting plan execution", map[string]interface{}{
+			"request_id":      observationID,
 			"operation":       "execute_plan",
 			"plan_id":         plan.PlanID,
 			"step_count":      len(plan.Steps),
@@ -509,7 +558,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 					}
 					e.logger.DebugWithContext(ctx, "Restored known step outcome", map[string]interface{}{
 						"operation":  operation,
-						"request_id": requestID,
+						"request_id": observationID,
 						"plan_id":    plan.PlanID,
 						"step_id":    stepID,
 					})
@@ -518,7 +567,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 				// Prior-phase step: available for template resolution only
 				e.logger.DebugWithContext(ctx, "Completed step from prior phase (template resolution only)", map[string]interface{}{
 					"operation":  "iterative_phase_context",
-					"request_id": requestID,
+					"request_id": observationID,
 					"plan_id":    plan.PlanID,
 					"step_id":    stepID,
 				})
@@ -527,7 +576,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 		// Span event: pre-population summary
 		telemetry.AddSpanEvent(ctx, "executor.prepopulation.summary",
-			attribute.String("request_id", requestID),
+			attribute.String("request_id", observationID),
 			attribute.String("plan_id", plan.PlanID),
 			attribute.Int("completed_steps_total", len(completedSteps)),
 			attribute.Int("plan_relevant_count", planRelevantCount),
@@ -538,7 +587,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 		if e.logger != nil {
 			e.logger.InfoWithContext(ctx, "Executor pre-population complete", map[string]interface{}{
 				"operation":                "executor_prepopulation",
-				"request_id":               requestID,
+				"request_id":               observationID,
 				"plan_id":                  plan.PlanID,
 				"completed_steps_total":    len(completedSteps),
 				"plan_relevant_count":      planRelevantCount,
@@ -557,14 +606,14 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 		if e.logger != nil {
 			e.logger.InfoWithContext(ctx, "Orchestrator sub-phase split detected", map[string]interface{}{
 				"operation":          "orchestrator_split_detected",
-				"request_id":         requestID,
+				"request_id":         observationID,
 				"plan_id":            plan.PlanID,
 				"orchestrator_steps": boolMapKeys(orchStepIDs),
 				"held_steps":         boolMapKeys(heldStepIDs),
 			})
 		}
 		telemetry.AddSpanEvent(ctx, "executor.orchestrator_split.detected",
-			attribute.String("request_id", requestID),
+			attribute.String("request_id", observationID),
 			attribute.String("plan_id", plan.PlanID),
 			attribute.Int("orchestrator_step_count", len(orchStepIDs)),
 			attribute.Int("held_step_count", len(heldStepIDs)),
@@ -651,7 +700,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 						if e.logger != nil {
 							e.logger.WarnWithContext(ctx, "Plan refinement failed, executing held steps unchanged", map[string]interface{}{
 								"operation":   "plan_refinement_fallback",
-								"request_id":  requestID,
+								"request_id":  observationID,
 								"error":       err.Error(),
 								"duration_ms": refinementDuration.Milliseconds(),
 							})
@@ -672,7 +721,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 		}
 
 		// Find steps that can be executed (all dependencies met)
-		readySteps := e.findReadySteps(plan, executed, stepResults)
+		readySteps := e.findReadySteps(ctx, plan, executed, stepResults)
 
 		// Sub-phase gating: During Round 1, exclude held steps from dispatch.
 		// Held steps wait until orchestrator steps complete and refinement runs.
@@ -704,6 +753,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 				stepIDs[i] = step.StepID
 			}
 			e.logger.DebugWithContext(ctx, "Executing steps in parallel", map[string]interface{}{
+				"request_id":     observationID,
 				"operation":      "parallel_execution",
 				"plan_id":        plan.PlanID,
 				"ready_steps":    stepIDs,
@@ -737,7 +787,11 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 						// Log panic with structured logging
 						if e.logger != nil {
-							e.logger.Error("Step execution panicked", map[string]interface{}{
+							e.logger.ErrorWithContext(ctx, "Step execution panicked", map[string]interface{}{
+								"operation":  "step_execution_panic",
+								"request_id": observationID,
+								"error_type": "step_panic",
+								"error":      "step execution panicked",
 								"step_id":    s.StepID,
 								"agent_name": s.AgentName,
 								"panic":      fmt.Sprintf("%v", r),
@@ -772,9 +826,9 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 						// Invoke step completion callbacks for panicked steps too.
 						// This ensures UI receives step events even for failed steps,
 						// keeping the progress panel count consistent with AgentsInvolved.
-						e.safeInvokeStepCallback(e.onStepComplete, panicStepIndex, len(plan.Steps), s, panicResult)
+						e.safeInvokeStepCallback(ctx, e.onStepComplete, panicStepIndex, len(plan.Steps), s, panicResult)
 						if ctxCallback := GetStepCallback(ctx); ctxCallback != nil {
-							e.safeInvokeStepCallback(ctxCallback, panicStepIndex, len(plan.Steps), s, panicResult)
+							e.safeInvokeStepCallback(ctx, ctxCallback, panicStepIndex, len(plan.Steps), s, panicResult)
 						}
 					}
 					wg.Done()
@@ -792,6 +846,9 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 				stepCtx, autoIncludes := e.buildStepContext(stepCtx, s, stepResultsSnapshot)
 
 				// Execute the step
+				if e.credentials != nil {
+					stepCtx = context.WithValue(stepCtx, credentialCallKey{}, calls[s.StepID])
+				}
 				stepResult := e.executeStep(stepCtx, s)
 				annotateStepExecution(&stepResult, requestID)
 
@@ -828,6 +885,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 				if isHITLInterrupt {
 					if e.logger != nil {
 						e.logger.DebugWithContext(ctx, "Skipping step callback for HITL-interrupted step", map[string]interface{}{
+							"request_id":    observationID,
 							"operation":     "hitl_step_callback_skip",
 							"step_id":       s.StepID,
 							"agent_name":    s.AgentName,
@@ -841,6 +899,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 						ctxCallback := GetStepCallback(ctx)
 						hasCtxCallback := ctxCallback != nil
 						e.logger.DebugWithContext(ctx, "Invoking step callbacks", map[string]interface{}{
+							"request_id":            observationID,
 							"operation":             "step_callback_invoke",
 							"step_id":               s.StepID,
 							"agent_name":            s.AgentName,
@@ -849,10 +908,10 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 							"has_context_callback":  hasCtxCallback,
 						})
 					}
-					e.safeInvokeStepCallback(e.onStepComplete, stepIndex, len(plan.Steps), s, stepResult)
+					e.safeInvokeStepCallback(ctx, e.onStepComplete, stepIndex, len(plan.Steps), s, stepResult)
 					// Also check for per-request callback from context
 					if ctxCallback := GetStepCallback(ctx); ctxCallback != nil {
-						e.safeInvokeStepCallback(ctxCallback, stepIndex, len(plan.Steps), s, stepResult)
+						e.safeInvokeStepCallback(ctx, ctxCallback, stepIndex, len(plan.Steps), s, stepResult)
 					}
 				}
 			}(step)
@@ -861,12 +920,26 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 		// Wait for this batch to complete
 		wg.Wait()
 
+		// Join siblings before returning their evidence. Propagate the typed
+		// refusal through the existing phase error path before any refinement,
+		// correction or continuation can substitute another action.
+		if e.credentials != nil {
+			if err := credentialFailure(ctx); err != nil {
+				result.Success = false
+				result.TotalDuration = time.Since(startTime)
+				result.Metadata["termination_reason"] = "protected_dispatch_stopped"
+				result.Metadata["execution_error"] = err.Error()
+				telemetry.RecordSpanError(ctx, err)
+				return result, err
+			}
+		}
+
 		completedSteps := len(executed)
 		totalSteps := len(plan.Steps)
 
 		// Span event: batch completion (visible in distributed traces)
 		telemetry.AddSpanEvent(ctx, "executor.batch.completed",
-			attribute.String("request_id", requestID),
+			attribute.String("request_id", observationID),
 			attribute.String("plan_id", plan.PlanID),
 			attribute.Int("batch_size", len(readySteps)),
 			attribute.Int("completed_steps", completedSteps),
@@ -876,6 +949,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 		if e.logger != nil {
 			e.logger.DebugWithContext(ctx, "Execution batch completed", map[string]interface{}{
+				"request_id":       observationID,
 				"operation":        "batch_complete",
 				"plan_id":          plan.PlanID,
 				"completed_steps":  completedSteps,
@@ -904,6 +978,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 						if err := e.interruptController.UpdateCheckpointProgress(ctx, checkpoint.CheckpointID, completedStepResults); err != nil {
 							if e.logger != nil {
 								e.logger.WarnWithContext(ctx, "Failed to update checkpoint progress", map[string]interface{}{
+									"request_id":      observationID,
 									"operation":       "hitl_update_progress",
 									"checkpoint_id":   checkpoint.CheckpointID,
 									"completed_steps": len(completedStepResults),
@@ -939,6 +1014,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 					if e.logger != nil {
 						e.logger.InfoWithContext(ctx, "Step-level HITL interrupt detected, returning ErrInterrupted", map[string]interface{}{
+							"request_id":       observationID,
 							"operation":        "hitl_step_interrupt_propagate",
 							"checkpoint_id":    checkpoint.CheckpointID,
 							"interrupted_step": stepResult.StepID,
@@ -948,7 +1024,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 					// Add span event for step-level HITL propagation (visible in distributed traces)
 					telemetry.AddSpanEvent(ctx, "hitl.step_interrupt.propagating",
-						attribute.String("request_id", requestID),
+						attribute.String("request_id", observationID),
 						attribute.String("checkpoint_id", checkpoint.CheckpointID),
 						attribute.String("interrupted_step", stepResult.StepID),
 						attribute.String("interrupt_point", string(checkpoint.InterruptPoint)),
@@ -990,7 +1066,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 	// Add span event for plan execution completion
 	telemetry.AddSpanEvent(ctx, "plan_execution_completed",
-		attribute.String("request_id", requestID),
+		attribute.String("request_id", observationID),
 		attribute.String("plan_id", plan.PlanID),
 		attribute.Bool("success", result.Success),
 		attribute.Int("failed_steps", failedSteps),
@@ -1000,6 +1076,7 @@ func (e *SmartExecutor) Execute(ctx context.Context, plan *RoutingPlan) (*Execut
 
 	if e.logger != nil {
 		e.logger.InfoWithContext(ctx, "Plan execution finished", map[string]interface{}{
+			"request_id":   observationID,
 			"operation":    "execute_plan_complete",
 			"plan_id":      plan.PlanID,
 			"success":      result.Success,
@@ -1299,9 +1376,9 @@ func (e *SmartExecutor) skipStepsWithFailedDeps(
 		skipped++
 
 		// Invoke step completion callbacks for skipped steps too.
-		e.safeInvokeStepCallback(e.onStepComplete, skippedStepIndex, len(plan.Steps), step, skippedResult)
+		e.safeInvokeStepCallback(ctx, e.onStepComplete, skippedStepIndex, len(plan.Steps), step, skippedResult)
 		if ctxCallback := GetStepCallback(ctx); ctxCallback != nil {
-			e.safeInvokeStepCallback(ctxCallback, skippedStepIndex, len(plan.Steps), step, skippedResult)
+			e.safeInvokeStepCallback(ctx, ctxCallback, skippedStepIndex, len(plan.Steps), step, skippedResult)
 		}
 	}
 	return skipped
@@ -1310,7 +1387,7 @@ func (e *SmartExecutor) skipStepsWithFailedDeps(
 // findReadySteps identifies steps that can be executed.
 // A step is ready when all its dependencies have been successfully executed.
 // This enables parallel execution of independent steps.
-func (e *SmartExecutor) findReadySteps(plan *RoutingPlan, executed map[string]bool, results map[string]*StepResult) []RoutingStep {
+func (e *SmartExecutor) findReadySteps(ctx context.Context, plan *RoutingPlan, executed map[string]bool, results map[string]*StepResult) []RoutingStep {
 	var ready []RoutingStep
 
 	for _, step := range plan.Steps {
@@ -1343,7 +1420,8 @@ func (e *SmartExecutor) findReadySteps(plan *RoutingPlan, executed map[string]bo
 		if allDepsReady {
 			ready = append(ready, step)
 			if e.logger != nil {
-				e.logger.Debug("Step ready for execution", map[string]interface{}{
+				e.logger.DebugWithContext(ctx, "Step ready for execution", map[string]interface{}{
+					"request_id":   observationRequestID(ctx),
 					"operation":    "dependency_resolution",
 					"step_id":      step.StepID,
 					"agent_name":   step.AgentName,
@@ -1352,7 +1430,8 @@ func (e *SmartExecutor) findReadySteps(plan *RoutingPlan, executed map[string]bo
 				})
 			}
 		} else if e.logger != nil {
-			e.logger.Debug("Step blocked by dependency", map[string]interface{}{
+			e.logger.DebugWithContext(ctx, "Step blocked by dependency", map[string]interface{}{
+				"request_id":   observationRequestID(ctx),
 				"operation":    "dependency_resolution",
 				"step_id":      step.StepID,
 				"agent_name":   step.AgentName,
@@ -1390,6 +1469,8 @@ func (e *SmartExecutor) buildStepContext(ctx context.Context, step RoutingStep, 
 				// Log parsing failure - this could indicate a non-JSON response from a tool
 				if e.logger != nil {
 					e.logger.WarnWithContext(ctx, "Failed to parse dependency response as JSON for template interpolation", map[string]interface{}{
+						"operation":    "dependency_decode",
+						"request_id":   observationRequestID(ctx),
 						"step_id":      step.StepID,
 						"dependency":   depID,
 						"error":        err.Error(),
@@ -1417,10 +1498,7 @@ func (e *SmartExecutor) buildStepContext(ctx context.Context, step RoutingStep, 
 	// succeeds without relying on error-recovery layers.
 	var autoIncludes []templateAutoInclude
 	if params, ok := step.Metadata["parameters"].(map[string]interface{}); ok {
-		var requestID string
-		if baggage := telemetry.GetBaggage(ctx); baggage != nil {
-			requestID = baggage["request_id"]
-		}
+		requestID := observationRequestID(ctx)
 		// Collect all template strings from parameters, recursing into arrays and nested maps.
 		templateStrings := collectTemplateStrings(params)
 		for _, strVal := range templateStrings {
@@ -1468,7 +1546,7 @@ func (e *SmartExecutor) buildStepContext(ctx context.Context, step RoutingStep, 
 							}
 						}
 						telemetry.AddSpanEvent(ctx, "orchestration.template.dependency_inclusion",
-							attribute.String("request_id", GetRequestID(ctx)),
+							attribute.String("request_id", requestID),
 							attribute.String("reason", reason),
 							attribute.String("step_id", step.StepID),
 							attribute.String("referenced_step", referencedStepID))
@@ -1523,6 +1601,8 @@ func (e *SmartExecutor) collectDependencyResults(ctx context.Context, dependsOn 
 				if err != nil {
 					if e.logger != nil {
 						e.logger.WarnWithContext(ctx, "Failed to marshal dependency response", map[string]interface{}{
+							"operation":  "dependency_encode",
+							"request_id": observationRequestID(ctx),
 							"dependency": depID,
 							"error":      err.Error(),
 						})
@@ -2310,6 +2390,7 @@ func buildRemediationContinuationNote(
 //
 // Example: {"lat": "{{geocode.latitude}}"} becomes {"lat": 35.6762} after geocode step completes
 func (e *SmartExecutor) interpolateParameters(
+	ctx context.Context,
 	params map[string]interface{},
 	depResults map[string]map[string]interface{},
 ) map[string]interface{} {
@@ -2327,7 +2408,8 @@ func (e *SmartExecutor) interpolateParameters(
 			}
 		}
 		if len(templateParams) > 0 {
-			e.logger.Info("Template interpolation starting", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "Template interpolation starting", map[string]interface{}{
+				"request_id":           observationRequestID(ctx),
 				"operation":            "template_interpolation_start",
 				"param_count":          len(params),
 				"template_params":      templateParams,
@@ -2339,7 +2421,7 @@ func (e *SmartExecutor) interpolateParameters(
 
 	interpolated := make(map[string]interface{})
 	for key, value := range params {
-		interpolated[key] = e.interpolateValue(value, depResults)
+		interpolated[key] = e.interpolateValue(ctx, value, depResults)
 	}
 
 	return interpolated
@@ -2348,17 +2430,17 @@ func (e *SmartExecutor) interpolateParameters(
 // interpolateValue recursively interpolates templates in values.
 // Handles strings, arrays, and nested maps to ensure templates are resolved
 // at all levels of the parameter structure.
-func (e *SmartExecutor) interpolateValue(value interface{}, depResults map[string]map[string]interface{}) interface{} {
+func (e *SmartExecutor) interpolateValue(ctx context.Context, value interface{}, depResults map[string]map[string]interface{}) interface{} {
 	switch v := value.(type) {
 	case string:
 		// Direct string - substitute templates
-		return e.substituteTemplates(v, depResults)
+		return e.substituteTemplates(ctx, v, depResults)
 
 	case []interface{}:
 		// Array - recursively interpolate each element
 		result := make([]interface{}, len(v))
 		for i, elem := range v {
-			result[i] = e.interpolateValue(elem, depResults)
+			result[i] = e.interpolateValue(ctx, elem, depResults)
 		}
 		return result
 
@@ -2366,7 +2448,7 @@ func (e *SmartExecutor) interpolateValue(value interface{}, depResults map[strin
 		// Nested map - recursively interpolate each value
 		result := make(map[string]interface{})
 		for k, val := range v {
-			result[k] = e.interpolateValue(val, depResults)
+			result[k] = e.interpolateValue(ctx, val, depResults)
 		}
 		return result
 
@@ -2387,6 +2469,7 @@ func (e *SmartExecutor) interpolateValue(value interface{}, depResults map[strin
 //   - Numeric values (float64, int) are preserved when template is the entire string
 //   - Complex types (maps, slices) are converted to string representation
 func (e *SmartExecutor) substituteTemplates(
+	ctx context.Context,
 	template string,
 	depResults map[string]map[string]interface{},
 ) interface{} {
@@ -2402,7 +2485,8 @@ func (e *SmartExecutor) substituteTemplates(
 		for i, m := range matches {
 			templateRefs[i] = m[0]
 		}
-		e.logger.Info("Template substitution starting", map[string]interface{}{
+		e.logger.InfoWithContext(ctx, "Template substitution starting", map[string]interface{}{
+			"request_id":      observationRequestID(ctx),
 			"operation":       "template_substitution_start",
 			"original_value":  template,
 			"templates_found": templateRefs,
@@ -2423,7 +2507,8 @@ func (e *SmartExecutor) substituteTemplates(
 		if !stepExists {
 			// Step not found in dependencies - this is likely a configuration error
 			if e.logger != nil {
-				e.logger.Warn("TEMPLATE RESOLUTION FAILED: Step not found", map[string]interface{}{
+				e.logger.WarnWithContext(ctx, "TEMPLATE RESOLUTION FAILED: Step not found", map[string]interface{}{
+					"request_id":        observationRequestID(ctx),
 					"operation":         "template_step_not_found",
 					"template":          template,
 					"requested_step_id": stepID,
@@ -2438,7 +2523,8 @@ func (e *SmartExecutor) substituteTemplates(
 
 		// INFO: Log if case normalization was applied
 		if actualStepID != stepID && e.logger != nil {
-			e.logger.Info("Template step ID normalized (case-insensitive)", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "Template step ID normalized (case-insensitive)", map[string]interface{}{
+				"request_id":         observationRequestID(ctx),
 				"operation":          "case_normalization_applied",
 				"original_step_id":   stepID,
 				"normalized_step_id": actualStepID,
@@ -2449,7 +2535,8 @@ func (e *SmartExecutor) substituteTemplates(
 		// Normalize field path - add "response." prefix if missing (LLMs sometimes omit it)
 		normalizedPath, pathNormalized := normalizeFieldPath(fieldPath)
 		if pathNormalized && e.logger != nil {
-			e.logger.Info("Template field path normalized (added response prefix)", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "Template field path normalized (added response prefix)", map[string]interface{}{
+				"request_id":      observationRequestID(ctx),
 				"operation":       "path_normalization_applied",
 				"original_path":   fieldPath,
 				"normalized_path": normalizedPath,
@@ -2463,7 +2550,8 @@ func (e *SmartExecutor) substituteTemplates(
 			if e.logger != nil {
 				// Get a sample of the step data structure for debugging
 				stepDataSample := describeStepDataStructure(stepData)
-				e.logger.Warn("TEMPLATE RESOLUTION FAILED: Field not found", map[string]interface{}{
+				e.logger.WarnWithContext(ctx, "TEMPLATE RESOLUTION FAILED: Field not found", map[string]interface{}{
+					"request_id":          observationRequestID(ctx),
 					"operation":           "template_field_not_found",
 					"template":            template,
 					"step_id":             actualStepID,
@@ -2480,7 +2568,8 @@ func (e *SmartExecutor) substituteTemplates(
 
 		// INFO: Log successful resolution
 		if e.logger != nil {
-			e.logger.Info("TEMPLATE RESOLVED SUCCESSFULLY", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "TEMPLATE RESOLVED SUCCESSFULLY", map[string]interface{}{
+				"request_id":        observationRequestID(ctx),
 				"operation":         "template_resolution_success",
 				"template":          template,
 				"step_id":           actualStepID,
@@ -2511,7 +2600,8 @@ func (e *SmartExecutor) substituteTemplates(
 		if !stepExists {
 			failedCount++
 			if e.logger != nil {
-				e.logger.Warn("TEMPLATE RESOLUTION FAILED: Step not found (multi-template)", map[string]interface{}{
+				e.logger.WarnWithContext(ctx, "TEMPLATE RESOLUTION FAILED: Step not found (multi-template)", map[string]interface{}{
+					"request_id":        observationRequestID(ctx),
 					"operation":         "template_step_not_found",
 					"template":          fullMatch,
 					"requested_step_id": stepID,
@@ -2524,7 +2614,8 @@ func (e *SmartExecutor) substituteTemplates(
 
 		// Log if case normalization was applied
 		if actualStepID != stepID && e.logger != nil {
-			e.logger.Info("Template step ID normalized (case-insensitive)", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "Template step ID normalized (case-insensitive)", map[string]interface{}{
+				"request_id":         observationRequestID(ctx),
 				"operation":          "case_normalization_applied",
 				"original_step_id":   stepID,
 				"normalized_step_id": actualStepID,
@@ -2535,7 +2626,8 @@ func (e *SmartExecutor) substituteTemplates(
 		// Normalize field path - add "response." prefix if missing
 		normalizedPath, pathNormalized := normalizeFieldPath(fieldPath)
 		if pathNormalized && e.logger != nil {
-			e.logger.Info("Template field path normalized (added response prefix)", map[string]interface{}{
+			e.logger.InfoWithContext(ctx, "Template field path normalized (added response prefix)", map[string]interface{}{
+				"request_id":      observationRequestID(ctx),
 				"operation":       "path_normalization_applied",
 				"original_path":   fieldPath,
 				"normalized_path": normalizedPath,
@@ -2550,7 +2642,8 @@ func (e *SmartExecutor) substituteTemplates(
 			result = strings.Replace(result, fullMatch, resolvedStr, 1)
 
 			if e.logger != nil {
-				e.logger.Info("TEMPLATE RESOLVED SUCCESSFULLY (multi-template)", map[string]interface{}{
+				e.logger.InfoWithContext(ctx, "TEMPLATE RESOLVED SUCCESSFULLY (multi-template)", map[string]interface{}{
+					"request_id":        observationRequestID(ctx),
 					"operation":         "template_resolution_success",
 					"template":          fullMatch,
 					"step_id":           actualStepID,
@@ -2562,7 +2655,8 @@ func (e *SmartExecutor) substituteTemplates(
 		} else {
 			failedCount++
 			if e.logger != nil {
-				e.logger.Warn("TEMPLATE RESOLUTION FAILED: Field not found (multi-template)", map[string]interface{}{
+				e.logger.WarnWithContext(ctx, "TEMPLATE RESOLUTION FAILED: Field not found (multi-template)", map[string]interface{}{
+					"request_id":        observationRequestID(ctx),
 					"operation":         "template_field_not_found",
 					"template":          fullMatch,
 					"step_id":           actualStepID,
@@ -2576,7 +2670,8 @@ func (e *SmartExecutor) substituteTemplates(
 
 	// INFO: Log final substitution summary
 	if e.logger != nil {
-		e.logger.Info("Template substitution completed", map[string]interface{}{
+		e.logger.InfoWithContext(ctx, "Template substitution completed", map[string]interface{}{
+			"request_id":      observationRequestID(ctx),
 			"operation":       "template_substitution_complete",
 			"original_value":  template,
 			"final_value":     result,
@@ -2719,6 +2814,7 @@ func normalizeFieldPath(fieldPath string) (string, bool) {
 func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepResult {
 	startTime := time.Now()
 
+	requestID := observationRequestID(ctx)
 	// Per-step span for the executor — bridges the gap in Jaeger between the
 	// phase span and the tool's HTTP server span. Span name includes the
 	// step_id so each step shows up distinctly in the flame graph.
@@ -2734,12 +2830,14 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 	// Add span event for step execution start
 	telemetry.AddSpanEvent(ctx, "step_execution_started",
+		attribute.String("request_id", requestID),
 		attribute.String("step_id", step.StepID),
 		attribute.String("agent_name", step.AgentName),
 	)
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Starting step execution", map[string]interface{}{
+			"request_id": requestID,
 			"operation":  "step_execution_start",
 			"step_id":    step.StepID,
 			"agent_name": step.AgentName,
@@ -2762,6 +2860,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		telemetry.SetSpanAttributes(ctx,
 			attribute.Bool("step.success", result.Success),
 			attribute.Int("step.attempts", result.Attempts),
+			attribute.Int("step.dispatch_count", result.DispatchCount),
 			attribute.Int64("step.duration_ms", time.Since(startTime).Milliseconds()),
 		)
 		if !result.Success && result.Error != "" {
@@ -2774,15 +2873,6 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	if capabilityErr != nil {
 		telemetry.RecordSpanError(ctx, capabilityErr)
 		if e.logger != nil {
-			// Preserve local execution identity; direct callers may provide only
-			// the core request context or W3C baggage.
-			requestID := GetRequestID(ctx)
-			if requestID == "" {
-				requestID = core.GetRequestID(ctx)
-			}
-			if requestID == "" {
-				requestID = telemetry.GetBaggage(ctx)["request_id"]
-			}
 			fields := map[string]interface{}{
 				"step_id":    step.StepID,
 				"agent_name": step.AgentName,
@@ -2800,6 +2890,22 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		return result
 	}
 	result.Capability = capability
+	var call *credentialCall
+	if e.credentials != nil {
+		call, _ = ctx.Value(credentialCallKey{}).(*credentialCall)
+		err := credentialStop(ctx)
+		if call == nil || e.unsupportedCredentialPath(ctx) {
+			err = ErrActionDenied
+		}
+		if err != nil {
+			result.Error = stopCredentials(ctx, err).Error()
+			telemetry.RecordSpanError(ctx, err)
+			result.EndTime = time.Now()
+			result.Duration = time.Since(startTime)
+			return result
+		}
+		call.operation = step.AgentName + "." + capability
+	}
 
 	// =========================================================================
 	// PHASE 1: Agent Discovery (before HITL to ensure valid agent)
@@ -2811,6 +2917,9 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		telemetry.RecordSpanError(ctx, err)
 		if e.logger != nil {
 			e.logger.ErrorWithContext(ctx, "Agent not found in catalog", map[string]interface{}{
+				"request_id": requestID,
+				"error_type": "agent_not_found",
+				"error":      err.Error(),
 				"operation":  "agent_discovery",
 				"step_id":    step.StepID,
 				"agent_name": step.AgentName,
@@ -2825,11 +2934,12 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Agent discovered successfully", map[string]interface{}{
+			"request_id":    requestID,
 			"operation":     "agent_discovery",
 			"step_id":       step.StepID,
 			"agent_name":    step.AgentName,
 			"agent_id":      agentInfo.Registration.ID,
-			"agent_address": agentInfo.Registration.Address,
+			"agent_address": e.logDestination(agentInfo.Registration.Address),
 		})
 	}
 
@@ -2856,6 +2966,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	if usePreResolved {
 		if e.logger != nil {
 			e.logger.InfoWithContext(ctx, "Using pre-resolved parameters from HITL checkpoint", map[string]interface{}{
+				"request_id":           requestID,
 				"operation":            "hitl_resume_params",
 				"step_id":              step.StepID,
 				"pre_resolved_step_id": preResolvedStepID,
@@ -2864,6 +2975,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			})
 		}
 		telemetry.AddSpanEvent(ctx, "hitl.resume.using_approved_params",
+			attribute.String("request_id", requestID),
 			attribute.String("step_id", step.StepID),
 			attribute.Int("param_count", len(preResolved)),
 		)
@@ -2891,7 +3003,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	} else {
 		// Exact references take precedence, including prior-phase step results.
 		bindingSources, _ := ctx.Value(dependencyResultsKey).(map[string]map[string]interface{})
-		parameters = e.interpolateParameters(parameters, bindingSources)
+		parameters = e.interpolateParameters(ctx, parameters, bindingSources)
 		originalParams, _ := step.Metadata["parameters"].(map[string]interface{})
 		if result.Metadata == nil {
 			result.Metadata = make(map[string]interface{})
@@ -2902,14 +3014,10 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		// When hybrid resolution is enabled, it uses intelligent name-matching and optional LLM
 		// micro-resolution instead of brittle template substitution.
 
-		// Direct stderr logging for guaranteed visibility (bypasses logger filtering).
-		// #nosec G706 -- values are framework-generated identifiers/booleans for diagnostics only.
-		log.Printf("[TRUVAG3-EXEC-V2] Step %s: depends=%d, useHybrid=%v, resolverSet=%v",
-			step.StepID, len(step.DependsOn), e.useHybridResolution, e.hybridResolver != nil)
-
-		// Also log via framework logger for structured output
 		if e.logger != nil {
 			e.logger.InfoWithContext(ctx, "Hybrid resolution check", map[string]interface{}{
+				"operation":             "hybrid_resolution_check",
+				"request_id":            requestID,
 				"step_id":               step.StepID,
 				"depends_on_count":      len(step.DependsOn),
 				"use_hybrid_resolution": e.useHybridResolution,
@@ -2924,6 +3032,8 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			capabilityForResolution = missingParameterCapability(capabilityForResolution, parameters)
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "findCapabilitySchema result", map[string]interface{}{
+					"operation":      "capability_schema_lookup",
+					"request_id":     requestID,
 					"step_id":        step.StepID,
 					"capability":     capability,
 					"schema_found":   capabilityForResolution != nil,
@@ -2946,9 +3056,10 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				if err != nil {
 					if e.logger != nil {
 						e.logger.WarnWithContext(ctx, "Hybrid resolution failed, falling back to template interpolation", map[string]interface{}{
-							"operation": "hybrid_resolution_fallback",
-							"step_id":   step.StepID,
-							"error":     err.Error(),
+							"request_id": requestID,
+							"operation":  "hybrid_resolution_fallback",
+							"step_id":    step.StepID,
+							"error":      err.Error(),
 						})
 					}
 					// Fall through to template interpolation below
@@ -2969,6 +3080,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 					if e.logger != nil {
 						e.logger.InfoWithContext(ctx, "HYBRID RESOLUTION APPLIED", map[string]interface{}{
+							"request_id":      requestID,
 							"operation":       "hybrid_parameter_resolution",
 							"step_id":         step.StepID,
 							"capability":      capability,
@@ -2979,6 +3091,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 					// Add telemetry for hybrid resolution success
 					telemetry.AddSpanEvent(ctx, "hybrid_resolution_applied",
+						attribute.String("request_id", requestID),
 						attribute.String("step_id", step.StepID),
 						attribute.String("capability", capability),
 						attribute.Int("resolved_count", len(resolutionResult.Parameters)),
@@ -3014,10 +3127,11 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if depResults == nil {
 			depResults = map[string]map[string]interface{}{}
 		}
-		interpolated := e.interpolateParameters(parameters, depResults)
+		interpolated := e.interpolateParameters(ctx, parameters, depResults)
 		if interpolated != nil {
 			if e.logger != nil {
 				e.logger.DebugWithContext(ctx, "Template parameters interpolated", map[string]interface{}{
+					"request_id":   requestID,
 					"operation":    "parameter_interpolation",
 					"step_id":      step.StepID,
 					"original":     parameters,
@@ -3066,12 +3180,12 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		result.Metadata["dispatch_count"] = 0
 		telemetry.RecordSpanError(ctx, bindingErr)
 		telemetry.AddSpanEvent(ctx, "parameter.binding.rejected",
-			attribute.String("request_id", GetRequestID(ctx)), attribute.String("step_id", step.StepID),
+			attribute.String("request_id", requestID), attribute.String("step_id", step.StepID),
 			attribute.String("reason", "shape_mismatch"), attribute.Int("dispatch_count", 0))
 		telemetry.Counter("orchestration.parameter.binding_rejected", "module", telemetry.ModuleOrchestration, "reason", "shape_mismatch")
 		if e.logger != nil {
 			e.logger.ErrorWithContext(ctx, "Exact binding is incompatible with capability input", map[string]interface{}{
-				"operation": "parameter_binding", "request_id": GetRequestID(ctx), "step_id": step.StepID,
+				"operation": "parameter_binding", "request_id": requestID, "step_id": step.StepID,
 				"error_type": "shape_mismatch", "error": bindingErr.Error(), "dispatch_count": 0,
 			})
 		}
@@ -3085,6 +3199,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			schemaParams = len(capabilitySchema.Parameters)
 		}
 		e.logger.InfoWithContext(ctx, "TYPE COERCION CHECK", map[string]interface{}{
+			"request_id":            requestID,
 			"operation":             "type_coercion_entry",
 			"step_id":               step.StepID,
 			"capability":            capability,
@@ -3101,6 +3216,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// Telemetry: Add span event for distributed tracing visibility
 			// This allows operators to see coercion events in trace visualization tools
 			telemetry.AddSpanEvent(ctx, "type_coercion_applied",
+				attribute.String("request_id", requestID),
 				attribute.Int("coercions_count", len(coercionLog)),
 				attribute.String("capability", capability),
 				attribute.String("step_id", step.StepID),
@@ -3117,6 +3233,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// This includes both type coercions (string->number) and object field extractions (map->string)
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "TYPE COERCION APPLIED", map[string]interface{}{
+					"request_id":     requestID,
 					"operation":      "type_coercion",
 					"step_id":        step.StepID,
 					"capability":     capability,
@@ -3153,10 +3270,6 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// rather than send untransformed data downstream. Observe, then mark the step failed and
 			// skip the HTTP call (per the executor's per-step error path). Error handling order per
 			// DISTRIBUTED_TRACING_GUIDE.md Pattern 4: RecordSpanError → SpanEvent → Metrics → Log.
-			requestID := ""
-			if bag := telemetry.GetBaggage(ctx); bag != nil {
-				requestID = bag["request_id"]
-			}
 			telemetry.RecordSpanError(ctx, aiErr)
 			telemetry.AddSpanEvent(ctx, "result_trim.agent_input_failed",
 				attribute.String("request_id", requestID),
@@ -3165,10 +3278,11 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				attribute.String("error", aiErr.Error()),
 			)
 			if registry := core.GetGlobalMetricsRegistry(); registry != nil {
-				registry.Counter("orchestration.result_trim.agent_input_failed", "agent_name", step.AgentName)
+				registry.Counter("orchestration.result_trim.agent_input_failed", "module", telemetry.ModuleOrchestration, "agent_name", step.AgentName)
 			}
 			if e.logger != nil {
 				e.logger.ErrorWithContext(ctx, "Agent input processing failed; aborting dispatch (fail-closed)", map[string]interface{}{
+					"error_type": "agent_input",
 					"operation":  "result_trim_agent_input_failed",
 					"request_id": requestID,
 					"step_id":    step.StepID,
@@ -3201,6 +3315,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if err != nil {
 			if e.logger != nil {
 				e.logger.WarnWithContext(ctx, "HITL pre-step check failed, continuing execution", map[string]interface{}{
+					"request_id": requestID,
 					"operation":  "hitl_pre_step_check",
 					"step_id":    step.StepID,
 					"agent_name": step.AgentName,
@@ -3212,6 +3327,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// Step requires human approval - return interrupt result
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "Step execution interrupted for human approval", map[string]interface{}{
+					"request_id":          requestID,
 					"operation":           "hitl_pre_step_interrupt",
 					"step_id":             step.StepID,
 					"agent_name":          step.AgentName,
@@ -3221,6 +3337,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				})
 			}
 			telemetry.AddSpanEvent(ctx, "hitl.step.interrupted",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", step.StepID),
 				attribute.String("checkpoint_id", checkpoint.CheckpointID),
 			)
@@ -3255,10 +3372,6 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	// dependency skip sweep missed a template-induced failure, or the
 	// regeneration budget was exhausted on a genuinely difficult plan.
 	if unresolved := findUnresolvedFrameworkMacros(parameters); len(unresolved) > 0 {
-		requestID := ""
-		if baggage := telemetry.GetBaggage(ctx); baggage != nil {
-			requestID = baggage["request_id"]
-		}
 
 		err := fmt.Errorf(
 			"step %s refusing to dispatch: %d unresolved framework template(s) remain in parameters: %s — "+
@@ -3313,6 +3426,9 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		telemetry.RecordSpanError(ctx, err)
 		if e.logger != nil {
 			e.logger.ErrorWithContext(ctx, "Capability endpoint not found", map[string]interface{}{
+				"request_id": requestID,
+				"error_type": "capability_not_found",
+				"error":      err.Error(),
 				"operation":  "capability_resolution",
 				"step_id":    step.StepID,
 				"agent_name": step.AgentName,
@@ -3376,13 +3492,14 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		isTransientErrorDetected := false // Reset for each attempt - tracks if LLM identified transient error
 
 		if e.logger != nil {
-			e.logger.DebugWithContext(ctx, "Making HTTP call to agent", map[string]interface{}{
+			e.logger.DebugWithContext(ctx, "Preparing HTTP call to agent", map[string]interface{}{
+				"request_id":   requestID,
 				"operation":    "agent_http_call",
 				"step_id":      step.StepID,
 				"agent_name":   step.AgentName,
 				"attempt":      attempt,
 				"max_attempts": maxAttempts,
-				"url":          url,
+				"url":          e.logDestination(url),
 				"capability":   capability,
 			})
 		}
@@ -3412,15 +3529,29 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// Tools expect raw parameters (default for backward compatibility)
 			response, responseBody, err = e.callTool(callCtx, url, parameters)
 		}
+		if call != nil && call.dispatches == result.DispatchCount {
+			// Preparation or authorization failed before the HTTP handoff.
+			if !isCredentialFailure(err) {
+				err = stopCredentials(ctx, ErrActionDenied)
+				telemetry.RecordSpanError(ctx, err)
+			}
+			result.Error = err.Error()
+			break
+		}
 		result.DispatchCount++
 		dispatch := StepDispatch{Number: result.DispatchCount, Parameters: cloneParameterMap(parameters), Response: responseBody, Success: err == nil}
 		if err != nil {
 			dispatch.Error = err.Error()
 		}
 		result.Dispatches = append(result.Dispatches, dispatch)
+		if call != nil && isCredentialFailure(err) {
+			result.Error = err.Error()
+			break
+		}
 		if err == nil {
 			if e.logger != nil {
 				e.logger.DebugWithContext(ctx, "Agent HTTP call successful", map[string]interface{}{
+					"request_id":      requestID,
 					"operation":       "agent_http_response",
 					"step_id":         step.StepID,
 					"agent_name":      step.AgentName,
@@ -3471,7 +3602,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "Component forbids retry; stopping step", map[string]interface{}{
 					"operation": "step_retry_stopped", "step_id": step.StepID,
-					"request_id":  retryObservationRequestID(ctx),
+					"request_id":  requestID,
 					"http_status": status, "reason": "component_retry_forbidden",
 				})
 			}
@@ -3516,6 +3647,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			if analysisErr != nil {
 				if e.logger != nil {
 					e.logger.WarnWithContext(ctx, "LLM error analysis failed", map[string]interface{}{
+						"request_id":  requestID,
 						"operation":   "error_analysis_failed",
 						"step_id":     step.StepID,
 						"capability":  capability,
@@ -3530,6 +3662,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				// retries are owned by this executor, not the resilience module.
 				if e.logger != nil {
 					e.logger.DebugWithContext(ctx, "Error delegated to resilience module", map[string]interface{}{
+						"request_id":  requestID,
 						"operation":   "resilience_delegation",
 						"step_id":     step.StepID,
 						"capability":  capability,
@@ -3548,6 +3681,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				// Include error details and suggested changes for complete visibility in distributed traces
 				suggestedChangesJSON, _ := json.Marshal(analysisResult.SuggestedChanges)
 				telemetry.AddSpanEvent(ctx, "llm_error_analysis_retry",
+					attribute.String("request_id", requestID),
 					attribute.String("step_id", step.StepID),
 					attribute.String("capability", capability),
 					attribute.Int("http_status", httpStatus),
@@ -3568,6 +3702,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				if e.logger != nil {
 					if hasChanges {
 						e.logger.InfoWithContext(ctx, "LLM error analysis suggests retry with parameter changes", map[string]interface{}{
+							"request_id":        requestID,
 							"operation":         "error_analysis_retry",
 							"step_id":           step.StepID,
 							"capability":        capability,
@@ -3578,6 +3713,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 						})
 					} else {
 						e.logger.InfoWithContext(ctx, "LLM error analysis suggests retry with same parameters (transient)", map[string]interface{}{
+							"request_id":       requestID,
 							"operation":        "error_analysis_retry_same_params",
 							"step_id":          step.StepID,
 							"capability":       capability,
@@ -3612,6 +3748,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				// LLM determined this error is not fixable
 				if e.logger != nil {
 					e.logger.InfoWithContext(ctx, "LLM error analysis: not retryable", map[string]interface{}{
+						"request_id":  requestID,
 						"operation":   "error_analysis_no_retry",
 						"step_id":     step.StepID,
 						"capability":  capability,
@@ -3621,6 +3758,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				}
 
 				telemetry.AddSpanEvent(ctx, "llm_error_analysis_no_retry",
+					attribute.String("request_id", requestID),
 					attribute.String("step_id", step.StepID),
 					attribute.String("reason", analysisResult.Reason),
 				)
@@ -3646,6 +3784,8 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 					if len(sourceData) == 0 && !e.semanticRetryForIndependentSteps {
 						if e.logger != nil {
 							e.logger.DebugWithContext(ctx, "Skipping semantic retry for independent step (disabled by config)", map[string]interface{}{
+								"operation":  "semantic_retry_skip",
+								"request_id": requestID,
 								"step_id":    step.StepID,
 								"capability": capability,
 							})
@@ -3685,6 +3825,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 								// Telemetry: Record semantic retry
 								correctedJSON, _ := json.Marshal(reResult.CorrectedParameters)
 								telemetry.AddSpanEvent(ctx, "semantic_retry_applied",
+									attribute.String("request_id", requestID),
 									attribute.String("step_id", step.StepID),
 									attribute.String("capability", capability),
 									attribute.String("analysis", reResult.Analysis),
@@ -3707,6 +3848,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 								if e.logger != nil {
 									e.logger.InfoWithContext(ctx, "SEMANTIC RETRY: Applying corrected parameters", map[string]interface{}{
+										"request_id":           requestID,
 										"operation":            "semantic_retry_applied",
 										"step_id":              step.StepID,
 										"capability":           capability,
@@ -3734,6 +3876,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 						// Re-resolution failed or said don't retry
 						if reErr != nil && e.logger != nil {
 							e.logger.WarnWithContext(ctx, "Semantic retry failed", map[string]interface{}{
+								"request_id":       requestID,
 								"operation":        "semantic_retry_failed",
 								"step_id":          step.StepID,
 								"error":            reErr.Error(),
@@ -3753,6 +3896,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 					isTransientErrorDetected = true // Flag to skip isNonRetryableToolError check below
 					if e.logger != nil {
 						e.logger.InfoWithContext(ctx, "Transient error detected, continuing with resilience retry", map[string]interface{}{
+							"request_id":  requestID,
 							"operation":   "transient_error_resilience_retry",
 							"step_id":     step.StepID,
 							"capability":  capability,
@@ -3762,6 +3906,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 						})
 					}
 					telemetry.AddSpanEvent(ctx, "transient_error_resilience_retry",
+						attribute.String("request_id", requestID),
 						attribute.String("step_id", step.StepID),
 						attribute.String("capability", capability),
 						attribute.Int("http_status", httpStatus),
@@ -3797,6 +3942,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			// Telemetry: Add span event for validation feedback attempt
 			// Include error details for complete visibility in distributed traces
 			telemetry.AddSpanEvent(ctx, "validation_feedback_started",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", step.StepID),
 				attribute.String("capability", capability),
 				attribute.Int("validation_retry", validationRetries),
@@ -3813,6 +3959,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "Type error detected, requesting LLM correction", map[string]interface{}{
+					"request_id":       requestID,
 					"operation":        "validation_feedback",
 					"step_id":          step.StepID,
 					"capability":       capability,
@@ -3834,6 +3981,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 					// Serialize corrected params for visibility in distributed traces
 					correctedParamsJSON, _ := json.Marshal(correctedParams)
 					telemetry.AddSpanEvent(ctx, "validation_feedback_success",
+						attribute.String("request_id", requestID),
 						attribute.String("step_id", step.StepID),
 						attribute.Int("retries_used", validationRetries),
 						attribute.String("corrected_params", truncateTelemetryPreview(string(correctedParamsJSON), 500)),
@@ -3845,6 +3993,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 					if e.logger != nil {
 						e.logger.DebugWithContext(ctx, "Parameters corrected by LLM", map[string]interface{}{
+							"request_id": requestID,
 							"operation":  "validation_feedback_success",
 							"step_id":    step.StepID,
 							"capability": capability,
@@ -3864,6 +4013,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 			// Correction failed
 			telemetry.AddSpanEvent(ctx, "validation_feedback_failed",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", step.StepID),
 				attribute.String("reason", "llm_correction_failed"),
 			)
@@ -3875,6 +4025,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 			if e.logger != nil {
 				e.logger.WarnWithContext(ctx, "LLM parameter correction failed", map[string]interface{}{
+					"request_id": requestID,
 					"operation":  "validation_feedback_failed",
 					"step_id":    step.StepID,
 					"capability": capability,
@@ -3891,6 +4042,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if !transientHTTPStatus(status) && !isTransientErrorDetected && isNonRetryableToolError(responseBody) {
 			// Telemetry: Record that we stopped early due to non-retryable error
 			telemetry.AddSpanEvent(ctx, "non_retryable_error_detected",
+				attribute.String("request_id", requestID),
 				attribute.String("step_id", step.StepID),
 				attribute.String("capability", capability),
 				attribute.Int("attempt", attempt),
@@ -3902,6 +4054,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 			if e.logger != nil {
 				e.logger.InfoWithContext(ctx, "Non-retryable error detected, stopping retries", map[string]interface{}{
+					"request_id": requestID,
 					"operation":  "non_retryable_error",
 					"step_id":    step.StepID,
 					"capability": capability,
@@ -3931,7 +4084,8 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if e.logger != nil {
 			logData := map[string]interface{}{
 				"operation":    "agent_http_call_failed",
-				"request_id":   retryObservationRequestID(ctx),
+				"error_type":   "component_http",
+				"request_id":   requestID,
 				"step_id":      step.StepID,
 				"agent_name":   step.AgentName,
 				"attempt":      attempt,
@@ -3958,9 +4112,9 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			strategy = "server_hint"
 		}
 		// Span event for retry backoff visibility in Jaeger (Pattern 6: request_id first)
-		retryRequestID := retryObservationRequestID(ctx)
+
 		telemetry.AddSpanEvent(ctx, "step.retry.backoff",
-			attribute.String("request_id", retryRequestID),
+			attribute.String("request_id", requestID),
 			attribute.String("step_id", step.StepID),
 			attribute.String("agent_name", step.AgentName),
 			attribute.Int("attempt", attempt),
@@ -3971,7 +4125,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		if e.logger != nil {
 			e.logger.DebugWithContext(ctx, "Waiting before retry", map[string]interface{}{
 				"operation":  "retry_delay",
-				"request_id": retryRequestID,
+				"request_id": requestID,
 				"step_id":    step.StepID,
 				"agent_name": step.AgentName,
 				"attempt":    attempt,
@@ -3983,9 +4137,12 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+		case <-credentialAuthorityLost(ctx):
+			timer.Stop()
+			retryCanceled = true
 		case <-timer.C:
 		}
-		if ctx.Err() != nil {
+		if retryCanceled || ctx.Err() != nil {
 			retryCanceled = true
 			break
 		}
@@ -4002,7 +4159,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 	// failure-pattern analyzer reads — distinct from Attempts because
 	// maxAttempts varies per step (orchestrator capabilities cap at 1;
 	// tools default to 3).
-	if !result.Success && result.Attempts >= maxAttempts {
+	if !result.Success && result.Attempts >= maxAttempts && (call == nil || credentialFailure(ctx) == nil) {
 		result.RetryExhausted = true
 	}
 
@@ -4014,6 +4171,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			if hitlErr != nil {
 				if e.logger != nil {
 					e.logger.WarnWithContext(ctx, "HITL post-step check failed", map[string]interface{}{
+						"request_id": requestID,
 						"operation":  "hitl_post_step_check",
 						"step_id":    step.StepID,
 						"agent_name": step.AgentName,
@@ -4025,6 +4183,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				// Output requires validation - return interrupt result
 				if e.logger != nil {
 					e.logger.InfoWithContext(ctx, "Step output requires validation", map[string]interface{}{
+						"request_id":    requestID,
 						"operation":     "hitl_post_step_interrupt",
 						"step_id":       step.StepID,
 						"agent_name":    step.AgentName,
@@ -4032,6 +4191,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 					})
 				}
 				telemetry.AddSpanEvent(ctx, "hitl.step.output_validation",
+					attribute.String("request_id", requestID),
 					attribute.String("step_id", step.StepID),
 					attribute.String("checkpoint_id", checkpoint.CheckpointID),
 				)
@@ -4044,6 +4204,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 			if hitlErr != nil {
 				if e.logger != nil {
 					e.logger.WarnWithContext(ctx, "HITL error escalation check failed", map[string]interface{}{
+						"request_id": requestID,
 						"operation":  "hitl_error_escalation_check",
 						"step_id":    step.StepID,
 						"agent_name": step.AgentName,
@@ -4055,6 +4216,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 				// Error escalated to human
 				if e.logger != nil {
 					e.logger.InfoWithContext(ctx, "Step error escalated for human review", map[string]interface{}{
+						"request_id":    requestID,
 						"operation":     "hitl_error_escalation",
 						"step_id":       step.StepID,
 						"agent_name":    step.AgentName,
@@ -4063,6 +4225,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 					})
 				}
 				telemetry.AddSpanEvent(ctx, "hitl.step.error_escalated",
+					attribute.String("request_id", requestID),
 					attribute.String("step_id", step.StepID),
 					attribute.String("checkpoint_id", checkpoint.CheckpointID),
 					attribute.Int("attempts", result.Attempts),
@@ -4074,6 +4237,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 	// Add span event for step completion
 	telemetry.AddSpanEvent(ctx, "step_execution_completed",
+		attribute.String("request_id", requestID),
 		attribute.String("step_id", step.StepID),
 		attribute.String("agent_name", step.AgentName),
 		attribute.Bool("success", result.Success),
@@ -4087,6 +4251,7 @@ func (e *SmartExecutor) executeStep(ctx context.Context, step RoutingStep) StepR
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Step execution completed", map[string]interface{}{
+			"request_id":  requestID,
 			"operation":   "step_execution_complete",
 			"step_id":     step.StepID,
 			"agent_name":  step.AgentName,
@@ -4536,8 +4701,9 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 	// Log request details at DEBUG level
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "HTTP request to component", map[string]interface{}{
+			"request_id":  observationRequestID(ctx),
 			"operation":   "component_http_request",
-			"url":         url,
+			"url":         e.logDestination(url),
 			"method":      "POST",
 			"body_length": len(body),
 		})
@@ -4547,33 +4713,33 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 	// #nosec G704 -- component URL is resolved from trusted registry/discovery state.
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
+		if e.credentials != nil {
+			telemetry.RecordSpanError(ctx, ErrActionDenied)
+			return "", "", stopCredentials(ctx, ErrActionDenied)
+		}
 		return "", "", fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	// OAuth Bearer token: per-request context token takes priority over configured token.
-	// Scenario 1 (user pass-through): token set via WithOAuthToken(ctx, token)
-	// Scenario 2 (M2M): token set via OrchestratorConfig.OAuthToken / TRUVAG3_OAUTH_TOKEN
-	if token := GetOAuthToken(ctx); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	} else if configToken := e.getOAuthToken(); configToken != "" {
-		req.Header.Set("Authorization", "Bearer "+configToken)
-	}
-
-	// Propagated headers: config defaults first, then context overrides.
-	// Reserved headers (Authorization, Content-Type, X-TruvaG3-*) are skipped
-	// to prevent accidental override of framework-managed headers.
-	if configHeaders := e.getPropagatedHeaders(); len(configHeaders) > 0 {
-		for k, v := range configHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
-			}
+	defaults := e.getPropagatedHeaders()
+	if e.credentials == nil {
+		// OAuth Bearer token: per-request context token takes priority over configured token.
+		// Scenario 1 (user pass-through): token set via WithOAuthToken(ctx, token)
+		// Scenario 2 (M2M): token set via OrchestratorConfig.OAuthToken / TRUVAG3_OAUTH_TOKEN
+		if token := GetOAuthToken(ctx); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		} else if configToken := e.getOAuthToken(); configToken != "" {
+			req.Header.Set("Authorization", "Bearer "+configToken)
 		}
-	}
-	if ctxHeaders := GetPropagatedHeaders(ctx); len(ctxHeaders) > 0 {
-		for k, v := range ctxHeaders {
-			if !isReservedPropagationHeader(k) {
-				req.Header.Set(k, v)
+
+		// Propagated headers: config defaults first, then context overrides.
+		// Reserved headers (Authorization, Content-Type, X-TruvaG3-*) are skipped
+		// to prevent accidental override of framework-managed headers.
+		for _, headers := range []map[string]string{defaults, GetPropagatedHeaders(ctx)} {
+			for k, v := range headers {
+				if !isReservedPropagationHeader(k) {
+					req.Header.Set(k, v)
+				}
 			}
 		}
 	}
@@ -4581,15 +4747,7 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 	// Propagate orchestration context as explicit framework headers. The traced
 	// HTTP client also propagates W3C baggage; these headers are the
 	// telemetry-independent fallback for framework receivers.
-	bag := telemetry.GetBaggage(ctx)
-	requestID, originalRequestID := bag["request_id"], bag["original_request_id"]
-	if correlation, managed := requestCorrelationFromContext(ctx); managed &&
-		correlation.RequestID != "" && correlation.RequestID == GetRequestID(ctx) {
-		requestID, originalRequestID = correlation.RequestID, correlation.OriginalRequestID
-	}
-	if requestID != "" {
-		req.Header.Set("X-TruvaG3-Request-ID", requestID)
-	}
+	setOutboundRequestIDs(ctx, req)
 	if conversationID := conversationIDForOutboundHeader(ctx); conversationID != "" {
 		req.Header.Set("X-TruvaG3-Conversation-ID", conversationID)
 	}
@@ -4619,9 +4777,6 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 			req.Header.Set("X-TruvaG3-Plan-ID", planID)
 		}
 	}
-	if originalRequestID != "" {
-		req.Header.Set("X-TruvaG3-Original-Request-ID", originalRequestID)
-	}
 	// Propagate investigation owner for nested agent delegation.
 	// When a parent orchestrator delegates to a child orchestrator agent,
 	// the child's MemoryEnrichmentHook uses this header to skip claiming
@@ -4632,27 +4787,40 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 		}
 	}
 
-	// Make the request.
-	// #nosec G704 -- component URL is resolved from trusted registry/discovery state.
-	resp, err := e.httpClient.Do(req)
+	var resp *http.Response
+	if e.credentials != nil {
+		call, _ := ctx.Value(credentialCallKey{}).(*credentialCall)
+		if call == nil {
+			telemetry.RecordSpanError(ctx, ErrActionDenied)
+			return "", "", stopCredentials(ctx, ErrActionDenied)
+		}
+		resp, err = e.credentials.send(req, body, call.operation, call, defaults)
+	} else {
+		// #nosec G704 -- component URL is resolved from trusted registry/discovery state.
+		resp, err = e.httpClient.Do(req)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("request failed: %w", err)
 	}
 	receivedAt := time.Now().UTC()
 	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			if e.logger != nil {
-				e.logger.Warn("Error closing response body", map[string]interface{}{
-					"url":   url,
-					"error": closeErr.Error(),
-				})
-			}
+		if closeErr := resp.Body.Close(); closeErr != nil && e.logger != nil {
+			e.logger.WarnWithContext(ctx, "Error closing response body", map[string]interface{}{
+				"operation":  "component_response_close",
+				"request_id": observationRequestID(ctx),
+				"url":        e.logDestination(url),
+				"error":      "response body close failed",
+				"error_type": "response_close",
+			})
 		}
 	}()
 
 	// Read response body (always, even on error - needed for type error detection)
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
+		if e.credentials != nil {
+			return "", "", uncertainComponentResponse(ctx, resp.StatusCode)
+		}
 		return "", "", &componentHTTPError{cause: fmt.Errorf("failed to read response body: %w", readErr),
 			status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), receivedAt: receivedAt}
 	}
@@ -4666,7 +4834,10 @@ func (e *SmartExecutor) callComponentWithBody(ctx context.Context, url string, b
 
 	// Parse successful response
 	var result map[string]interface{}
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := json.Unmarshal(respBody, &result); err != nil || (e.credentials != nil && result == nil) {
+		if e.credentials != nil {
+			return "", "", uncertainComponentResponse(ctx, resp.StatusCode)
+		}
 		return "", respBodyStr, fmt.Errorf("failed to decode response: %w", err)
 	}
 
@@ -4709,8 +4880,9 @@ func (e *SmartExecutor) callTool(ctx context.Context, url string, parameters map
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Calling tool with raw parameters", map[string]interface{}{
+			"request_id": observationRequestID(ctx),
 			"operation":  "call_tool",
-			"url":        url,
+			"url":        e.logDestination(url),
 			"parameters": parameters,
 		})
 	}
@@ -4731,8 +4903,9 @@ func (e *SmartExecutor) callAgentService(ctx context.Context, url string, parame
 
 	if e.logger != nil {
 		e.logger.DebugWithContext(ctx, "Calling agent with wrapped parameters", map[string]interface{}{
+			"request_id": observationRequestID(ctx),
 			"operation":  "call_agent_service",
-			"url":        url,
+			"url":        e.logDestination(url),
 			"parameters": parameters,
 			"wrapped":    true,
 		})
@@ -4745,7 +4918,19 @@ func (e *SmartExecutor) callAgentService(ctx context.Context, url string, parame
 // SmartExecutor requires metadata.capability to be a nonblank string; parameters
 // may be omitted. Invalid capability identity fails before resolution or dispatch.
 func (e *SmartExecutor) ExecuteStep(ctx context.Context, step RoutingStep) (*StepResult, error) {
+	if e.credentials != nil {
+		if e.unsupportedCredentialPath(ctx) || len(GetCompletedSteps(ctx)) != 0 {
+			telemetry.RecordSpanError(ctx, ErrActionDenied)
+			return nil, ErrActionDenied
+		}
+		ctx = context.WithValue(withCredentialRun(ctx), credentialCallKey{}, newCredentialCalls(1)[0])
+	}
 	result := e.executeStep(ctx, step)
+	if e.credentials != nil {
+		if err := credentialFailure(ctx); err != nil {
+			return &result, err
+		}
+	}
 	if !result.Success {
 		return nil, fmt.Errorf("%s", result.Error)
 	}
@@ -4764,6 +4949,9 @@ func (e *SmartExecutor) SetMaxConcurrency(max int) {
 func (e *SmartExecutor) SetHTTPTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		e.httpClient.Timeout = timeout
+		if e.credentials != nil {
+			e.credentials.timeout = timeout
+		}
 	}
 }
 
@@ -4838,9 +5026,9 @@ func (e *SmartExecutor) applyRefinementDecisions(
 			resultsMutex.Unlock()
 
 			// Invoke callbacks so UI receives step events
-			e.safeInvokeStepCallback(e.onStepComplete, skippedStepIndex, len(plan.Steps), *step, skippedResult)
+			e.safeInvokeStepCallback(ctx, e.onStepComplete, skippedStepIndex, len(plan.Steps), *step, skippedResult)
 			if ctxCallback := GetStepCallback(ctx); ctxCallback != nil {
-				e.safeInvokeStepCallback(ctxCallback, skippedStepIndex, len(plan.Steps), *step, skippedResult)
+				e.safeInvokeStepCallback(ctx, ctxCallback, skippedStepIndex, len(plan.Steps), *step, skippedResult)
 			}
 
 			telemetry.AddSpanEvent(ctx, "executor.step.skipped_by_refinement",
@@ -4901,6 +5089,7 @@ func (e *SmartExecutor) applyRefinementDecisions(
 
 // SetOAuthToken sets the default Bearer token for outbound HTTP requests.
 // Per-request tokens set via WithOAuthToken(ctx) take priority.
+// Executors constructed with credentials ignore both token sources.
 //
 // Thread-safe: may be called at runtime from a token refresh goroutine
 // while requests are in flight. Uses atomic.Value for lock-free reads.
@@ -4918,6 +5107,7 @@ func (e *SmartExecutor) getOAuthToken() string {
 
 // SetPropagatedHeaders sets the default custom headers for outbound HTTP requests.
 // Per-request headers set via WithPropagatedHeaders(ctx) override these on key conflict.
+// Protected sends reject collisions with declared authentication headers.
 //
 // Thread-safe: defensive copy prevents external mutation after storing.
 func (e *SmartExecutor) SetPropagatedHeaders(headers map[string]string) {
