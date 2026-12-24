@@ -8,6 +8,7 @@ How errors flow through TruvaG3 — from upstream API failure to intelligent rec
 2. [Error Classification: How Tools Report Errors](#2-error-classification-how-tools-report-errors)
 3. [The Decision Matrix: Status Code Routing](#3-the-decision-matrix-status-code-routing)
 4. [Executor Error Routing (Multi-Layer)](#4-executor-error-routing-multi-layer)
+   - [Protected call failures](#protected-call-failures)
 5. [LLM Error Analyzer (Layer 3)](#5-llm-error-analyzer-layer-3)
 6. [Contextual Re-Resolution (Layer 4)](#6-contextual-re-resolution-layer-4)
 7. [Step Retry and Backoff](#7-step-retry-and-backoff)
@@ -210,6 +211,48 @@ orchestration/executor.go — executeStep() retry loop
 
 > **Naming clarification:** `ErrorAnalyzer.shouldDelegateToResilience()` also protects direct analyzer callers; it is not a call to the `resilience` Go module. The executor classifies transient failures before invoking the analyzer and uses `core.BackoffConfig` for its own backoff. Orchestrator capabilities retain their single-dispatch limit; this diagram does not grant them additional attempts.
 
+### Protected call failures
+
+Suppose your workflow tries to book a hotel and reports
+`ErrActionDenied`. Did the request reach the hotel? With
+[per-call credentials](../operations/OAUTH_SECURITY_GUIDE.md#credentials-for-long-running-calls),
+the same error can come from two different places.
+
+| What happened on the first attempt | `Attempts` | `DispatchCount` |
+| --- | --- | --- |
+| Your provider refused the booking before the call left the agent. | 1 | 0 |
+| The hotel service returned HTTP 403, even if the response body was unreadable. | 1 | 1 |
+
+A **dispatch** means the executor handed the request to the HTTP
+transport. A count of one alone can't tell you whether the hotel made a
+reservation. If `StepExecution.DispatchCount` is absent, the count wasn't
+measured.
+
+**What should you do next?** Check the returned error with `errors.Is`
+and the values below from `orchestration`. For a workflow, use the error
+from `ExecuteWorkflow`. For `BatchCall`, check each result's `Cause`
+before saving it.
+
+| Error | What happened | What to do |
+| --- | --- | --- |
+| `ErrActionDenied` | The provider refused the action, a header check failed, or the receiver returned 401, 403 or a redirect. | Check the user's permissions, destination and headers. Don't switch tools to get around the denial. |
+| `ErrExecutionAuthorityLost` | The application withdrew permission for the whole execution. | Stop starting new calls and check the results of calls already sent. |
+| `ErrCredentialUnavailable` | The provider couldn't supply credentials or panicked. | Let your application decide whether recovery is possible within the original permissions and deadline. |
+| `ErrDispatchUncertain` | The call left the executor, but the outcome is unknown. | Check the hotel's records before sending another request. You could book twice. |
+
+These failures stop automatic retries, parameter corrections and
+replanning for the affected call. In a protected workflow, [steps that never ran are skipped](ORCHESTRATION_MODES_GUIDE.md#65-protected-workflow-calls).
+Independently authorized calls already in progress can finish.
+
+If the **whole execution** loses permission, the executor cancels pending
+credential requests and interrupts retry waits. Your provider must stop
+when `ctx.Done()` signals cancellation. Calls already sent keep their
+original deadlines and report their own outcomes.
+
+For other errors that allow a retry, `CredentialRequest.Attempt` increases
+each time the provider is called, even when the smart executor adjusts
+its retry counter as described below.
+
 ### The `attempt--` Trick
 
 When the LLM Error Analyzer or Layer 4 provides corrected parameters, the attempt counter is decremented (`attempt--`). This means **LLM corrections don't count against `maxAttempts`** — they get a fresh retry. However, they DO count against `maxValidationRetries` (default: 2) to prevent infinite correction loops.
@@ -292,6 +335,7 @@ and orchestrator single-dispatch protections still take precedence.
 
 ## 7. Step Retry and Backoff
 
+For [protected calls](#protected-call-failures), an uncertain dispatch stops before retry.
 When a transport failure or HTTP 408/429/5xx reaches the step retry path, the
 executor waits using its existing exponential backoff with deterministic jitter.
 For HTTP 429 and 503, a future server hint can extend that wait. The executor

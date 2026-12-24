@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/telemetry"
@@ -22,6 +23,36 @@ type checkpointExecutionCorrelationKey struct{}
 type checkpointExecutionCorrelation struct {
 	OriginalRequestID string
 	Parent            executionParent
+}
+
+// Direct executor callers can supply core context or W3C baggage. A managed
+// orchestration's local request identity takes precedence when present.
+func observationRequestID(ctx context.Context) string {
+	requestID := GetRequestID(ctx)
+	if requestID == "" {
+		requestID = core.GetRequestID(ctx)
+	}
+	if requestID == "" {
+		requestID = telemetry.GetBaggage(ctx)["request_id"]
+	}
+	return requestID
+}
+
+// Forward only managed request identity or the caller's W3C baggage.
+// Context-only IDs can correlate local logs without becoming wire headers.
+func setOutboundRequestIDs(ctx context.Context, req *http.Request) {
+	bag := telemetry.GetBaggage(ctx)
+	requestID, originalRequestID := bag["request_id"], bag["original_request_id"]
+	if correlation, managed := requestCorrelationFromContext(ctx); managed &&
+		correlation.RequestID != "" && correlation.RequestID == GetRequestID(ctx) {
+		requestID, originalRequestID = correlation.RequestID, correlation.OriginalRequestID
+	}
+	if requestID != "" {
+		req.Header.Set("X-TruvaG3-Request-ID", requestID)
+	}
+	if originalRequestID != "" {
+		req.Header.Set("X-TruvaG3-Original-Request-ID", originalRequestID)
+	}
 }
 
 func withRequestCorrelation(ctx context.Context, correlation requestCorrelation) context.Context {

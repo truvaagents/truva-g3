@@ -942,9 +942,15 @@ The orchestrator can attach Bearer tokens to outbound tool and agent calls throu
 
 See [OAuth Security Guide](../operations/OAUTH_SECURITY_GUIDE.md).
 
+#### Per-call credentials
+
+For work that can outlive an access token, implement
+`orchestration.CredentialProvider` to check each action and supply current
+authentication headers. See the [Security Implementation Guide](../operations/SECURITY_IMPLEMENTATION_GUIDE.md).
+
 #### Runtime Token Refresh
 
-OAuth tokens and propagated headers can be updated at runtime. This supports service-to-service token refresh without rebuilding the orchestrator or stopping in-flight requests.
+On the default path, you can update a shared service token without rebuilding the orchestrator. A token supplied through the request context still takes priority.
 
 See [OAuth Security Guide](../operations/OAUTH_SECURITY_GUIDE.md#runtime-token-refresh).
 

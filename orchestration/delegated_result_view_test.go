@@ -214,8 +214,8 @@ func TestDelegatedCustomReceiptSampleBindsAllOriginalFilesAndApproval(t *testing
 	}
 	dependencies := map[string]map[string]interface{}{"step-2": {"response": receipt}}
 	executor := &SmartExecutor{}
-	boundFiles := executor.interpolateValue("{{step-2.response.data.candidate.files}}", dependencies)
-	boundSignature := executor.interpolateValue("{{step-2.response.data.approval.signature}}", dependencies)
+	boundFiles := executor.interpolateValue(t.Context(), "{{step-2.response.data.candidate.files}}", dependencies)
+	boundSignature := executor.interpolateValue(t.Context(), "{{step-2.response.data.approval.signature}}", dependencies)
 	if !reflect.DeepEqual(boundFiles, files) || boundSignature != signature || step.Response != string(encoded) {
 		t.Fatalf("original bindings changed: files=%#v signature=%v", boundFiles, boundSignature)
 	}
@@ -287,7 +287,7 @@ func TestDelegatedViewKeepsReadableClarificationAndRawStructuredBindings(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := (&SmartExecutor{}).interpolateValue("{{step-2.candidate.files}}", map[string]map[string]interface{}{"step-2": {"response": raw}})
+	params := (&SmartExecutor{}).interpolateValue(t.Context(), "{{step-2.candidate.files}}", map[string]map[string]interface{}{"step-2": {"response": raw}})
 	if !reflect.DeepEqual(params, files) {
 		t.Fatalf("bound sampled rather than full value: %#v", params)
 	}

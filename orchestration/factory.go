@@ -18,6 +18,10 @@ type OrchestratorDependencies struct {
 	Discovery core.Discovery
 	AIClient  core.AIClient
 
+	// Credentials opts business calls into application-provided authorization.
+	// Omit to retain context/configuration token precedence.
+	Credentials *CredentialConfig
+
 	// Optional dependencies (can be nil)
 	CircuitBreaker core.CircuitBreaker // For sophisticated resilience patterns
 	Logger         core.Logger         // For structured logging
@@ -168,6 +172,18 @@ func createOrchestrator(
 		return nil, err
 	}
 
+	var credentials *credentialPolicy
+	if deps.Credentials != nil {
+		if config.HITL.Enabled {
+			return nil, fmt.Errorf("%w: Credentials does not support HITL.Enabled", ErrInvalidOrchestratorConfig)
+		}
+		var err error
+		credentials, err = newCredentialPolicy(*deps.Credentials, config.PropagatedHeaders)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var factoryLogger core.Logger
 	if deps.Logger != nil {
 		// Apply component-specific logging for orchestration module
@@ -188,10 +204,11 @@ func createOrchestrator(
 	emitConfigDiagnostics(factoryLogger, diagnostics)
 
 	factoryLogger.Info("Creating orchestrator instance", map[string]interface{}{
-		"operation":                "orchestrator_creation",
-		"routing_mode":             string(config.RoutingMode),
-		"capability_provider_type": config.CapabilityProviderType,
-		"telemetry_enabled":        config.EnableTelemetry,
+		"operation":                 "orchestrator_creation",
+		"hybrid_resolution_enabled": config.EnableHybridResolution,
+		"routing_mode":              string(config.RoutingMode),
+		"capability_provider_type":  config.CapabilityProviderType,
+		"telemetry_enabled":         config.EnableTelemetry,
 	})
 
 	// Pass optional dependencies to service capability provider if configured
@@ -218,6 +235,10 @@ func createOrchestrator(
 	orchestrator := NewAIOrchestrator(config, deps.Discovery, deps.AIClient)
 	if orchestrator.constructionErr != nil {
 		return nil, orchestrator.constructionErr
+	}
+	if credentials != nil {
+		credentials.timeout = orchestrator.executor.httpClient.Timeout
+		orchestrator.executor.credentials = credentials
 	}
 	// Finish wiring the constructor-owned snapshot, including legacy AI-option
 	// normalization and backend fields; leave the caller's config untouched.

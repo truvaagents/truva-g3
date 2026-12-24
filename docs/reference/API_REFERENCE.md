@@ -4973,6 +4973,11 @@ if err != nil {
 orchestrator, err := orchestration.CreateResolvedOrchestrator(resolved.Config, deps)
 ```
 
+For long-running calls, supply
+[`OrchestratorDependencies.Credentials`](#per-call-credentials) when you
+construct the orchestrator. A configuration fingerprint alone cannot establish
+the user's current permission to reuse an answer.
+
 ### Application-managed worker recovery
 
 Use these functions when a replacement worker must finish a saved plan using
@@ -6847,27 +6852,82 @@ config.CapabilityProviderType = "service"
 config.CapabilityService.Endpoint = "http://capability-registry:8080"
 ```
 
+### Per-call credentials
+
+Set `OrchestratorDependencies.Credentials` to a `*CredentialConfig` in
+`CreateResolvedOrchestrator` or `CreateOrchestrator`. This runtime dependency
+stays outside `OrchestratorConfig`. Direct constructors take the config by
+value and return an error for invalid declarations.
+
+| Constructor in `orchestration` | Returns |
+| --- | --- |
+| `NewSmartExecutorWithCredentials(catalog, config)` | `(*SmartExecutor, error)` |
+| `NewWorkflowExecutorWithCredentials(discovery, logger, config)` | `(*WorkflowExecutor, error)` |
+| `NewWorkflowEngineWithCredentials(discovery, stateStore, logger, config)` | `(*WorkflowEngine, error)` |
+
+`CredentialConfig.Provider` implements
+`Authorize(context.Context, CredentialRequest) (http.Header, error)`.
+Provide a non-nil implementation and a nonempty `RequiredHeaders` subset of
+`AllowedHeaders`. Both lists contain unique, case-insensitive header names.
+The executor copies both lists. Invalid credential declarations return an
+error matching `ErrInvalidOrchestratorConfig`. Return exactly
+one valid, nonblank value per header, with no surrounding whitespace. Omit
+unused optional headers. Routing, content and tracing headers stay under
+executor control. Construction rejects a credential name listed by the
+OpenTelemetry propagator, including optional names. If a propagator injects
+an undeclared field that collides at send time, the executor returns
+`ErrActionDenied` with zero dispatches. For a provider test harness, see
+[`RunCredentialProviderConformance`](https://github.com/truvaagents/truva-g3/blob/main/orchestration/backendconformance/credential.go).
+
+| `CredentialRequest` field | Meaning |
+| --- | --- |
+| `CallID string` | Distinct logical call. Calls within a plan or batch share a random prefix. Each ID ends with `/` and the original one-based position. A retry keeps the ID. |
+| `Attempt int` | Provider invocation number starting at one, including refusals. |
+| `Operation string` | Registered service name, a dot and the capability or action. |
+| `Method string`, `URL string` | Resolved POST destination. Keep credentials, query parameters and fragments out of service URLs. |
+| `BodySHA256 [32]byte` | SHA-256 of the exact serialized request body. |
+
+The application checks each request against its verified binding in the
+context and manages expiry. Providers must support concurrent calls and honor
+cancellation. See [Security Implementation Guide](../operations/SECURITY_IMPLEMENTATION_GUIDE.md)
+and [typed outcomes](../orchestration/ERROR_HANDLING_GUIDE.md#protected-call-failures).
+
+For protected workflows, `StepExecution.DispatchCount` is an optional
+`*int` (JSON `dispatch_count`). It counts handoffs to the HTTP transport.
+`Attempts` includes attempts denied before a handoff. A missing count
+means unmeasured. A positive count does not confirm a remote effect.
+Use the error returned by `ExecuteWorkflow` for typed failure checks.
+A stored workflow can retain step errors and counts without the original
+Go error types.
+
 ### OAuth Bearer Token Propagation
 
-The orchestrator propagates OAuth Bearer tokens on all outbound HTTP calls to tool/agent endpoints. Two mechanisms are supported:
+Without a credential provider, the built-in executors support the following bearer token sources for agent and tool calls.
 
-**OrchestratorConfig field** (Scenario 2: machine-to-machine):
+**Service calls.** Have your deployment inject `TRUVAG3_OAUTH_TOKEN`
+from a secret manager, or assign a token obtained from your OAuth client
+at runtime to `config.OAuthToken`. Use `SetOAuthToken` to update that
+shared default. See [service authentication](../operations/OAUTH_SECURITY_GUIDE.md#scenario-2-machine-to-machine-m2m-authentication)
+for startup and rotation.
+
+**User calls.** [Verify the token first](../operations/OAUTH_SECURITY_GUIDE.md#scenario-1-user-token-pass-through)
+and stop if it is missing or invalid. Only pass it through if all
+reachable services are intended recipients. Keep it out of shared
+configuration and setters.
+
 ```go
-config := &orchestration.OrchestratorConfig{
-    OAuthToken: "eyJhbGciOiJSUzI1NiIs...",  // or via TRUVAG3_OAUTH_TOKEN env var
-}
+// verifiedToken is the raw access token supplied by your authentication layer.
+ctx = orchestration.WithOAuthToken(ctx, verifiedToken)
+hasUserToken := orchestration.GetOAuthToken(ctx) != ""
 ```
 
-**Context helpers** (Scenario 1: user token pass-through):
-```go
-// Attach per-request Bearer token
-ctx = orchestration.WithOAuthToken(ctx, token)
-
-// Retrieve token from context
-token := orchestration.GetOAuthToken(ctx)
-```
-
-**Resolution order**: context token > config token > none. When set, outbound requests include `Authorization: Bearer <token>`.
+A nonempty context token takes priority over the configured default.
+Passing an empty token to `WithOAuthToken` leaves the context unchanged.
+A previous token can still apply, or the executor can fall back to its
+service credential. Reject a missing user token before calling the
+orchestrator. With neither source, the executor omits `Authorization`.
+Protected agent and tool calls use the credential provider and ignore
+both token sources.
 
 ### Custom Header Propagation
 
@@ -6905,7 +6965,10 @@ orch.SetPropagatedHeaders(map[string]string{"X-Tenant-ID": newTenantID})
 
 **Resolution order**: context headers > config headers > none. Context headers override config headers on key conflict; config-only keys are preserved.
 
-**Reserved header protection**: `Authorization`, `Content-Type`, and `X-TruvaG3-*` headers cannot be overridden by propagated headers. OAuth is managed by dedicated logic, Content-Type is set by the framework, and framework headers (`X-TruvaG3-Request-ID`, `X-TruvaG3-Step-ID`) are set last.
+**Reserved header protection**: propagated headers cannot override
+`Authorization`, `Content-Type` or framework correlation headers. With a
+provider, a collision with a declared credential header fails construction
+for configured defaults or stops a call before authorization at runtime.
 
 No env var is provided for `PropagatedHeaders` (maps don't map to a single env var). Set programmatically via config or `SetPropagatedHeaders()`.
 

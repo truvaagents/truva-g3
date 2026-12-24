@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/truvaagents/truva-g3/core"
 	"github.com/truvaagents/truva-g3/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -108,21 +107,8 @@ func continuationRetryHint(step *StepResult) string {
 	return "\n  Earliest retry for this step (UTC): " + step.RetryNotBefore.UTC().Format(time.RFC3339Nano)
 }
 
-// Direct executor callers can supply core context or W3C baggage. A managed
-// orchestration's local request identity takes precedence when present.
-func retryObservationRequestID(ctx context.Context) string {
-	requestID := GetRequestID(ctx)
-	if requestID == "" {
-		requestID = core.GetRequestID(ctx)
-	}
-	if requestID == "" {
-		requestID = telemetry.GetBaggage(ctx)["request_id"]
-	}
-	return requestID
-}
-
 func (e *SmartExecutor) recordStepRetryDecision(ctx context.Context, stepID, decision string) {
-	requestID := retryObservationRequestID(ctx)
+	requestID := observationRequestID(ctx)
 	telemetry.AddSpanEvent(ctx, "step.retry."+decision,
 		attribute.String("request_id", requestID), attribute.String("step_id", stepID),
 		attribute.String("decision", decision))

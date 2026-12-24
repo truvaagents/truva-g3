@@ -4,7 +4,7 @@ Hey there! This guide will help you understand the different ways to orchestrate
 
 > **Working Example**
 >
-> Everything in this guide is demonstrated in a fully working implementation:
+> The example below demonstrates the three orchestration modes in Go. For a local exercise with per-call credentials, see [§6.5](#65-protected-workflow-calls).
 > - **Agent**: [`examples/agent-with-orchestration/`](https://github.com/truvaagents/truva-g3/tree/main/examples/agent-with-orchestration)
 >
 > We recommend running the example alongside reading this guide. It makes everything click faster.
@@ -37,6 +37,7 @@ Hey there! This guide will help you understand the different ways to orchestrate
    - 6.2 [Implementation Status](#62-implementation-status)
    - 6.3 [YAML Format](#63-yaml-format)
    - 6.4 [Programmatic Usage](#64-programmatic-usage)
+   - 6.5 [Protected workflow calls](#65-protected-workflow-calls)
 7. [Choosing the Right Mode](#7-choosing-the-right-mode)
    - 7.1 [Mode Comparison](#71-mode-comparison)
    - 7.2 [The Journey: Dynamic → Workflow](#72-the-journey-dynamic--workflow)
@@ -339,7 +340,7 @@ inputs:
 
 steps:
   - name: get-price
-    tool: stock-price-tool
+    capability: get_current_price
     action: get_current_price
     inputs:
       symbol: ${inputs.symbol}
@@ -393,6 +394,61 @@ the application owns the client. `NewRedisStateStore` is removed. The canonical
 lookups and step mutations.
 
 > **Note**: The above is from the framework API. For a working example with YAML workflows, check back after the TODO in agent-with-orchestration is completed.
+
+---
+
+### 6.5 Protected workflow calls
+
+Imagine the `get-price` step in §6.3 returns a price for AAPL. By the time
+`analyze` starts, the user's token has expired. How can the workflow call the analyst
+with a current token without putting credentials in your YAML?
+
+**Configure the provider in Go.** In §6.4, replace the line that creates
+`engine` with the following code. Keep the existing discovery service,
+workflow state store and logger. Here, `config` is the
+[`orchestration.CredentialConfig`](../reference/API_REFERENCE.md#per-call-credentials)
+your application supplies.
+
+```go
+engine, err := orchestration.NewWorkflowEngineWithCredentials(
+    discovery, backends.Workflow(), logger, config,
+)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+Pass the user's verified permissions in the context you give to
+`ExecuteWorkflow`. Keep the service selection (`agent` or `capability`)
+and the `action` in YAML. The engine asks your provider for credentials
+before each call. [Try two lookups locally](../operations/SECURITY_IMPLEMENTATION_GUIDE.md#run-a-local-example)
+to see the credential change between calls.
+
+**What if the provider denies the price lookup?** The engine marks
+`get-price` as `StepFailed`. Since `analyze` needs that price, it shows
+`StepSkipped` with zero attempts. An authorization failure stops the
+workflow even if you chose `retry` or `continue`. Other queued steps that
+never ran are also skipped. Independently authorized calls already in
+flight keep their results.
+
+As you extend the workflow, check three things.
+
+- **Retries.** If you set `retry`, give `max_attempts` a value of at least
+  one. Each permitted retry asks the provider again with the same call ID.
+- **Parallel work.** Put independent steps at the top level. Protected
+  workflows reject nested `parallel` steps and
+  [steps requiring human review](HUMAN_IN_THE_LOOP_USER_GUIDE.md#protected-execution).
+- **Tool responses.** Return HTTP 200 with a JSON object. Another 2xx
+  status or an unreadable success response leaves the outcome uncertain
+  (`ErrDispatchUncertain`). Check the tool's records before trying again.
+
+**Calling a service or a batch directly?** Use
+`NewWorkflowExecutorWithCredentials(discovery, logger, config)`.
+`BatchCall` returns your `ServiceCall.ID` with each result. The provider
+receives a separate `CredentialRequest.CallID` so it can distinguish calls
+even when your IDs are blank or duplicated. Check `ServiceCallResult.Cause`
+for a [protected failure](ERROR_HANDLING_GUIDE.md#protected-call-failures)
+before using the output.
 
 ---
 

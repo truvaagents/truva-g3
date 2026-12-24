@@ -133,7 +133,7 @@ func TestSmartExecutor_FindReadySteps(t *testing.T) {
 	results := make(map[string]*StepResult)
 
 	// Initially, step-1 and step-4 should be ready (no dependencies)
-	ready := executor.findReadySteps(plan, executed, results)
+	ready := executor.findReadySteps(t.Context(), plan, executed, results)
 	if len(ready) != 2 {
 		t.Errorf("Expected 2 ready steps initially, got %d", len(ready))
 	}
@@ -156,7 +156,7 @@ func TestSmartExecutor_FindReadySteps(t *testing.T) {
 	results["step-4"] = &StepResult{Success: true}
 
 	// Now only step-2 should be ready
-	ready = executor.findReadySteps(plan, executed, results)
+	ready = executor.findReadySteps(t.Context(), plan, executed, results)
 	if len(ready) != 1 || ready[0].StepID != "step-2" {
 		t.Error("Expected only step-2 to be ready after step-1 completes")
 	}
@@ -166,7 +166,7 @@ func TestSmartExecutor_FindReadySteps(t *testing.T) {
 	results["step-2"] = &StepResult{Success: false}
 
 	// Step-3 should not be ready (dependency failed)
-	ready = executor.findReadySteps(plan, executed, results)
+	ready = executor.findReadySteps(t.Context(), plan, executed, results)
 	if len(ready) != 0 {
 		t.Error("Expected no steps ready when dependency failed")
 	}
@@ -2273,7 +2273,7 @@ func TestTemplateSubstitution_WithResponseWrapper(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := executor.substituteTemplates(tt.template, depResults)
+			got := executor.substituteTemplates(t.Context(), tt.template, depResults)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -2306,7 +2306,7 @@ func TestInterpolateParameters_WithResponseWrapper(t *testing.T) {
 		"units":    "celsius", // Non-template value
 	}
 
-	result := executor.interpolateParameters(params, depResults)
+	result := executor.interpolateParameters(t.Context(), params, depResults)
 
 	// Verify template values were substituted
 	if result["lat"] != 35.6897 {

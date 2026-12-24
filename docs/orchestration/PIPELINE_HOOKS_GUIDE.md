@@ -27,6 +27,7 @@ The extension points that let you inject context, short-circuit work, and post-p
 4. [The Hook Stages](#4-the-hook-stages)
 5. [PipelineContext and Enrichments](#5-pipelinecontext-and-enrichments)
 6. [Short-Circuiting the Pipeline](#6-short-circuiting-the-pipeline)
+   - [Protected requests](#protected-requests)
 7. [Writing Your Own Hook](#7-writing-your-own-hook)
 8. [Registering Hooks](#8-registering-hooks)
 9. [Execution Semantics and Guarantees](#9-execution-semantics-and-guarantees)
@@ -425,8 +426,38 @@ When a worker supplies a saved plan, `BeforePlanning` hooks can still enrich
 the request and return authoritative decisions. The runner disables
 response-cache reads and rejects `PipelineShortCircuitCache` decisions.
 Use `BeforePlanningDecisionHook` for cache lookups so the runner can reject
-cached answers during recovery. The runner treats legacy short-circuits as
-authoritative.
+cached answers during recovery. Without a credential provider, the runner treats a
+legacy short-circuit as authoritative.
+
+### Protected requests
+
+On Monday, Alice asks for a financial report. Your agent generates the
+report and caches it. On Tuesday, Alice loses access to the financial
+data and asks the same question again. If your hook returns Monday's
+answer, Alice can still read the report without a single tool checking
+her access.
+
+That's why the orchestrator disables response-cache reads when you use
+[per-call credentials](../operations/OAUTH_SECURITY_GUIDE.md#credentials-for-long-running-calls).
+What should your hook do instead?
+
+- **If you found a cached answer**, identify it as
+  `PipelineShortCircuitCache`. The orchestrator ignores it and continues
+  planning. To avoid the lookup, check
+  `gate.ResponseCacheReadDisabled()` first, as the example below does.
+- **If your policy denies access**, use `BeforePlanningDecisionHook` with
+  `PipelineShortCircuitAuthoritative` to return the denial immediately.
+  Never use that label for a cached answer.
+- **If you're adding context**, a `BeforePlanning` hook can still supply
+  it and let planning continue. If that hook returns a final answer,
+  the orchestrator can't tell a cache hit from a policy decision. It
+  stops the protected request with `orchestration.ErrActionDenied`.
+
+Check your hooks after synthesis, too. They can still save a copy of
+the answer. Keep protected reports out of shared caches and credentials
+out of the context you add to the model's prompt.
+
+### Accepted decisions
 
 When a decision is accepted:
 
@@ -492,7 +523,7 @@ A hook is any struct with a `Name()` method plus at least one stage method. Noth
 
 This is the minimal shape — a `BeforePlanning` hook that injects a static
 enrichment. It mirrors the `enrichmentHook` test helper in
-[pipeline_hooks_test.go](../../orchestration/pipeline_hooks_test.go).
+[pipeline_hooks_test.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/pipeline_hooks_test.go).
 
 ```go
 package hooks
@@ -1113,7 +1144,7 @@ requests, streaming entry points, and later effect updates. It also checks
 configured normal/error retention using local store fixtures.
 
 For compact exemplar hooks, see
-[pipeline_hooks_test.go](../../orchestration/pipeline_hooks_test.go):
+[pipeline_hooks_test.go](https://github.com/truvaagents/truva-g3/blob/main/orchestration/pipeline_hooks_test.go):
 
 - `enrichmentHook` — the minimal one-stage hook shown in §7.
 - `allStagesHook` — implements all four stages with call counters and injectable

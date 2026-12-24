@@ -479,6 +479,11 @@ func (o *AIOrchestrator) ProcessRequestStreamingWithExecution(
 }
 
 func (o *AIOrchestrator) runRequest(ctx context.Context, input requestRunInput) (runResult *requestRunResult, runErr error) {
+	protected := o.executor != nil && o.executor.credentials != nil
+	if protected && (o.executor.unsupportedCredentialPath(ctx) || len(GetCompletedSteps(ctx)) != 0) {
+		telemetry.RecordSpanError(ctx, ErrActionDenied)
+		return nil, ErrActionDenied
+	}
 	state, err := o.beginRequestRun(ctx, input)
 	if err != nil {
 		return nil, err
@@ -597,7 +602,8 @@ func (o *AIOrchestrator) runRequest(ctx context.Context, input requestRunInput) 
 	}
 	// A cached answer cannot complete pending work in a saved plan. Keep hooks
 	// running for enrichment and authoritative policy decisions.
-	if GetPlanOverride(state.Context) != nil {
+	// The application binding has no framework-owned cache identity.
+	if protected || GetPlanOverride(state.Context) != nil {
 		gate.cacheReadDisabled = true
 	}
 	state.Context = withResumeStateCapture(state.Context, state.SkillState != nil)

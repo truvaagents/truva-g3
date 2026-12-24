@@ -1126,7 +1126,7 @@ func TestInterpolateParameters_RunsWithEmptyDeps(t *testing.T) {
 	}
 	empty := map[string]map[string]interface{}{}
 
-	out := executor.interpolateParameters(params, empty)
+	out := executor.interpolateParameters(t.Context(), params, empty)
 	if out == nil {
 		t.Fatal("expected interpolated map, got nil")
 	}

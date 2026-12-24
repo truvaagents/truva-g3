@@ -111,13 +111,13 @@ to satisfy this checklist.
 
 | Area | Acceptance evidence to plan before coding | Contract reference |
 | --- | --- | --- |
-| Capabilities and errors | Match advertised schemas to accepted input/output; cover malformed/oversized input, missing fields, valid empty data and unavailable dependencies. Check HTTP status and explicit retry permission together. | [Capabilities §5](#5-step-3-register-capabilities); [error handling](#error-handling); [ToolError contract](../../core/tool_error.go) |
+| Capabilities and errors | Match advertised schemas to accepted input/output; cover malformed/oversized input, missing fields, valid empty data and unavailable dependencies. Check HTTP status and explicit retry permission together. | [Capabilities §5](#5-step-3-register-capabilities); [error handling](#error-handling); [ToolError contract](https://github.com/truvaagents/truva-g3/blob/main/core/tool_error.go) |
 | External effects, when present | Verify duplicate requests and uncertain outcomes follow the chosen policy. A failed response write must not be treated as permission to repeat a completed mutation. | [Framework error principles](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md#error-handling-principles); [upstream error handling](#upstream-error-handling) |
 | Lifecycle | Cancel active handlers/jobs and check dependency-call termination and resource cleanup order. Exercise startup failure cleanup and record drain-timeout behavior. | [Core resource management](https://github.com/truvaagents/truva-g3/blob/main/core/ARCHITECTURE.md#resource-management); [component lifecycle](https://github.com/truvaagents/truva-g3/blob/main/FRAMEWORK_DESIGN_PRINCIPLES.md#component-lifecycle-rules) |
 | Distributed tracing | Exercise the incoming middleware and actual outbound client/backend path with a known trace and caller context. Check span parentage, propagated headers and failure observations; an external service need not itself support tracing. | [Tracing §§6–7](../observability/DISTRIBUTED_TRACING_GUIDE.md); [baggage contract](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#baggage-correlation-contract) |
 | Logging and response delivery | Capture correlated completion logs for success, validation/upstream failure, cancellation and local write failure. Check logger injection, field names and payload exclusions; a successful local write does not prove the caller received the result. | [Logging §§2, 10–11](../observability/LOGGING_IMPLEMENTATION_GUIDE.md); [handler checklist](#handler-checklist) |
-| Metrics, when enabled | Verify actual exported types, counter deltas and duration observations, including failed calls. Check one accounting owner per metric, bounded labels and units; declare custom instruments before initialization when used. Custom domain metrics may be N/A. | [Custom Metrics](#custom-metrics); [metric type mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping); [RecordToolCall](../../telemetry/unified_metrics.go) |
-| Liveness and readiness | Prove liveness avoids dependency I/O. Verify the chosen readiness condition and stall any probed dependency to check the response deadline, including clients that ignore command-context cancellation. | [Deployment/probes §8](#8-step-6-add-deployment-files); [BaseTool endpoints](../../core/tool.go) |
+| Metrics, when enabled | Verify actual exported types, counter deltas and duration observations, including failed calls. Check one accounting owner per metric, bounded labels and units; declare custom instruments before initialization when used. Custom domain metrics may be N/A. | [Custom Metrics](#custom-metrics); [metric type mapping](https://github.com/truvaagents/truva-g3/blob/main/telemetry/ARCHITECTURE.md#metric-type-mapping); [RecordToolCall](https://github.com/truvaagents/truva-g3/blob/main/telemetry/unified_metrics.go) |
+| Liveness and readiness | Prove liveness avoids dependency I/O. Verify the chosen readiness condition and stall any probed dependency to check the response deadline, including clients that ignore command-context cancellation. | [Deployment/probes §8](#8-step-6-add-deployment-files); [BaseTool endpoints](https://github.com/truvaagents/truva-g3/blob/main/core/tool.go) |
 | Configuration and deployment | Check invalid explicit values, effective settings, secret handling, service identity and probe/drain budgets. Validate changed setup paths and browser preflight when applicable. | [Configuration](../reference/ENVIRONMENT_VARIABLES_GUIDE.md); [limits](../reference/LIMITS_CHEATSHEET.md); [examples instructions](https://github.com/truvaagents/truva-g3/blob/main/examples/AGENTS.md) |
 
 Follow the repository's required gates for the code being changed; this checklist
@@ -907,7 +907,7 @@ For each applicable handler:
 
 Step 4 centralizes completion logging, tool-call metrics and response-write
 observation. Adapt its limits and retry mapping to your capability. The
-[dependency-advisory tool's handler](../../examples/dependency-advisory-tool/handlers.go)
+[dependency-advisory tool's handler](https://github.com/truvaagents/truva-g3/blob/main/examples/dependency-advisory-tool/handlers.go)
 is another reference for deferred call accounting; inspect the relevant path
 before reusing it.
 
@@ -1175,7 +1175,7 @@ TRUVAG3_YOUR_TOOL_UPSTREAM_TIMEOUT=30s
 allowed methods/headers. `WithCORSDefaults` supplies the local example's browser
 defaults. For production, configure explicit origins, methods and headers needed
 by the caller. Verify preflight against that policy. See
-[core/config.go](../../core/config.go) for the actual option behavior.
+[core/config.go](https://github.com/truvaagents/truva-g3/blob/main/core/config.go) for the actual option behavior.
 
 The main example creates a simple tool before telemetry because `NewTool` sets
 the component type. If a constructor captures the telemetry provider or emits
@@ -1500,7 +1500,7 @@ if err != nil { return err }
 ```
 
 Copy the local [configuration loader](https://github.com/truvaagents/truva-g3/blob/main/examples/scheduler-tool/probe_config.go)
-and [bounded middleware](../../examples/scheduler-tool/probes.go) together for
+and [bounded middleware](https://github.com/truvaagents/truva-g3/blob/main/examples/scheduler-tool/probes.go) together for
 this variant; its `toolProbes` signature differs from the stateless helper above.
 Preserve your other framework options when adding the middleware.
 
@@ -1515,9 +1515,9 @@ or calls a public API.
 A Redis connection used solely for service registration, an optional store, and
 the upstream API of a stateless wrapper do not need an active probe. Observe
 upstream errors on real requests. Keep capability calls and any writes out of
-the probe path. [Currency Tool](../../examples/currency-tool/probes.go),
-[Scheduler Tool](../../examples/scheduler-tool/probes.go), and
-[GitHub Repository Tool](../../examples/github-repository-tool/readiness.go).
+the probe path. [Currency Tool](https://github.com/truvaagents/truva-g3/blob/main/examples/currency-tool/probes.go),
+[Scheduler Tool](https://github.com/truvaagents/truva-g3/blob/main/examples/scheduler-tool/probes.go), and
+[GitHub Repository Tool](https://github.com/truvaagents/truva-g3/blob/main/examples/github-repository-tool/readiness.go).
 
 #### Observability Identity: Pick One Name and Use It Everywhere
 
@@ -1687,7 +1687,7 @@ The library exposes these helpers (read [setup-env-lib.sh](https://github.com/tr
 | `clean` | Remove tool deployment only |
 | `clean-all` | Delete entire Kind cluster |
 
-Start from the current [tool scaffold setup script](../../examples/my-tool/setup.sh)
+Start from the current [tool scaffold setup script](https://github.com/truvaagents/truva-g3/blob/main/examples/my-tool/setup.sh)
 and adapt the tool identity, credentials, manifest paths and capability smoke
 checks. Reuse shared build/load/environment helpers so runtime selection and
 configuration handling stay consistent. The historical inline shell example
@@ -1725,8 +1725,8 @@ examples. Use `rebuild` after code/assets change and `rollout` for configuration
 changes where supported. Do not hand-run container build/load/manifest steps.
 
 Some tools also support `./setup.sh run` for a local process, including the
-[tool scaffold](../../examples/my-tool/setup.sh) and
-[stock-market tool](../../examples/stock-market-tool/setup.sh). Check `help`
+[tool scaffold](https://github.com/truvaagents/truva-g3/blob/main/examples/my-tool/setup.sh) and
+[stock-market tool](https://github.com/truvaagents/truva-g3/blob/main/examples/stock-market-tool/setup.sh). Check `help`
 before choosing it and configure its local dependencies. Offline build/fixture
 checks need no deployment or external API call; use the repository's applicable
 gates without running `go mod tidy` merely to start an example.
@@ -1824,9 +1824,9 @@ fixtures. If a live check was not run, state that explicitly.
 #### Check what the command actually returned
 
 A command runner can finish its job and return a failed command. Document
-which field the caller must inspect. The [DevOps tool](../../examples/devops-tool/handlers.go)
+which field the caller must inspect. The [DevOps tool](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-tool/handlers.go)
 returns the command's exit code alongside its output. Its
-[argument validator](../../examples/devops-tool/kubectl_executor.go) checks
+[argument validator](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-tool/kubectl_executor.go) checks
 the final argument list. Use `argv` for an argument with spaces.
 
 ```json
@@ -1838,16 +1838,16 @@ the final argument list. Use `argv` for an argument with spaces.
 
 Send this body to `POST /api/capabilities/kubectl_command`. Check
 `data.exit_code == 0` before using the output. The
-[report evaluator](../../examples/devops-chat-agent/investigation_outcome.go)
+[report evaluator](https://github.com/truvaagents/truva-g3/blob/main/examples/devops-chat-agent/investigation_outcome.go)
 applies that check to **typed** reads such as `get_pods`. It excludes generic
 commands because that capability can also change resources.
 
 #### Upstream Error Handling
 
 Distinguish input errors from service failures before choosing a retry
-policy. For example, the [Prometheus client](../../examples/prometheus-query-tool/prometheus_client.go)
+policy. For example, the [Prometheus client](https://github.com/truvaagents/truva-g3/blob/main/examples/prometheus-query-tool/prometheus_client.go)
 preserves the HTTP status and error type. The
-[query handlers](../../examples/prometheus-query-tool/handlers.go) map a
+[query handlers](https://github.com/truvaagents/truva-g3/blob/main/examples/prometheus-query-tool/handlers.go) map a
 duplicate-label execution error (422) to HTTP 400 with `retryable: false`.
 A 422 timeout maps to retryable HTTP 502. The following handler fragment
 adapts the example's `sendUpstreamError` to return the write error. Use
@@ -1870,7 +1870,7 @@ func writeQueryError(rw http.ResponseWriter, message string, info core.UpstreamE
 
 When implementing your own response writer, check the encoding error as
 shown in Step 4. Verify the upstream call count as well as the status and
-retry flag. The [query tests](../../examples/prometheus-query-tool/query_error_test.go)
+retry flag. The [query tests](https://github.com/truvaagents/truva-g3/blob/main/examples/prometheus-query-tool/query_error_test.go)
 use a local HTTP server for both instant and range reads.
 
 For a condition your tool has identified as safely correctable, opt in explicitly

@@ -119,6 +119,8 @@ Both run side-by-side on the same cluster.
 - **[Framework Features Guide](/docs/overview/FRAMEWORK_FEATURES_GUIDE)** — the conceptual overview of what's in the framework and how the pieces fit.
 - **[Go Package Reference](/docs/reference/GO_PACKAGE_REFERENCE)** — look up exported types and signatures for the Go module version you use.
 - **[Agent Development Guide](/docs/building/AGENT_DEVELOPMENT_GUIDE)** and **[Tool Development Guide](/docs/building/TOOL_DEVELOPMENT_GUIDE)** — patterns for building your own.
+- **[Security Implementation Guide](./operations/SECURITY_IMPLEMENTATION_GUIDE.md)** — authorize agent and tool calls when a task outlives its access token.
+- **[Keycloak, Istio and OPA tutorial](./operations/SECURITY_KEYCLOAK_ISTIO_IMPLEMENTATION_GUIDE.md)** — keep a report authorized across token expiry and test permission changes.
 - **[Agent Skills Guide](/docs/orchestration/AGENT_SKILLS_GUIDE)** — author, publish, bind, operate, and troubleshoot reusable skills.
 
 ## Build your own
