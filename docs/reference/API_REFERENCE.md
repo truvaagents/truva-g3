@@ -6904,23 +6904,30 @@ Go error types.
 
 Without a credential provider, the built-in executors support the following bearer token sources for agent and tool calls.
 
-**OrchestratorConfig field** (Scenario 2: machine-to-machine):
+**Service calls.** Have your deployment inject `TRUVAG3_OAUTH_TOKEN`
+from a secret manager, or assign a token obtained from your OAuth client
+at runtime to `config.OAuthToken`. Use `SetOAuthToken` to update that
+shared default. See [service authentication](../operations/OAUTH_SECURITY_GUIDE.md#scenario-2-machine-to-machine-m2m-authentication)
+for startup and rotation.
+
+**User calls.** [Verify the token first](../operations/OAUTH_SECURITY_GUIDE.md#scenario-1-user-token-pass-through)
+and stop if it is missing or invalid. Only pass it through if all
+reachable services are intended recipients. Keep it out of shared
+configuration and setters.
+
 ```go
-config := &orchestration.OrchestratorConfig{
-    OAuthToken: "eyJhbGciOiJSUzI1NiIs...",  // or via TRUVAG3_OAUTH_TOKEN env var
-}
+// verifiedToken is the raw access token supplied by your authentication layer.
+ctx = orchestration.WithOAuthToken(ctx, verifiedToken)
+hasUserToken := orchestration.GetOAuthToken(ctx) != ""
 ```
 
-**Context helpers** (Scenario 1: user token pass-through):
-```go
-// Attach per-request Bearer token
-ctx = orchestration.WithOAuthToken(ctx, token)
-
-// Retrieve token from context
-token := orchestration.GetOAuthToken(ctx)
-```
-
-**Resolution order**: context token > configured token > none. `SetOAuthToken` updates the instance default. Protected agent and tool calls ignore both sources, including `TRUVAG3_OAUTH_TOKEN`.
+A nonempty context token takes priority over the configured default.
+Passing an empty token to `WithOAuthToken` leaves the context unchanged.
+A previous token can still apply, or the executor can fall back to its
+service credential. Reject a missing user token before calling the
+orchestrator. With neither source, the executor omits `Authorization`.
+Protected agent and tool calls use the credential provider and ignore
+both token sources.
 
 ### Custom Header Propagation
 

@@ -31,6 +31,7 @@ token, start with the [Security Implementation Guide](./SECURITY_IMPLEMENTATION_
 - [Workflow Engine Support](#workflow-engine-support)
 - [Troubleshooting](#troubleshooting)
 - [Production Deployment](#production-deployment)
+- [Summary](#summary)
 
 ---
 
@@ -47,17 +48,26 @@ X-TruvaG3-Request-ID: orch-1768510279883440759
 {"query": "weather in Tokyo"}
 ```
 
-But in production, your services probably sit behind an API gateway or OAuth provider. They expect an `Authorization: Bearer` header. Without it, every tool call gets a `401 Unauthorized`.
+Suppose the weather tool now requires an access token. Your agent has
+to decide whose permission to use. A nightly forecast might run under
+the service's own identity. A request for Alice's private travel plans
+needs Alice's permission.
 
-Similarly, in multi-tenant systems, you might need to pass `X-Tenant-ID` or `X-Correlation-ID` through the entire orchestration pipeline so that each downstream tool knows which tenant the request belongs to.
+A bearer token lets whoever holds it use the permissions it carries.
+**Keep token values out of source code, checked-in configuration, shell
+commands and logs.** Obtain them at runtime. Send them only to intended
+recipients over HTTPS or an equivalently protected connection. See
+[OAuth bearer token safeguards](https://www.rfc-editor.org/rfc/rfc6750.html#section-5.3).
 
-TruvaG3's OAuth and Header Propagation features solve both problems:
+Here is the same request with authentication and tenant information.
+The token is redacted. The tenant comes from the application's verified
+account information.
 
-```
+```http
 POST /process HTTP/1.1
 Host: weather-tool:8080
 Content-Type: application/json
-Authorization: Bearer eyJhbGciOiJSUzI1NiIs...
+Authorization: Bearer [redacted]
 X-Tenant-ID: tenant-42
 X-Correlation-ID: req-abc-123
 X-TruvaG3-Request-ID: orch-1768510279883440759
@@ -94,55 +104,57 @@ Before adding OAuth or header propagation, you should have:
 - At least one tool registered in your service mesh
 - An AI provider API key
 
-### The Fastest Path: Environment Variable
+### Choose who can make the call
 
-To give the default executor path a shared bearer token, set this environment variable.
+| Who is calling? | Where does the credential come from? |
+| --- | --- |
+| A signed-in user, for a short request | [Verify the user's token](#scenario-1-user-token-pass-through) and attach it only to that request. |
+| A service running a shared task | [Obtain a service token](#scenario-2-machine-to-machine-m2m-authentication) from your OAuth client or inject it through a secret manager at startup. |
+| A caller whose permissions or token may change during the task | [Use a credential provider](#credentials-for-long-running-calls) to check each outbound attempt. |
 
-```bash
-# In your .env file or deployment config
-TRUVAG3_OAUTH_TOKEN=your-bearer-token-here
-```
+The default executor can send the same token to every tool it calls.
+Use this approach only if you control which tools the agent can reach
+and the token is intended for all of them. If the weather and booking
+tools need different tokens, use a provider that checks the destination.
 
-Agent and tool calls without a context token will include the following header.
-```
-Authorization: Bearer your-bearer-token-here
-```
+**Before using real credentials**, check how your deployment
+[protects the connection](./SECURITY_IMPLEMENTATION_GUIDE.md#choose-headers-and-protect-the-connection).
+Both built-in executors construct `http://` URLs. Verify that your
+deployment encrypts traffic and authenticates the receiving service,
+for example through a service mesh enforcing mutual TLS. Use synthetic
+credentials for local tests.
 
-No code changes required. `DefaultConfig()` reads this automatically.
+### Try a service call
 
-### The Programmatic Path: Config Object
+For a service that requires authentication, have your deployment inject
+a short-lived access token as `TRUVAG3_OAUTH_TOKEN`. The
+[Kubernetes example](#kubernetes-secrets-for-tokens) shows how to reference
+a Secret by name. The value is the access token alone. The executor adds
+the `Bearer` prefix.
 
-For more control, set the token in your orchestrator config:
+In your agent's startup function, use this fragment before constructing
+the orchestrator. It assumes the function returns an error and imports
+`errors`, `strings` and `github.com/truvaagents/truva-g3/orchestration`.
 
 ```go
-config := orchestration.DefaultConfig()
-config.OAuthToken = "your-bearer-token-here"
-config.PropagatedHeaders = map[string]string{
-    "X-Tenant-ID":      "tenant-42",
-    "X-Correlation-ID": "req-abc-123",
+resolved := orchestration.DefaultConfigWithDiagnostics()
+if resolved.Err != nil {
+    return resolved.Err
 }
+config := resolved.Config
+if strings.TrimSpace(config.OAuthToken) == "" {
+    return errors.New("service access token is missing")
+}
+// Pass config to orchestration.CreateOrchestrator with your existing dependencies.
 ```
 
-### The Per-Request Path: Context Injection
+To test the guard, start the agent locally with `TRUVAG3_OAUTH_TOKEN`
+unset. Expect the startup error above before any tool call. Then inject
+a synthetic credential that your test tool accepts and request the
+forecast. Check the result without printing the header.
 
-For the most flexibility (different token per user, per-request headers), use context:
-
-```go
-func handleRequest(w http.ResponseWriter, r *http.Request) {
-    // Extract the user's Bearer token from the incoming request
-    token := extractBearerToken(r)
-    ctx := orchestration.WithOAuthToken(r.Context(), token)
-
-    // Add custom headers from the incoming request
-    ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
-        "X-Tenant-ID":      r.Header.Get("X-Tenant-ID"),
-        "X-Correlation-ID": r.Header.Get("X-Correlation-ID"),
-    })
-
-    result, err := orchestrator.ProcessRequest(ctx, request, nil)
-    // ...
-}
-```
+For a user-facing handler, leave the shared default unset and follow
+[Scenario 1](#scenario-1-user-token-pass-through).
 
 ---
 
@@ -161,7 +173,7 @@ Layer 2: Context/Per-Request Level (overrides Layer 1)
 ```
                     ┌──────────────────────────┐
                     │   Incoming HTTP Request   │
-                    │  Authorization: Bearer X  │
+                    │   Verified user token X   │
                     │  X-Tenant-ID: tenant-42   │
                     └───────────┬──────────────┘
                                 │
@@ -200,7 +212,7 @@ Layer 2: Context/Per-Request Level (overrides Layer 1)
 
 **Why two layers?**
 
-- **Layer 1 (Config)** is great for M2M tokens, static tenant IDs, or headers that don't change per-request. Set it once, forget it.
+- **Layer 1 (Config)** holds shared service credentials and headers. Refresh service credentials before they expire.
 - **Layer 2 (Context)** is for per-user tokens, per-request correlation IDs, or any header that varies by request. It overrides Layer 1 on key conflict.
 
 ### Header Injection Order
@@ -221,9 +233,10 @@ Framework headers (steps 1, 2, 5, 6) are **protected** - propagated headers cann
 ### Thread Safety
 
 The built-in executors use `atomic.Value` for their runtime token and header defaults. You can safely perform these operations.
-- Call `SetOAuthToken()` from a refresh goroutine while requests are in flight
-- Call `SetPropagatedHeaders()` at runtime without stopping the orchestrator
-- Use `WithOAuthToken(ctx)` and `WithPropagatedHeaders(ctx)` concurrently across goroutines
+
+- Call `SetOAuthToken(token)` from a refresh goroutine while requests are in flight.
+- Call `SetPropagatedHeaders(headers)` without stopping the orchestrator.
+- Use `WithOAuthToken(ctx, token)` and `WithPropagatedHeaders(ctx, headers)` to derive a separate context for each request.
 
 ---
 
@@ -260,67 +273,63 @@ follow the [protected failure rules](../orchestration/ERROR_HANDLING_GUIDE.md#pr
 
 ## Scenario 1: User Token Pass-Through
 
-**Use this when**: Your agent sits behind an API gateway that authenticates users, and you want to pass the user's token through to downstream tools.
+Alice asks your agent for a forecast. Your authentication layer has
+verified her access token. Can the agent pass it to the weather tool?
+Only if the token is also intended for that tool and grants the requested
+access. A token meant only for the agent must stay there. See
+[OAuth audience restrictions](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.10.2).
 
-```
-User → API Gateway → Your Agent → Orchestrator → Tools
-         ↓                              ↓
-    Validates JWT                  Forwards same JWT
-```
+### Step 1: Verify the token before starting work
 
-### Step 1: Extract the Token in Your Handler
+After CORS preflight and sign-in checks, use this middleware to decide
+whether the agent can call the tools on the signed-in user's behalf.
+It uses `net/http`, `strings` and the `orchestration` package.
 
-In your SSE handler or HTTP handler, extract the Bearer token from the incoming request and attach it to the context:
+Your application supplies `verifyForTools`. It must validate the access
+token, check its issuer, expiry, audience and permissions, and confirm
+that it belongs to the signed-in user. Return the raw access token only
+on success. Reading a header or removing its prefix does not verify it.
 
 ```go
-// In your SSE handler (like travel-chat-agent's sse_handler.go)
-func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    // Extract Bearer token from the incoming request
-    token := extractBearerToken(r)
-    if token != "" {
-        ctx = orchestration.WithOAuthToken(ctx, token)
-    }
-
-    // ... rest of your handler uses ctx ...
-    // Every outbound tool call will now include Authorization: Bearer <token>
-}
-
-// Helper to extract Bearer token from Authorization header
-func extractBearerToken(r *http.Request) string {
-    auth := r.Header.Get("Authorization")
-    if strings.HasPrefix(auth, "Bearer ") {
-        return strings.TrimPrefix(auth, "Bearer ")
-    }
-    return ""
+func requireUserToken(next http.Handler, verifyForTools func(*http.Request) (string, bool)) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        token, ok := verifyForTools(r)
+        if !ok || strings.TrimSpace(token) == "" {
+            http.Error(w, "Access denied", http.StatusForbidden)
+            return
+        }
+        ctx := orchestration.WithOAuthToken(r.Context(), token)
+        next.ServeHTTP(w, r.WithContext(ctx))
+    })
 }
 ```
 
-### Step 2: No Other Changes Needed
+### Step 2: Keep the token scoped to this request
 
-That's it. The orchestrator's executor automatically checks context for a token on every outbound call. You don't need to modify the orchestrator config or any tool code.
+Pass the updated `r.Context()` through the handler to the orchestrator.
+Keep the user's token out of shared configuration and runtime setters.
+A later request from another user can use the same agent instance.
+
+Test a missing or rejected credential. The handler should return 403
+without calling the tool. This check matters because
+`WithOAuthToken(ctx, "")` leaves the context unchanged. Continuing could
+let a call use a shared service token. The tool must also enforce its
+own access checks.
 
 ### How It Works Internally
 
-When the executor makes an outbound HTTP call (in `executor.go`), it checks for a context token first:
-
-```go
-// executor.go — callComponentWithBody (simplified)
-if token := GetOAuthToken(ctx); token != "" {
-    req.Header.Set("Authorization", "Bearer "+token)
-} else if configToken := e.getOAuthToken(); configToken != "" {
-    req.Header.Set("Authorization", "Bearer "+configToken)
-}
-```
-
-On this default path the context token takes priority. With neither token set, the executor omits `Authorization`.
+The [smart executor](https://github.com/truvaagents/truva-g3/blob/main/orchestration/executor.go)
+looks for a nonempty token on the request context first, then checks
+its shared default. It adds the `Bearer` prefix when building the
+`Authorization` header. With neither token set, it omits the header.
 
 ---
 
 ## Scenario 2: Machine-to-Machine (M2M) Authentication
 
-**Use this when**: Your agent authenticates as a service (not a user) using OAuth `client_credentials` grant.
+For a nightly forecast, the agent can use its own service identity.
+Its OAuth client requests an access token with the `client_credentials`
+grant. Only the access token goes to the weather tool.
 
 ```
 Your Agent                     OAuth Provider
@@ -332,72 +341,47 @@ Your Agent                     OAuth Provider
      │── Bearer access_token ──→ Tools
 ```
 
-### Option A: Environment Variable (Simplest)
+### Option A: Inject a service token at startup
 
-Set the token via environment variable. `DefaultConfig()` reads it automatically:
+Follow the [service call example](#try-a-service-call) if your deployment
+supplies a token. Plan for rotation. Updating the Secret alone won't
+change a running process's environment.
 
-```bash
-# .env or k8-deployment.yaml
-TRUVAG3_OAUTH_TOKEN=eyJhbGciOiJSUzI1NiIs...
-```
+### Option B: Obtain the token from your OAuth client
 
-```yaml
-# k8-deployment.yaml
-env:
-  - name: TRUVAG3_OAUTH_TOKEN
-    valueFrom:
-      secretKeyRef:
-        name: oauth-credentials
-        key: access-token
-```
+If your application manages renewal, use its OAuth client to request a
+short-lived token for the intended tools. Keep the client credentials in
+your secret manager. The following fragment goes in the startup function
+from the [quick start](#try-a-service-call). Keep the lines through
+`config := resolved.Config` and replace the check for a missing service
+token with the code below.
 
-### Option B: Config Object (More Control)
-
-Set the token programmatically when creating your orchestrator:
+Here `ctx` is the startup context. Your application supplies
+`fetchClientCredentialsToken(ctx)`, which returns the access token,
+its remaining lifetime as a `time.Duration`, and an error. Use a bounded
+request to your trusted issuer and reject unusable responses.
 
 ```go
-// In your agent's InitializeOrchestrator function
-func (t *TravelChatAgent) InitializeOrchestrator(discovery core.Discovery) error {
-    config := orchestration.DefaultConfig()
-    config.RoutingMode = orchestration.ModeAutonomous
-    config.SynthesisStrategy = orchestration.StrategyLLM
-
-    // Set M2M OAuth token
-    config.OAuthToken = fetchM2MToken() // Your token fetch logic
-
-    deps := orchestration.OrchestratorDependencies{
-        Discovery: discovery,
-        AIClient:  t.AI,
-        Logger:    t.Logger,
-    }
-
-    orch, err := orchestration.CreateOrchestrator(config, deps)
-    if err != nil {
-        return err
-    }
-
-    t.orchestrator = orch
-    return nil
+token, remaining, err := fetchClientCredentialsToken(ctx)
+if err != nil || strings.TrimSpace(token) == "" || remaining <= 0 {
+    return errors.New("could not obtain a service access token")
 }
+config.OAuthToken = token
 ```
 
-### Option C: Runtime Setter (For Token Refresh)
+### Option C: Update the shared token while the agent runs
 
-If your M2M token expires and you need to refresh it without restarting:
-
-```go
-// SetOAuthToken is safe while requests are in flight. Run refresh work through
-// the core.Runnable lifecycle shown in Runtime Token Refresh below.
-orchestrator.SetOAuthToken(initialToken)
-```
-
-This is thread-safe. In-flight requests continue using the old token until they complete; new requests pick up the refreshed token immediately.
+If your OAuth client can renew the token, follow
+[Runtime Token Refresh](#runtime-token-refresh). `SetOAuthToken` updates
+the default for subsequent token lookups. It cannot change a request
+already sent or replace a token supplied in the request context.
 
 ---
 
 ## Custom Header Propagation
 
-Custom header propagation lets you attach arbitrary headers to all outbound HTTP calls. This is independent of OAuth - you can use it with or without Bearer tokens.
+Use custom headers for non-secret metadata such as a correlation ID.
+They can reach every tool in a run. Keep credentials out of these maps.
 
 ### Config-Level Headers (Instance Defaults)
 
@@ -414,37 +398,22 @@ config.PropagatedHeaders = map[string]string{
 
 ### Per-Request Headers (Context Override)
 
-Attach headers to a specific request via context:
+Use tenant and user IDs from your verified session. In this handler
+fragment, your application has already checked `tenantID` and generated
+`correlationID`. A client-supplied identity header alone is insufficient.
 
 ```go
-func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
-
-    // Forward incoming headers to downstream tools
-    ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
-        "X-Tenant-ID":      r.Header.Get("X-Tenant-ID"),
-        "X-Correlation-ID": r.Header.Get("X-Correlation-ID"),
-        "X-User-ID":        r.Header.Get("X-User-ID"),
-    })
-
-    // Process with headers attached
-    result, err := orchestrator.ProcessRequest(ctx, request, nil)
-    // ...
-}
+ctx := orchestration.WithPropagatedHeaders(r.Context(), map[string]string{
+    "X-Tenant-ID":      tenantID,
+    "X-Correlation-ID": correlationID,
+})
 ```
 
 ### Adding a Single Header
 
-Use `AddPropagatedHeader` to add one header without replacing existing ones:
+Keep the headers above and add a feature flag before calling the orchestrator.
 
 ```go
-// Start with multiple headers from the incoming request
-ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
-    "X-Tenant-ID":      r.Header.Get("X-Tenant-ID"),
-    "X-Correlation-ID": r.Header.Get("X-Correlation-ID"),
-})
-
-// Later, add one more header (merges, doesn't replace)
 ctx = orchestration.AddPropagatedHeader(ctx, "X-Feature-Flag", "new-pricing-v2")
 ```
 
@@ -495,7 +464,7 @@ type OrchestratorConfig struct {
 }
 ```
 
-Both fields use `json:"-"` to prevent accidental leakage in debug serialization or logging.
+Both fields are omitted by `json.Marshal`. Never log the full configuration.
 
 ### Context Functions
 
@@ -544,43 +513,20 @@ routing overrides. Applications can propagate `Idempotency-Key` and
 
 Matching is **case-insensitive** via `http.CanonicalHeaderKey`. So `authorization`, `AUTHORIZATION`, and `Authorization` are all treated as reserved.
 
-```go
-// This will NOT override the OAuth token — "Authorization" is reserved
-ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
-    "Authorization": "Bearer evil-token",  // Silently skipped
-    "X-Tenant-ID":   "tenant-42",          // Applied normally
-})
-```
-
 ### Why Reserved Headers Matter
 
-Without this protection, a malicious or buggy caller could:
-1. **Override OAuth** by injecting `Authorization: Bearer evil-token` via propagated headers
-2. **Break tracing** by overwriting `X-TruvaG3-Request-ID` with garbage
-3. **Corrupt content negotiation** by changing `Content-Type` to `text/plain`
-
-The executor owns content type and correlation. The default bearer path uses the context or instance token. When a provider is configured, only the provider can supply authentication headers.
+The executor owns content type and correlation. Passing `Authorization`
+as a custom header cannot replace the executor's credential. The default
+path skips that header. Protected calls reject it before invoking the
+provider.
 
 ### Token Serialization Safety
 
-Both `OAuthToken` and `PropagatedHeaders` use `json:"-"` struct tags:
-
-```go
-OAuthToken        string            `json:"-"` // Never serialized
-PropagatedHeaders map[string]string `json:"-"` // Never serialized
-```
-
-This means:
-- Tokens don't appear in `json.Marshal(config)` output
-- Tokens don't leak into debug logs that serialize the config
-- Tokens don't appear in the registry viewer or execution store
-
-Serialization tags do not sanitize arbitrary error text or application logs.
-Never log complete headers, token responses, credential-bearing URLs, or raw
-OAuth provider bodies. Preserve original errors for control flow. The refresh
-example below explicitly chooses `core.RedactSensitiveText` for its application
-log policy; that lossy helper is not automatically applied by the framework and
-is not a general detector for domain secrets.
+`OAuthToken` and `PropagatedHeaders` use the `json:"-"` tag.
+`json.Marshal(config)` omits them. Formatting a struct for a log or
+copying a token into a prompt, error or metadata can still expose it.
+Keep these values out of logs, spans and execution records. Report
+a fixed error category and check only whether a credential was present.
 
 ### Thread-Safe Token Storage
 
@@ -613,136 +559,51 @@ This means you can safely mutate the map you passed in after calling `SetPropaga
 
 ## Adding OAuth to the Travel Chat Agent
 
-Let's walk through adding OAuth and custom headers to the travel-chat-agent step by step.
+Imagine Alice opens Travel chat and asks about Tokyo. You want the
+weather tool to check Alice's permissions. Use a user credential for
+this flow and leave the shared service token unset.
 
-### Step 1: Add M2M Token via Config
+### Step 1: Check the agent configuration
 
-In [`chat_agent.go`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/chat_agent.go), update `InitializeOrchestrator`:
+In [`InitializeOrchestrator`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/chat_agent.go),
+Travel calls `ResolveOrchestratorConfig` with `EnvironmentCompatible`.
+That can load `TRUVAG3_OAUTH_TOKEN`. For a user-only deployment, add this
+guard immediately after `config := resolved.Config`. The file already
+imports `fmt`.
 
 ```go
-func (t *TravelChatAgent) InitializeOrchestrator(discovery core.Discovery) error {
-    t.mu.Lock()
-    defer t.mu.Unlock()
-
-    config := orchestration.DefaultConfig()
-    config.RoutingMode = orchestration.ModeAutonomous
-    config.SynthesisStrategy = orchestration.StrategyLLM
-    config.MetricsEnabled = true
-    config.EnableTelemetry = true
-
-    // --- NEW: OAuth and custom headers ---
-    // M2M token from env (or set programmatically)
-    // If TRUVAG3_OAUTH_TOKEN is set, DefaultConfig() already reads it.
-    // For explicit control:
-    if token := os.Getenv("SERVICE_OAUTH_TOKEN"); token != "" {
-        config.OAuthToken = token
-    }
-
-    // Instance-level custom headers
-    config.PropagatedHeaders = map[string]string{
-        "X-Request-Source": "travel-chat-agent",
-        "X-Environment":   os.Getenv("APP_ENV"),
-    }
-    // --- END NEW ---
-
-    config.PlanAIOptions = &orchestration.AIOptionsOverride{
-        MaxTokens: orchestration.IntPtr(15000),
-    }
-    config.SynthesisAIOptions = &orchestration.AIOptionsOverride{
-        MaxTokens: orchestration.IntPtr(5000),
-    }
-
-    deps := orchestration.OrchestratorDependencies{
-        Discovery:           discovery,
-        AIClient:            t.AI,
-        Logger:              t.Logger,
-        Telemetry:           telemetry.GetTelemetryProvider(),
-        EnableErrorAnalyzer: true,
-    }
-
-    orch, err := orchestration.CreateOrchestrator(config, deps)
-    if err != nil {
-        return fmt.Errorf("failed to create orchestrator: %w", err)
-    }
-
-    if err := orch.Start(context.Background()); err != nil {
-        return fmt.Errorf("failed to start orchestrator: %w", err)
-    }
-
-    t.orchestrator = orch
-    return nil
+if config.OAuthToken != "" {
+    return fmt.Errorf("unexpected shared service token in user-only Travel configuration")
 }
 ```
 
-### Step 2: Forward User Token and Headers Per-Request
+### Step 2: Protect the chat route
 
-In [`sse_handler.go`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/sse_handler.go), update the `ServeHTTP` method to extract and forward authentication headers:
+If every reachable tool is an intended recipient of the same token, wrap
+the streaming handler with [`requireUserToken`](#step-1-verify-the-token-before-starting-work).
+Authenticate before opening the stream. Check chat ownership using the
+verified user identity before reading history or writing a message.
+The sample's `getUserID(r)` alone cannot establish ownership. See the
+[Agent Development Guide's SSE handler](../building/AGENT_DEVELOPMENT_GUIDE.md#sse-handler)
+for the order of those checks.
 
-```go
-func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    ctx := r.Context()
+In [`SSEHandler.ServeHTTP`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/sse_handler.go),
+`ctx` comes from `r.Context()`. Travel derives `streamCtx` from it and
+passes that to `ProcessWithStreaming`. Keep that chain intact. For
+different tool audiences or a trip search that may outlast the token,
+[wire a credential provider](./SECURITY_IMPLEMENTATION_GUIDE.md#wire-an-existing-agent)
+instead of forwarding the same token.
 
-    // --- NEW: Forward user's Bearer token to downstream tools ---
-    if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-        token := strings.TrimPrefix(auth, "Bearer ")
-        ctx = orchestration.WithOAuthToken(ctx, token)
-    }
+### Step 3: Verify the browser path
 
-    // --- NEW: Forward custom headers from the incoming request ---
-    propagatedHeaders := map[string]string{}
-    if tenantID := r.Header.Get("X-Tenant-ID"); tenantID != "" {
-        propagatedHeaders["X-Tenant-ID"] = tenantID
-    }
-    if corrID := r.Header.Get("X-Correlation-ID"); corrID != "" {
-        propagatedHeaders["X-Correlation-ID"] = corrID
-    }
-    if len(propagatedHeaders) > 0 {
-        ctx = orchestration.WithPropagatedHeaders(ctx, propagatedHeaders)
-    }
-    // --- END NEW ---
+If the browser supplies `Authorization`, check that your CORS preflight
+allows it for the intended origin. Travel uses `core.WithCORSDefaults()`
+in [`main.go`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/main.go)
+and also sets headers in the SSE handler. Check the effective preflight
+response. CORS does not authenticate the user.
 
-    // ... rest of handler (uses ctx throughout) ...
-}
-```
-
-### Step 3: Update CORS to Allow Authorization Header
-
-The travel-chat-agent's current CORS config allows `Content-Type, Accept, X-Requested-With, X-User-ID`. To accept Bearer tokens from browser clients, add `Authorization` to the allowed headers in [`sse_handler.go`](https://github.com/truvaagents/truva-g3/blob/main/examples/travel-chat-agent/sse_handler.go):
-
-```go
-// Update CORS to include Authorization header for OAuth
-w.Header().Set("Access-Control-Allow-Headers",
-    "Content-Type, Accept, X-Requested-With, X-User-ID, Authorization")
-```
-
-Without this, browser clients sending `Authorization: Bearer ...` will fail the CORS preflight check.
-
-### Step 4: Update Environment Config
-
-Add the OAuth token to your deployment config:
-
-```bash
-# .env
-REDIS_URL=redis://localhost:6379
-PORT=8099
-OPENAI_API_KEY=your-key
-
-# OAuth (new)
-TRUVAG3_OAUTH_TOKEN=your-m2m-bearer-token
-
-# Or use a custom env var if you prefer
-SERVICE_OAUTH_TOKEN=your-m2m-bearer-token
-```
-
-```yaml
-# k8-deployment.yaml
-env:
-  - name: TRUVAG3_OAUTH_TOKEN
-    valueFrom:
-      secretKeyRef:
-        name: travel-agent-oauth
-        key: access-token
-```
+Try an allowed request, then a request with the credential missing.
+The second request must stop before any session change or tool call.
 
 ---
 
@@ -752,14 +613,23 @@ For a shared M2M token on the default path, use a `core.Runnable` so the framewo
 owns startup, cancellation and shutdown. Per-user renewal belongs in the
 [application provider](./SECURITY_IMPLEMENTATION_GUIDE.md#wire-an-existing-agent).
 
+Obtain the first service token before accepting requests. The refresher
+requests a new token after 80% of the remaining lifetime has elapsed. Supply the same OAuth client function as in
+[Option B](#option-b-obtain-the-token-from-your-oauth-client). Put the
+refresher in your agent package with imports for `context`, `strings`, `time`,
+`github.com/truvaagents/truva-g3/core` and
+`github.com/truvaagents/truva-g3/orchestration`.
+
 ```go
 type tokenRefresher struct {
+    fetch        func(context.Context) (string, time.Duration, error)
+    firstWait    time.Duration
     orchestrator *orchestration.AIOrchestrator
     logger       core.Logger
 }
 
 func (r *tokenRefresher) Start(ctx context.Context) error {
-    wait := time.Duration(0) // fetch immediately on startup
+    wait := r.firstWait
     for {
         if wait > 0 {
             timer := time.NewTimer(wait)
@@ -771,13 +641,16 @@ func (r *tokenRefresher) Start(ctx context.Context) error {
             }
         }
 
-        token, expiresIn, err := fetchClientCredentialsToken(ctx)
-        if err != nil {
+        token, expiresIn, err := r.fetch(ctx)
+        if ctx.Err() != nil {
+            return nil
+        }
+        if err != nil || strings.TrimSpace(token) == "" || expiresIn <= 0 {
             r.logger.Error("Token refresh failed", map[string]interface{}{
                 "operation":  "oauth_token_refresh",
                 "status":     "error",
                 "error_type": "upstream",
-                "error":      core.RedactSensitiveText(err.Error()),
+                "error":      "could not renew service credential",
             })
             wait = 30 * time.Second
             continue
@@ -796,39 +669,26 @@ func (r *tokenRefresher) Start(ctx context.Context) error {
         }
     }
 }
-
-// fetchClientCredentialsToken calls your OAuth provider's token endpoint.
-func fetchClientCredentialsToken(ctx context.Context) (string, time.Duration, error) {
-    // Example: POST to your OAuth provider
-    // resp, err := http.PostForm("https://auth.example.com/oauth/token", url.Values{
-    //     "grant_type":    {"client_credentials"},
-    //     "client_id":     {os.Getenv("OAUTH_CLIENT_ID")},
-    //     "client_secret": {os.Getenv("OAUTH_CLIENT_SECRET")},
-    //     "scope":         {"tools:read tools:execute"},
-    // })
-    //
-    // Parse response for access_token and expires_in
-    // return token, time.Duration(expiresIn) * time.Second, nil
-
-    return "placeholder", 1 * time.Hour, nil
-}
 ```
 
-Usage in your agent's initialization:
+In your startup code, register the refresher **before** calling
+`framework.Run`. Here `orch` is the orchestrator you created with the
+initial token, `remaining` is its remaining lifetime from Option B and
+`logger` is your agent's `core.Logger`.
 
 ```go
-// After creating the orchestrator
-orch, err := orchestration.CreateOrchestrator(config, deps)
-if err != nil {
-    return err
-}
-
-// Register before Framework.Run. The framework starts and drains it.
 framework.RegisterRunnable(&tokenRefresher{
+    fetch:        fetchClientCredentialsToken,
+    firstWait:    time.Duration(float64(remaining) * 0.8),
     orchestrator: orch,
-    logger:       t.Logger,
+    logger:       logger,
 })
 ```
+
+A failed refresh leaves the previous default in place. This example
+retries the token request after 30 seconds. The setter has no expiry
+check. If your application must stop calls as soon as a credential
+expires, enforce that check in a [credential provider](#credentials-for-long-running-calls).
 
 ---
 
@@ -836,31 +696,35 @@ framework.RegisterRunnable(&tokenRefresher{
 
 Use `NewWorkflowEngineWithCredentials` to [protect workflow steps](../orchestration/ORCHESTRATION_MODES_GUIDE.md#65-protected-workflow-calls). The examples below use the default workflow client.
 
-### Config-Level (Set on WorkflowEngine)
+### Service workflows
+
+`NewWorkflowEngine` reads `TRUVAG3_OAUTH_TOKEN` when it creates its HTTP
+client. If your application obtains the service token itself, use this
+fragment in an error-returning startup function after the successful
+[OAuth client call](#option-b-obtain-the-token-from-your-oauth-client).
+Use a dedicated service engine and update it when the token rotates.
 
 ```go
 engine := orchestration.NewWorkflowEngine(discovery, stateStore, logger)
-engine.SetOAuthToken("your-m2m-token")
-engine.SetPropagatedHeaders(map[string]string{
-    "X-Tenant-ID": "tenant-42",
-})
+engine.SetOAuthToken(token)
 ```
 
-### Per-Request (Context)
+### User workflows
+
+Use a separate engine with no service default and keep
+`TRUVAG3_OAUTH_TOKEN` unset. After [verifying the user's token](#step-1-verify-the-token-before-starting-work),
+pass the updated request context to the engine. The following line
+belongs in the wrapped handler with your workflow and inputs.
 
 ```go
-ctx := orchestration.WithOAuthToken(r.Context(), userToken)
-ctx = orchestration.WithPropagatedHeaders(ctx, map[string]string{
-    "X-Correlation-ID": correlationID,
-})
-
-result, err := engine.ExecuteWorkflow(ctx, workflow, inputs)
+result, err := engine.ExecuteWorkflow(r.Context(), workflow, inputs)
 ```
 
-On the default path, `CallService` and `HealthCheck` use two-layer resolution.
-With a provider, health checks skip its declared headers and never invoke it.
-A probe can still use legacy bearer tokens if the provider does not own
-`Authorization`.
+On the default path, both `CallService` and `HealthCheck` look for a
+context token first and then a shared token. Health checks never invoke
+a credential provider. They skip headers declared by the provider, so a
+probe can still send a bearer token from the context or shared default
+if the provider does not own `Authorization`.
 
 ---
 
@@ -870,28 +734,15 @@ A probe can still use legacy bearer tokens if the provider does not own
 
 For a protected call, check the returned authorization scheme and destination against the grant. The framework will not replay the call after a 401. For the default bearer path, use these checks.
 
-1. **Check that the token is being set.** Add a debug log in your handler:
-   ```go
-   token := orchestration.GetOAuthToken(ctx)
-   logger.Debug("OAuth token present", map[string]interface{}{
-       "has_token": token != "",
-       "length":    len(token),
-   })
-   ```
-
-2. **Check that `TRUVAG3_OAUTH_TOKEN` is loaded without printing it.** If using the env var, ensure your deployment actually sets it:
-   ```bash
-   kubectl exec -it <pod> -- sh -c 'if [ -n "$TRUVAG3_OAUTH_TOKEN" ]; then echo set; else echo unset; fi'
-   ```
-
-3. **Check token format.** TruvaG3 prepends `Bearer ` automatically. Don't include "Bearer " in your token value:
-   ```bash
-   # Correct
-   TRUVAG3_OAUTH_TOKEN=eyJhbGciOiJSUzI1NiIs...
-
-   # Wrong (will produce "Bearer Bearer eyJ...")
-   TRUVAG3_OAUTH_TOKEN="Bearer eyJhbGciOiJSUzI1NiIs..."
-   ```
+1. **Check the token source.** `orchestration.GetOAuthToken(ctx) != ""`
+   checks only the per-request token. For a service call, check that
+   startup loaded the expected secret. Record only a presence flag.
+2. **Check the format.** The default executor adds the `Bearer` prefix.
+   Supply only the raw access token. A credential provider returns the
+   complete header value, including the scheme.
+3. **Check the recipient.** Confirm that the issuer intended the token for
+   this service and that it has not expired. Keep the token out of logs
+   and troubleshooting tickets.
 
 ### "My custom headers aren't reaching downstream tools"
 
@@ -947,14 +798,12 @@ Use `WithOAuthToken(ctx, token)` or `config.OAuthToken` on the default path. On 
 
 ### Kubernetes Secrets for Tokens
 
-Never hardcode tokens in your deployment YAML. Use Kubernetes secrets:
+For a dedicated service workload, have your secret manager provision
+`oauth-credentials` in the workload's namespace with an `access-token`
+key. Reference it only in the container that needs it. This fragment
+belongs under the container in the Deployment.
 
 ```yaml
-# Create the secret
-# kubectl create secret generic oauth-credentials \
-#   --from-literal=access-token=eyJhbGci...
-
-# Reference in deployment
 env:
   - name: TRUVAG3_OAUTH_TOKEN
     valueFrom:
@@ -963,17 +812,24 @@ env:
         key: access-token
 ```
 
+Keep the actual value out of manifests and command arguments. Limit
+access to the Secret and enable encryption at rest. See
+[Kubernetes Secret good practices](https://kubernetes.io/docs/concepts/security/secrets-good-practices/).
+
 ### Token Rotation Strategy
 
-For M2M tokens in production:
-
-1. **Short-lived tokens + refresh loop** (recommended): Use `client_credentials` grant with 1-hour tokens and the refresh pattern shown above.
-2. **Long-lived tokens + secret rotation**: Use longer-lived tokens stored in Kubernetes secrets, rotated via your secret management tool (Vault, AWS Secrets Manager, etc.). Update the secret and restart pods.
-3. **Sidecar pattern**: Run an OAuth sidecar that manages tokens and exposes them via a local file or API. Your agent reads the refreshed token periodically.
+Use short-lived access tokens. A running container
+[keeps the environment value it started with](https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/#define-container-environment-variables-using-secret-data).
+If you rely on injection at startup, replace the pods after rotation
+and before the old token expires. For frequent rotation, let your
+OAuth client renew the service token and [update the executor](#runtime-token-refresh).
 
 ### Multi-Tenant Header Propagation
 
-For multi-tenant deployments, extract the tenant from your API gateway and propagate it:
+This example assumes a trusted gateway authenticates the user, checks
+tenant membership and replaces any client-supplied `X-Tenant-ID`.
+Use it only if callers cannot bypass that gateway. Otherwise derive
+the tenant from the verified session inside your application.
 
 ```go
 func tenantMiddleware(next http.Handler) http.Handler {
@@ -995,11 +851,9 @@ func tenantMiddleware(next http.Handler) http.Handler {
 
 ### Monitoring
 
-Watch for these signals that your auth setup is working:
-
-- **No 401 errors in tool logs**: If you see `component returned status 401`, the token isn't reaching the tool or is expired.
-- **Token refresh logging**: If using the runtime refresh pattern, the registered token-refresher `Runnable` logs success/failure. Consider adding custom metrics (e.g., `telemetry.Counter("oauth.token_refresh", "status", "success")`) for production monitoring.
-- **Header presence in tool logs**: Record bounded presence booleans for the expected headers on the receiving side; never record their values.
+- **Tool rejections.** A 401 can mean a missing, expired or otherwise invalid credential. Check the intended audience and the tool's authentication policy.
+- **Token renewal.** The refresher logs each success and failure. Watch for repeated failures before the current token expires.
+- **Header presence.** Record whether each expected header arrived at the tool. Never log its value.
 
 ---
 
